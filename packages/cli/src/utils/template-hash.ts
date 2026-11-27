@@ -270,6 +270,8 @@ const EXCLUDE_FROM_HASH = [
   "tasks/", // Task files (user data)
   ".current-task", // Current task marker (file, not directory)
   ".trellis/spec/", // User-customized spec files
+  ".trellis/workflows/", // User-managed workflow variant library
+  ".trellis/.runtime/", // Ephemeral runtime session & hook state
   ".backup-", // Backup directories
 ];
 

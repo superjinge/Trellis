@@ -133,11 +133,18 @@ export function pruneOrphanManifestKeys(
 
   for (const [rawKey, value] of Object.entries(hashes)) {
     const key = toPosix(rawKey);
-    // Always preserve .trellis/ entries — they're for the workflow tree
-    // which uninstall removes wholesale and which update needs for
-    // modified-file detection.
+    // Preserve tracked .trellis/ entries (including registry-backed .trellis/spec/*
+    // hashes needed by `trellis update`), while self-healing user-owned library
+    // and ephemeral runtime paths that older init runs may have swept in.
     if (key.startsWith(".trellis/") || key === ".trellis") {
-      kept[key] = value;
+      if (
+        key.startsWith(".trellis/workflows/") ||
+        key.startsWith(".trellis/.runtime/")
+      ) {
+        pruned.push(key);
+      } else {
+        kept[key] = value;
+      }
       continue;
     }
     if (key === FILE_NAMES.AGENTS) {

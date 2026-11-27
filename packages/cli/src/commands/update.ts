@@ -128,6 +128,7 @@ const PROTECTED_PATHS = [
   `${DIR_NAMES.WORKFLOW}/${DIR_NAMES.WORKSPACE}`, // workspace/
   `${DIR_NAMES.WORKFLOW}/${DIR_NAMES.TASKS}`, // tasks/
   `${DIR_NAMES.WORKFLOW}/${DIR_NAMES.SPEC}`, // spec/
+  `${DIR_NAMES.WORKFLOW}/workflows`, // workflows/ (user-managed workflow library)
   `${DIR_NAMES.WORKFLOW}/.developer`,
   `${DIR_NAMES.WORKFLOW}/.current-task`,
 ];
@@ -788,6 +789,30 @@ function preserveExistingClaudeStatusLine(
   }
 }
 
+function preserveExistingDefaultWorkflow(
+  cwd: string,
+  template: string,
+): string {
+  const configPath = path.join(cwd, DIR_NAMES.WORKFLOW, "config.yaml");
+  if (!fs.existsSync(configPath)) return template;
+
+  try {
+    const existing = fs.readFileSync(configPath, "utf-8");
+    const match = existing.match(
+      /^default_workflow:\s*(['"]?[A-Za-z0-9_-]+['"]?(?:\s+#.*)?)$/m,
+    );
+    if (!match) return template;
+
+    const line = `default_workflow: ${match[1].trim()}`;
+    if (/^#\s*default_workflow\s*:.*$/m.test(template)) {
+      return template.replace(/^#\s*default_workflow\s*:.*$/m, line);
+    }
+    return `${template.trimEnd()}\n\n${line}\n`;
+  } catch {
+    return template;
+  }
+}
+
 function preserveExistingRegistryConfig(cwd: string, template: string): string {
   const registry = loadSpecRegistryConfig(cwd);
   if (!registry) return template;
@@ -938,7 +963,10 @@ async function collectTemplateFiles(
   // Configuration
   files.set(
     `${DIR_NAMES.WORKFLOW}/config.yaml`,
-    preserveExistingRegistryConfig(cwd, configYamlTemplate),
+    preserveExistingRegistryConfig(
+      cwd,
+      preserveExistingDefaultWorkflow(cwd, configYamlTemplate),
+    ),
   );
   if (!matchesUpdateSkipPath(WORKFLOW_GITIGNORE_PATH, skipPaths)) {
     const gitignorePath = path.join(cwd, WORKFLOW_GITIGNORE_PATH);

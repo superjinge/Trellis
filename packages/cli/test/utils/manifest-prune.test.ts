@@ -42,6 +42,29 @@ describe("pruneOrphanManifestKeys", () => {
     expect(kept).toEqual(hashes);
   });
 
+  it("prunes excluded .trellis/workflows/* and .trellis/.runtime/* entries from poisoned manifests", () => {
+    const hashes = {
+      ".trellis/workflow.md": "h1",
+      ".trellis/config.yaml": "h2",
+      ".trellis/spec/backend/index.md": "registry-spec-hash",
+      ".trellis/workflows/review-first.md": "poisoned-wf",
+      ".trellis/.runtime/sessions/abc.json": "poisoned-rt",
+    };
+    saveHashes(tmpDir, hashes);
+
+    const { pruned, hashes: kept } = pruneOrphanManifestKeys(tmpDir, [], hashes);
+
+    expect(pruned.sort()).toEqual([
+      ".trellis/.runtime/sessions/abc.json",
+      ".trellis/workflows/review-first.md",
+    ]);
+    expect(kept).toEqual({
+      ".trellis/workflow.md": "h1",
+      ".trellis/config.yaml": "h2",
+      ".trellis/spec/backend/index.md": "registry-spec-hash",
+    });
+  });
+
   it("prunes platform-dir entries no current configurator owns", () => {
     const hashes = {
       ".codex/sessions/2026/x.jsonl": "user-data-hash",

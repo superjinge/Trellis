@@ -1,0 +1,15 @@
+{
+  "version": "0.7.1-personal.2",
+  "description": "Multi-workflow selection and custom workflow update protection",
+  "breaking": false,
+  "recommendMigrate": false,
+  "changelog": "**Features & Fixes:**\n- Multi-workflow selection: `.trellis/workflows/<id>.md` library with precedence `task.json.workflow` > `.developer` `workflow=` > `config.yaml` `default_workflow` > `.trellis/workflow.md`, plus `trellis workflow --save <id>`, `trellis workflow create <id>`, and `task.py create --workflow` / `task.py workflow`.\n- Full runtime wiring across shared hooks (Antigravity, Claude, Cursor, Codex, Qoder, Gemini, etc.), Codex/Copilot session-start, OpenCode plugin, Pi extension, and `workflow_phase.py` (with letter-suffixed step support such as `2.2a`/`2.2b`).\n- Upgrade safety: `.trellis/workflows/` added to `PROTECTED_PATHS` and `EXCLUDE_FROM_HASH`, poisoned `.trellis/workflows/*` and `.trellis/.runtime/*` hash entries auto-pruned, and `default_workflow` preserved across `trellis update`.",
+  "configSectionsAdded": [
+    {
+      "file": ".trellis/config.yaml",
+      "sectionHeading": "Default workflow",
+      "sentinel": "default_workflow:"
+    }
+  ],
+  "migrations": []
+}

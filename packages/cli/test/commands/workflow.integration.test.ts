@@ -33,7 +33,11 @@ vi.mock("node:child_process", () => ({
 
 import { init } from "../../src/commands/init.js";
 import { update } from "../../src/commands/update.js";
-import { runWorkflowCommand, WorkflowCommandError } from "../../src/commands/workflow.js";
+import {
+  runCreateWorkflowCommand,
+  runWorkflowCommand,
+  WorkflowCommandError,
+} from "../../src/commands/workflow.js";
 import { PATHS } from "../../src/constants/paths.js";
 import { loadHashes } from "../../src/utils/template-hash.js";
 import { workflowMdTemplate } from "../../src/templates/trellis/index.js";
@@ -298,5 +302,59 @@ describe("trellis workflow integration", () => {
     expect(afterUpdate).not.toBe(
       replacePythonCommandLiterals(workflowMdTemplate),
     );
+  });
+
+  it("trellis workflow --save writes to .trellis/workflows/<id>.md without touching workflow.md or hashes", async () => {
+    stubMarketplaceFetch();
+    await init({ yes: true });
+
+    const wfPath = path.join(tmpDir, PATHS.WORKFLOW_GUIDE_FILE);
+    const originalWf = fs.readFileSync(wfPath, "utf-8");
+    const originalHashes = loadHashes(tmpDir);
+
+    await runWorkflowCommand({ save: "tdd" });
+
+    const savedPath = path.join(tmpDir, ".trellis", "workflows", "tdd.md");
+    expect(fs.existsSync(savedPath)).toBe(true);
+    expect(fs.readFileSync(savedPath, "utf-8")).toBe(
+      replacePythonCommandLiterals(TDD_CONTENT),
+    );
+    expect(fs.readFileSync(wfPath, "utf-8")).toBe(originalWf);
+    expect(loadHashes(tmpDir)).toEqual(originalHashes);
+  });
+
+  it("trellis workflow create scaffolds library variant and trellis update preserves it and default_workflow", async () => {
+    stubMarketplaceFetch();
+    await init({ yes: true });
+
+    await runCreateWorkflowCommand("review-first", { skipDefaults: true });
+
+    const customPath = path.join(
+      tmpDir,
+      ".trellis",
+      "workflows",
+      "review-first.md",
+    );
+    expect(fs.existsSync(customPath)).toBe(true);
+    const customBody = `${fs.readFileSync(customPath, "utf-8")}\n<!-- custom marker -->\n`;
+    fs.writeFileSync(customPath, customBody, "utf-8");
+
+    // Set team default in config.yaml
+    const configPath = path.join(tmpDir, ".trellis", "config.yaml");
+    const cfg = fs
+      .readFileSync(configPath, "utf-8")
+      .replace(/^#\s*default_workflow\s*:.*$/m, "default_workflow: review-first");
+    fs.writeFileSync(configPath, cfg, "utf-8");
+
+    // Even a forced update must never delete/overwrite .trellis/workflows/*
+    // or drop the configured default_workflow key from config.yaml.
+    await update({ force: true });
+
+    expect(fs.readFileSync(customPath, "utf-8")).toBe(customBody);
+    expect(fs.readFileSync(configPath, "utf-8")).toContain(
+      "default_workflow: review-first",
+    );
+    const hashes = loadHashes(tmpDir);
+    expect(hashes[".trellis/workflows/review-first.md"]).toBeUndefined();
   });
 });

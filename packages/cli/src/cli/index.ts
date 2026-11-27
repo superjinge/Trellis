@@ -9,6 +9,7 @@ import { uninstall } from "../commands/uninstall.js";
 import { ablate, restore } from "../commands/ablate.js";
 import { runMem } from "../commands/mem.js";
 import {
+  runCreateWorkflowCommand,
   runWorkflowCommand,
   WorkflowCommandError,
 } from "../commands/workflow.js";
@@ -309,7 +310,7 @@ program
     }
   });
 
-program
+const workflowCommand = program
   .command("workflow")
   .description(
     "List or switch the project's .trellis/workflow.md template (native, tdd, channel-driven-subagent-dispatch, or marketplace)",
@@ -328,6 +329,10 @@ program
     "-n, --create-new",
     "Write .trellis/workflow.md.new instead of replacing the active workflow",
   )
+  .option(
+    "-s, --save <id>",
+    "Save a template to the per-task library (.trellis/workflows/<id>.md) without touching workflow.md",
+  )
   .action(async (options: Record<string, unknown>) => {
     try {
       await runWorkflowCommand({
@@ -336,6 +341,7 @@ program
         list: options.list as boolean | undefined,
         force: options.force as boolean | undefined,
         createNew: options.createNew as boolean | undefined,
+        save: options.save as string | undefined,
       });
     } catch (error) {
       if (error instanceof WorkflowCommandError) {
@@ -352,6 +358,39 @@ program
       process.exit(1);
     }
   });
+
+workflowCommand
+  .command("create <workflow-id>")
+  .description(
+    "Create .trellis/workflows/<workflow-id>.md from the native workflow",
+  )
+  .option(
+    "--skip-defaults",
+    "Create the workflow without project or personal default prompts",
+  )
+  .action(
+    async (
+      workflowId: string,
+      options: { skipDefaults?: boolean },
+    ): Promise<void> => {
+      try {
+        await runCreateWorkflowCommand(workflowId, options);
+      } catch (error) {
+        if (error instanceof WorkflowCommandError) {
+          console.error(chalk.red("Error:"), error.message);
+          process.exit(1);
+        }
+        console.error(
+          chalk.red("Error:"),
+          error instanceof Error ? error.message : error,
+        );
+        if (process.env.DEBUG || process.env.TRELLIS_DEBUG) {
+          console.error(error instanceof Error ? error.stack : error);
+        }
+        process.exit(1);
+      }
+    },
+  );
 
 program
   .command("platforms")

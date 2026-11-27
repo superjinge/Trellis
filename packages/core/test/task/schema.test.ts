@@ -140,4 +140,26 @@ describe("taskRecordSchema", () => {
     });
     expect("legacy_field" in parsed).toBe(false);
   });
+
+  it("parses optional workflow slug and rejects invalid workflow values", () => {
+    const parsed = taskRecordSchema.parse({
+      ...emptyTaskRecord({ id: "w", name: "w", title: "W" }),
+      workflow: "review-first",
+    });
+    expect(parsed.workflow).toBe("review-first");
+
+    expect(() =>
+      taskRecordSchema.parse({
+        ...emptyTaskRecord({ id: "w", name: "w", title: "W" }),
+        workflow: 123,
+      }),
+    ).toThrow(/task.workflow must be a string/);
+
+    expect(() =>
+      taskRecordSchema.parse({
+        ...emptyTaskRecord({ id: "w", name: "w", title: "W" }),
+        workflow: "../escape",
+      }),
+    ).toThrow(/task.workflow must match/);
+  });
 });

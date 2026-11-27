@@ -245,4 +245,29 @@ describe("loadTaskRecord / writeTaskRecord", () => {
 
     expect(fs.readFileSync(file, "utf-8")).toBe(before);
   });
+
+  it("round-trips optional workflow field and omits it when unset", () => {
+    const withWfDir = path.join(tmp, "05-13-with-wf");
+    writeTaskRecord({
+      taskDir: withWfDir,
+      record: emptyTaskRecord({
+        id: "wf",
+        name: "wf",
+        title: "With WF",
+        workflow: "review-first",
+      }),
+    });
+    const loaded = loadTaskRecord({ taskDir: withWfDir });
+    expect(loaded.workflow).toBe("review-first");
+
+    const plainDir = path.join(tmp, "05-13-plain");
+    writeTaskRecord({
+      taskDir: plainDir,
+      record: emptyTaskRecord({ id: "p", name: "p", title: "Plain" }),
+    });
+    const rawPlain = JSON.parse(
+      fs.readFileSync(path.join(plainDir, "task.json"), "utf-8"),
+    ) as Record<string, unknown>;
+    expect("workflow" in rawPlain).toBe(false);
+  });
 });
