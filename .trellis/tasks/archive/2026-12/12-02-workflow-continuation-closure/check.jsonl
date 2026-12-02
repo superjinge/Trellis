@@ -1,0 +1,5 @@
+{"file": ".trellis/spec/cli/backend/quality-guidelines.md", "reason": "Backend code standards, forbidden patterns, review gates"}
+{"file": ".trellis/spec/cli/backend/workflow-state-contract.md", "reason": "Verify regex backreference parity and OpenCode transform invariants"}
+{"file": ".trellis/spec/cli/backend/commands-workflow.md", "reason": "Verify marketplace native byte-identity and workflow parser contracts"}
+{"file": ".trellis/spec/cli/backend/filesystem-safety.md", "reason": "Verify dogfood twin sync and task_dir containment"}
+{"file": ".trellis/spec/cli/unit-test/conventions.md", "reason": "Verify test coverage for new pure functions and bug fixes"}

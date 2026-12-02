@@ -1,0 +1,7 @@
+{"file": ".trellis/spec/cli/backend/workflow-state-contract.md", "reason": "Breadcrumb marker syntax, strip regex parity, OpenCode transform contract"}
+{"file": ".trellis/spec/cli/backend/commands-workflow.md", "reason": "Workflow marketplace templates, native mirror parity, runtime parser contract"}
+{"file": ".trellis/spec/cli/backend/platform-integration.md", "reason": "Platform hooks, sub-agent injection, Cursor/Antigravity/Codex/Pi contracts"}
+{"file": ".trellis/spec/cli/backend/script-conventions.md", "reason": "Python 3.9+ standards, UTF-8 I/O, script exit codes for .trellis/scripts"}
+{"file": ".trellis/spec/cli/backend/filesystem-safety.md", "reason": "Dogfood twin sync, path containment, atomic writes"}
+{"file": ".trellis/spec/guides/cross-platform-thinking-guide.md", "reason": "macOS/Linux/Windows path & shell compatibility for Python hooks and templates"}
+{"file": ".trellis/spec/cli/unit-test/conventions.md", "reason": "Unit & integration test conventions"}
