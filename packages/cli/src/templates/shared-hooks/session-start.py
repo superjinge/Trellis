@@ -800,18 +800,26 @@ _BREADCRUMB_TAG_RE = re.compile(
     r"\[workflow-state:([A-Za-z0-9_-]+)\]\s*\n.*?\n\s*\[/workflow-state:\1\]",
     re.DOTALL,
 )
+# Keep in parity with common/workflow_phase.py, codex/hooks/session-start.py,
+# copilot/hooks/session-start.py, and opencode/lib/session-utils.js.
+_CONTINUATION_TAG_RE = re.compile(
+    r"\[trellis-continuation\]\s*\n(?:.*?\n)?\s*\[/trellis-continuation\]",
+    re.DOTALL,
+)
 
 
 def _strip_breadcrumb_tag_blocks(content: str) -> str:
-    """Remove `[workflow-state:STATUS]...[/workflow-state:STATUS]` blocks.
+    """Remove `[workflow-state:STATUS]...[/workflow-state:STATUS]` and
+    `[trellis-continuation]...[/trellis-continuation]` blocks.
 
     The tag blocks live inside `## Phase Index` (since v0.5.0-rc.0, when
     they were colocated with their phase summaries) and are consumed by the
-    UserPromptSubmit hook (`inject-workflow-state.py`). The session-start
-    payload already covers the full step bodies, so re-inlining the
-    breadcrumbs here would just duplicate context.
+    UserPromptSubmit hook (`inject-workflow-state.py`) or loaded on demand via
+    `get_context.py --mode continuation`. Re-inlining them here would duplicate
+    context.
     """
     stripped = _BREADCRUMB_TAG_RE.sub("", content)
+    stripped = _CONTINUATION_TAG_RE.sub("", stripped)
     stripped = re.sub(r"<!--.*?-->", "", stripped, flags=re.DOTALL)
     stripped = re.sub(r"^\[(?!/?workflow-state:)/?[^\]\n]+\]\s*\n?", "", stripped, flags=re.MULTILINE)
     return re.sub(r"\n{3,}", "\n\n", stripped).strip()
@@ -838,15 +846,16 @@ def _resolve_workflow_md(root: Path, input_data: dict) -> Path:
         return root / ".trellis" / "workflow.md"
 
 
-def _build_workflow_overview(workflow_path: Path) -> str:
+def _build_workflow_overview(workflow_path: Path, repo_root: Path | None = None) -> str:
     """Inject only the compact Phase Index summary for SessionStart."""
     content = read_file(workflow_path)
     if not content:
         return "No workflow.md found"
 
+    guide_rel = _repo_relative(repo_root, workflow_path) if repo_root else ".trellis/workflow.md"
     out_lines = [
         "# Development Workflow - Session Summary",
-        "Full guide: .trellis/workflow.md. Step detail: `python3 ./.trellis/scripts/get_context.py --mode phase --step <X.Y>`.",
+        f"Full guide: {guide_rel}. Step detail: `python3 ./.trellis/scripts/get_context.py --mode phase --step <X.Y>`.",
         "",
     ]
 
@@ -970,7 +979,7 @@ Trellis compact SessionStart context. Use it to orient the session; load details
     output.write("\n</current-state>\n\n")
 
     output.write("<trellis-workflow>\n")
-    output.write(_build_workflow_overview(_resolve_workflow_md(project_dir, hook_input)))
+    output.write(_build_workflow_overview(_resolve_workflow_md(project_dir, hook_input), project_dir))
     output.write("\n</trellis-workflow>\n\n")
 
     output.write("<guidelines>\n")

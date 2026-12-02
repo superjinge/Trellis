@@ -153,6 +153,30 @@ def workflow_md_for_task(repo_root: Path, task_dir: Path | None) -> Path:
     return _default_workflow_md(repo_root)
 
 
+def workflow_relative_path(
+    repo_root: Path,
+    workflow_path: Path,
+    fallback: str | None = None,
+) -> str:
+    """Format a resolved workflow path relative to ``repo_root`` (POSIX style).
+
+    Handles symlinked workspaces and macOS ``/var`` vs ``/private/var`` paths
+    by checking direct, ``repo_root.resolve()``, and both-resolved relative
+    paths before falling back.
+    """
+    candidates = (
+        (workflow_path, repo_root),
+        (workflow_path, repo_root.resolve()),
+        (workflow_path.resolve(), repo_root.resolve()),
+    )
+    for target, base in candidates:
+        try:
+            return target.relative_to(base).as_posix()
+        except ValueError:
+            continue
+    return fallback if fallback is not None else str(workflow_path)
+
+
 def resolve_workflow_md(
     repo_root: Path,
     input_data: dict | None = None,

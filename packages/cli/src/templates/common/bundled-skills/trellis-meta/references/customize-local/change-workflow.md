@@ -43,23 +43,26 @@ If the formal Phase 1 flow also needs to change, synchronize the Phase 1 section
 
 If the user wants only one platform to avoid sub-agents, first confirm whether that platform has a separate group in the workflow. Then change Phase 2 routing for that platform group instead of deleting all `trellis-implement` / `trellis-check` instructions across platforms.
 
-## `/trellis:continue` Route Table
+## Workflow-Owned Continuation (`[trellis-continuation]`)
 
-`/trellis:continue` resumes a task by deciding which phase step to load next. The decision combines `task.json.status` with the presence of artifacts inside the task directory. The mapping is fixed in the command itself; forks that add custom statuses must extend both the workflow.md tag block and this table.
+`/trellis:continue` and `/trellis:start` are thin, workflow-neutral entry points — they do not hardcode status-to-step route tables. Instead, the active workflow file (`.trellis/workflow.md` or `.trellis/workflows/<id>.md`) is the sole owner of continuation routing through a single `[trellis-continuation]...[/trellis-continuation]` block inside `## Phase Index`:
 
-| `status` | Artifact state | Resume at |
-| --- | --- | --- |
-| `planning` | `prd.md` missing | Phase 1.1 (load `trellis-brainstorm`) |
-| `planning` | lightweight task with `prd.md` complete | ask for start review, then run `task.py start` |
-| `planning` | complex task missing `design.md` or `implement.md` | complete missing planning artifacts |
-| `planning` | complex task has `prd.md`, `design.md`, and `implement.md` | ask for start review, then run `task.py start` |
-| `in_progress` | no implementation in conversation history | Phase 2.1 (`trellis-implement`) |
-| `in_progress` | implementation done, no `trellis-check` run | Phase 2.2 (`trellis-check`) |
-| `in_progress` | check passed | Phase 3.3 (spec update) → 3.4 (commit) |
-| `completed` | task is still in active tree | Phase 3.5 (run `/trellis:finish-work` to archive) |
+```md
+[trellis-continuation]
+Resume only the active task bound in `## CURRENT TASK` from `get_context.py`.
+Route by `task.json.status` and task artifacts:
+- `status=planning` → ...
+- `status=in_progress` → ...
+Load step details with `python3 ./.trellis/scripts/get_context.py --mode phase --step <X.Y> --platform <platform>`.
+[/trellis-continuation]
+```
 
-When you add a custom status (e.g. `in-review`), add a `[workflow-state:in-review]` block in `.trellis/workflow.md` for the per-turn breadcrumb AND extend this route table — usually by editing the `/trellis:continue` command file (`.{platform}/commands/trellis/continue.md` or equivalent) to add a row that decides where to resume from. Without the route entry, `/trellis:continue` will fall through to a default branch and the user will not land on the step you intended.
+Rules for workflow authors:
+
+- **Edit only the workflow file**: when adding custom steps (e.g., `2.2a`) or custom statuses (e.g., `in-review`), update the matching `[workflow-state:STATUS]` block and the `[trellis-continuation]` block in that workflow file. Do **not** edit platform `continue.md` / `start.md` files.
+- **Strict fail-closed contract**: `get_context.py --mode continuation` validates that the resolved workflow contains exactly one non-empty, well-formed `[trellis-continuation]` block and exits non-zero with `invalid_continuation_contract` otherwise (with no fallback to native routes).
+- **Verify after editing**: run `python3 ./.trellis/scripts/get_context.py --mode continuation` to confirm the contract extracts cleanly, and `python3 ./.trellis/scripts/get_context.py --mode phase` to confirm the block is stripped from the compact Phase Index overview.
 
 ## Notes
 
-`.trellis/workflow.md` is the local project workflow, not an immutable template. The user can adapt it to team habits. After editing it, platform entry files may still contain old descriptions, so inspect them too.
+`.trellis/workflow.md` (and any `.trellis/workflows/<id>.md` variants) are local project workflows, not immutable templates. You can adapt them to team habits without editing platform command templates.

@@ -15,15 +15,27 @@ Platform marker syntax in workflow.md:
 Provides:
     get_phase_index   - Extract the Phase Index section (no --step)
     get_step          - Extract a single step (#### X.X) section
+    extract_continuation - Parse and validate [trellis-continuation] block
+    get_continuation  - Resolve active workflow and extract continuation block
     filter_platform   - Strip platform blocks that don't include the given name
 """
 
 from __future__ import annotations
 
 import re
+from pathlib import Path
 
 from . import workflow_selection
 from .paths import get_repo_root
+
+
+class ContinuationContractError(ValueError):
+    """Raised when a workflow's [trellis-continuation] block is missing or invalid."""
+
+    def __init__(self, workflow_label: str, reason: str) -> None:
+        self.workflow_label = workflow_label
+        self.reason = reason
+        super().__init__(f"invalid_continuation_contract ({workflow_label}): {reason}")
 
 
 def _workflow_md_path():
@@ -37,6 +49,19 @@ _STEP_HEADING_RE = re.compile(r"^####\s+(\d+\.\d+[A-Za-z]?)\b.*$")
 
 # Phase Index starts here; Phase 1/2/3 step bodies follow; ends at Breadcrumbs.
 _PHASE_INDEX_HEADING = "## Phase Index"
+
+# Continuation block marker regexes (line-level parser + overview stripper).
+# Keep _CONTINUATION_TAG_RE in parity with shared-hooks/session-start.py,
+# codex/hooks/session-start.py, copilot/hooks/session-start.py, and
+# opencode/lib/session-utils.js.
+_CONT_OPEN_RE = re.compile(r"^\s*\[trellis-continuation\]\s*$")
+_CONT_CLOSE_RE = re.compile(r"^\s*\[/trellis-continuation\]\s*$")
+_CONT_MALFORMED_RE = re.compile(r"^\s*\[/?trellis-continuation[^\]]*\].*$")
+_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
+_CONTINUATION_TAG_RE = re.compile(
+    r"\[trellis-continuation\]\s*\n(?:.*?\n)?\s*\[/trellis-continuation\]\n?",
+    re.DOTALL,
+)
 
 
 def _read_workflow() -> str:
@@ -89,13 +114,117 @@ def get_phase_index() -> str:
 
     section = "\n".join(lines[start:end]).rstrip()
     # Strip [workflow-state:STATUS]...[/workflow-state:STATUS] blocks since
-    # they're injected separately by inject-workflow-state.py per-turn.
-    import re as _re
-    tag_re = _re.compile(
+    # they're injected separately by inject-workflow-state.py per-turn, and
+    # strip [trellis-continuation]...[/trellis-continuation] blocks since
+    # they're loaded on demand by --mode continuation.
+    tag_re = re.compile(
         r"\[workflow-state:([A-Za-z0-9_-]+)\]\s*\n.*?\n\s*\[/workflow-state:\1\]\n?",
-        _re.DOTALL,
+        re.DOTALL,
     )
-    return tag_re.sub("", section).rstrip() + "\n"
+    cleaned = tag_re.sub("", section)
+    cleaned = _CONTINUATION_TAG_RE.sub("", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned.rstrip() + "\n"
+
+
+def _workflow_label(repo_root: Path, workflow_path: Path) -> str:
+    return workflow_selection.workflow_relative_path(repo_root, workflow_path)
+
+
+def extract_continuation(
+    text: str,
+    workflow_label: str = ".trellis/workflow.md",
+) -> str:
+    """Parse and strictly validate the single [trellis-continuation] block.
+
+    Fail-closed: raises ContinuationContractError on missing, duplicate,
+    empty/whitespace, unclosed, orphan-closing, nested, or malformed markers.
+    """
+    in_block = False
+    in_outer_fence = False
+    fence_char = ""
+    fence_len = 0
+    blocks: list[list[str]] = []
+    current_lines: list[str] = []
+
+    for line in text.splitlines():
+        if not in_block:
+            fence_match = _FENCE_RE.match(line)
+            if fence_match:
+                marker = fence_match.group(1)
+                if not in_outer_fence:
+                    in_outer_fence = True
+                    fence_char = marker[0]
+                    fence_len = len(marker)
+                elif (
+                    marker[0] == fence_char
+                    and len(marker) >= fence_len
+                    and not line[fence_match.end():].strip()
+                ):
+                    in_outer_fence = False
+                    fence_char = ""
+                    fence_len = 0
+                continue
+            if in_outer_fence:
+                continue
+
+        if _CONT_OPEN_RE.match(line):
+            if in_block:
+                raise ContinuationContractError(
+                    workflow_label, "nested [trellis-continuation] block"
+                )
+            in_block = True
+            current_lines = []
+            continue
+
+        if _CONT_CLOSE_RE.match(line):
+            if not in_block:
+                raise ContinuationContractError(
+                    workflow_label, "unexpected closing [/trellis-continuation] tag"
+                )
+            in_block = False
+            blocks.append(current_lines)
+            current_lines = []
+            continue
+
+        if _CONT_MALFORMED_RE.match(line):
+            raise ContinuationContractError(
+                workflow_label, "mismatched continuation marker"
+            )
+
+        if in_block:
+            current_lines.append(line)
+
+    if in_block:
+        raise ContinuationContractError(
+            workflow_label, "unclosed [trellis-continuation] block"
+        )
+    if len(blocks) == 0:
+        raise ContinuationContractError(
+            workflow_label, "missing [trellis-continuation] block"
+        )
+    if len(blocks) > 1:
+        raise ContinuationContractError(
+            workflow_label, "duplicate [trellis-continuation] blocks"
+        )
+
+    body = "\n".join(blocks[0]).strip()
+    if not body:
+        raise ContinuationContractError(
+            workflow_label, "empty [trellis-continuation] block"
+        )
+    return body + "\n"
+
+
+def get_continuation(workflow_path: Path | None = None) -> str:
+    """Resolve active workflow and return its validated [trellis-continuation] body."""
+    repo_root = get_repo_root()
+    resolved = workflow_path if workflow_path is not None else workflow_selection.resolve_workflow_md(repo_root)
+    label = _workflow_label(repo_root, resolved)
+    if not resolved.is_file():
+        raise ContinuationContractError(label, "workflow file not found")
+    text = resolved.read_text(encoding="utf-8")
+    return extract_continuation(text, workflow_label=label)
 
 
 def get_step(step_id: str) -> str:

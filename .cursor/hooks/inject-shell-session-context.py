@@ -17,8 +17,10 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import queue
 import shlex
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -84,6 +86,11 @@ def _resolve_trellis_root(hook_input: dict[str, Any]) -> Path | None:
     payload_cwd = _string_value(hook_input.get("cwd"))
     if payload_cwd:
         candidates.append(Path(payload_cwd))
+    ws_paths = hook_input.get("workspacePaths")
+    if isinstance(ws_paths, list) and ws_paths:
+        first_ws = _string_value(ws_paths[0])
+        if first_ws:
+            candidates.append(Path(first_ws))
     try:
         candidates.append(Path(os.getcwd()))
     except OSError:
@@ -127,6 +134,16 @@ def _pending_shell_command(hook_input: dict[str, Any]) -> tuple[str, dict[str, A
     if command:
         return command, SHELL_EVENT_RESPONSE
 
+    tool_call = hook_input.get("toolCall")
+    if isinstance(tool_call, dict):
+        tc_args = tool_call.get("args")
+        if isinstance(tc_args, dict):
+            command = _string_value(tc_args.get("CommandLine") or tc_args.get("command"))
+            if command:
+                # Never emit decision="allow" for Antigravity run_command —
+                # that would bypass user sandbox/approval policies.
+                return command, None
+
     for key in TOOL_INPUT_KEYS:
         tool_input = hook_input.get(key)
         if not isinstance(tool_input, dict):
@@ -138,7 +155,7 @@ def _pending_shell_command(hook_input: dict[str, Any]) -> tuple[str, dict[str, A
     return "", None
 
 
-def _host_platform_name() -> str | None:
+def _host_platform_name(hook_input: dict[str, Any] | None = None) -> str | None:
     """Name the host from the config directory this hook was installed into.
 
     Every platform puts its hooks under its own dotted directory
@@ -148,9 +165,18 @@ def _host_platform_name() -> str | None:
     other hooks compute — a ticket keyed differently would write a session
     file no later hook ever reads.
     """
+    if isinstance(hook_input, dict) and (
+        isinstance(hook_input.get("workspacePaths"), list)
+        or isinstance(hook_input.get("artifactDirectoryPath"), str)
+        or isinstance(hook_input.get("toolCall"), dict)
+    ):
+        return "antigravity"
     for part in reversed(Path(sys.argv[0]).parts):
         if part.startswith(".") and part not in (".", "..") and len(part) > 1:
-            return part[1:]
+            name = part[1:]
+            if name in ("agents", "agent"):
+                return "antigravity"
+            return name
     return None
 
 
@@ -163,23 +189,84 @@ def _load_active_task_resolver(root: Path):
     return resolve_context_key
 
 
+def _is_shell_operator(token: str) -> bool:
+    return bool(token) and token[0] in ";|&<>()"
+
+
+def _is_python_runner(token: str) -> bool:
+    name = Path(token.strip("\"'").replace("\\", "/")).name.lower()
+    if name.endswith(".exe"):
+        name = name[:-4]
+    return (
+        name in {"python", "py", "pypy"}
+        or name.startswith("python3")
+        or name.startswith("python2")
+        or name.startswith("pypy3")
+    )
+
+
+def _is_script_invocation(tokens: list[str], index: int) -> bool:
+    """Return True when ``tokens[index]`` is executed as a script, not passed as an argument."""
+    cmd_start = index
+    while cmd_start > 0 and not _is_shell_operator(tokens[cmd_start - 1]):
+        cmd_start -= 1
+    prefix = tokens[cmd_start:index]
+
+    # Skip leading environment assignments (e.g. `FOO=1 python3 script.py`).
+    while prefix and "=" in prefix[0] and not prefix[0].startswith(("-", "/", ".")):
+        prefix = prefix[1:]
+
+    # Unwrap `env [VAR=VAL ...]`.
+    if prefix and Path(prefix[0].strip("\"'").replace("\\", "/")).name == "env":
+        prefix = prefix[1:]
+        while prefix and (
+            prefix[0].startswith("-")
+            or ("=" in prefix[0] and not prefix[0].startswith(("/", ".")))
+        ):
+            prefix = prefix[1:]
+
+    # Unwrap `uv run`.
+    if (
+        len(prefix) >= 2
+        and Path(prefix[0].strip("\"'").replace("\\", "/")).name.lower() in {"uv", "uv.exe"}
+        and prefix[1] == "run"
+    ):
+        prefix = prefix[2:]
+
+    if not prefix:
+        return True
+    if not _is_python_runner(prefix[0]):
+        return False
+    # Reject `-c` / `-m` where subsequent tokens are arguments, not a script path.
+    return all(arg.startswith("-") and arg not in {"-c", "-m"} for arg in prefix[1:])
+
+
 def _extract_task_subcommands(command: str) -> list[dict[str, str]]:
     try:
-        tokens = shlex.split(command, posix=os.name != "nt")
+        lexer = shlex.shlex(command, posix=os.name != "nt", punctuation_chars=True)
+        lexer.whitespace_split = True
+        lexer.commenters = ""
+        tokens = list(lexer)
     except ValueError:
         return []
 
     subcommands: list[dict[str, str]] = []
-    for index, token in enumerate(tokens[:-1]):
-        if Path(token.strip("\"'")).name != "task.py":
-            continue
-        name = tokens[index + 1]
-        if name not in SESSION_SUBCOMMANDS:
-            continue
-        item = {"name": name}
-        if name == "start" and index + 2 < len(tokens):
-            item["task_ref"] = tokens[index + 2]
-        subcommands.append(item)
+    for index, token in enumerate(tokens):
+        script_name = Path(token.strip("\"'").replace("\\", "/")).name
+        if script_name == "task.py" and index + 1 < len(tokens):
+            name = tokens[index + 1]
+            if name not in SESSION_SUBCOMMANDS:
+                continue
+            item = {"name": name}
+            if (
+                name == "start"
+                and index + 2 < len(tokens)
+                and not _is_shell_operator(tokens[index + 2])
+            ):
+                item["task_ref"] = tokens[index + 2]
+            subcommands.append(item)
+        elif script_name == "get_context.py" and _is_script_invocation(tokens, index):
+            subcommands.append({"script": "get_context.py", "name": "get_context"})
     return subcommands
 
 
@@ -249,42 +336,101 @@ def _write_ticket(
     )
 
 
-def main() -> int:
-    if os.environ.get("TRELLIS_HOOKS") == "0" or os.environ.get("TRELLIS_DISABLE_HOOKS") == "1":
-        return 0
+def _load_hook_input() -> dict:
+    """Read hook JSON without trusting host runners to close stdin.
 
+    Kiro IDE `runCommand` and similar hook runners can leave stdin open while
+    sending no payload. A plain `json.load(sys.stdin)` then blocks forever.
+    Normal hook runners write the complete JSON payload and close stdin, so the
+    short daemon read preserves that path while failing closed to `{}` for
+    non-piping hosts. The abandoned daemon thread is safe: interpreter
+    shutdown discards daemon threads outright (threading docs), so the
+    process exits without waiting for the pipe.
+    """
+    result_queue: "queue.Queue[str | Exception]" = queue.Queue(maxsize=1)
+
+    def _read() -> None:
+        """Read all of stdin onto the queue; never raises."""
+        try:
+            result_queue.put(sys.stdin.read())
+        except Exception as exc:
+            result_queue.put(exc)
+
+    reader = threading.Thread(target=_read, daemon=True)
+    reader.start()
     try:
-        hook_input = json.loads(sys.stdin.read())
+        raw = result_queue.get(timeout=0.2)
+    except queue.Empty:
+        return {}
+
+    if isinstance(raw, Exception):
+        return {}
+    try:
+        data = json.loads(raw) if raw.strip() else {}
     except (json.JSONDecodeError, ValueError):
-        hook_input = {}
-    if not isinstance(hook_input, dict):
-        hook_input = {}
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _is_antigravity_payload(hook_input: dict[str, Any]) -> bool:
+    return (
+        isinstance(hook_input.get("workspacePaths"), list)
+        or isinstance(hook_input.get("artifactDirectoryPath"), str)
+        or isinstance(hook_input.get("toolCall"), dict)
+    )
+
+
+def _is_antigravity_script_path() -> bool:
+    return any(part in (".agents", ".agent") for part in Path(sys.argv[0]).parts)
+
+
+def _exit_noop(is_antigravity: bool) -> int:
+    if is_antigravity:
+        # Antigravity 1.4.1+ / 2.0 treats `{}` on PreToolUse as a fail-closed
+        # deny with an empty reason; emit explicit `decision: "ask"` so the
+        # host's normal approval/sandbox policy applies without weakening it.
+        print('{"decision": "ask"}')
+    return 0
+
+
+def main() -> int:
+    """Write a shell-session identity ticket for pending task.py commands."""
+    if os.environ.get("TRELLIS_HOOKS") == "0" or os.environ.get("TRELLIS_DISABLE_HOOKS") == "1":
+        return _exit_noop(_is_antigravity_script_path())
+
+    hook_input = _load_hook_input()
+    is_antigravity = _is_antigravity_payload(hook_input)
 
     command, response = _pending_shell_command(hook_input)
     subcommands = _extract_task_subcommands(command)
     if not subcommands:
-        return 0
+        return _exit_noop(is_antigravity)
 
     root = _resolve_trellis_root(hook_input)
     if root is None:
-        return 0
+        return _exit_noop(is_antigravity)
 
     if not _has_context_identity(hook_input):
-        return 0
+        return _exit_noop(is_antigravity)
 
-    platform_name = _host_platform_name()
+    platform_name = _host_platform_name(hook_input)
     resolve_context_key = _load_active_task_resolver(root)
     context_key = resolve_context_key(hook_input, platform=platform_name)
     if not context_key:
-        return 0
+        return _exit_noop(is_antigravity)
 
     try:
         _write_ticket(root, hook_input, context_key, command, platform_name, subcommands)
     except OSError:
-        return 0
+        return _exit_noop(is_antigravity)
 
     if response is not None:
         print(json.dumps(response, ensure_ascii=False))
+    elif is_antigravity:
+        # Antigravity PreToolUse requires an explicit `decision`; `{}` is
+        # treated as a fail-closed deny on 1.4.1+ / 2.0. `"ask"` preserves the
+        # host's normal command approval/sandbox policy.
+        print('{"decision": "ask"}')
     return 0
 
 

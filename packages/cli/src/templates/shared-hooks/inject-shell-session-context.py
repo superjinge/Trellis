@@ -189,23 +189,84 @@ def _load_active_task_resolver(root: Path):
     return resolve_context_key
 
 
+def _is_shell_operator(token: str) -> bool:
+    return bool(token) and token[0] in ";|&<>()"
+
+
+def _is_python_runner(token: str) -> bool:
+    name = Path(token.strip("\"'").replace("\\", "/")).name.lower()
+    if name.endswith(".exe"):
+        name = name[:-4]
+    return (
+        name in {"python", "py", "pypy"}
+        or name.startswith("python3")
+        or name.startswith("python2")
+        or name.startswith("pypy3")
+    )
+
+
+def _is_script_invocation(tokens: list[str], index: int) -> bool:
+    """Return True when ``tokens[index]`` is executed as a script, not passed as an argument."""
+    cmd_start = index
+    while cmd_start > 0 and not _is_shell_operator(tokens[cmd_start - 1]):
+        cmd_start -= 1
+    prefix = tokens[cmd_start:index]
+
+    # Skip leading environment assignments (e.g. `FOO=1 python3 script.py`).
+    while prefix and "=" in prefix[0] and not prefix[0].startswith(("-", "/", ".")):
+        prefix = prefix[1:]
+
+    # Unwrap `env [VAR=VAL ...]`.
+    if prefix and Path(prefix[0].strip("\"'").replace("\\", "/")).name == "env":
+        prefix = prefix[1:]
+        while prefix and (
+            prefix[0].startswith("-")
+            or ("=" in prefix[0] and not prefix[0].startswith(("/", ".")))
+        ):
+            prefix = prefix[1:]
+
+    # Unwrap `uv run`.
+    if (
+        len(prefix) >= 2
+        and Path(prefix[0].strip("\"'").replace("\\", "/")).name.lower() in {"uv", "uv.exe"}
+        and prefix[1] == "run"
+    ):
+        prefix = prefix[2:]
+
+    if not prefix:
+        return True
+    if not _is_python_runner(prefix[0]):
+        return False
+    # Reject `-c` / `-m` where subsequent tokens are arguments, not a script path.
+    return all(arg.startswith("-") and arg not in {"-c", "-m"} for arg in prefix[1:])
+
+
 def _extract_task_subcommands(command: str) -> list[dict[str, str]]:
     try:
-        tokens = shlex.split(command, posix=os.name != "nt")
+        lexer = shlex.shlex(command, posix=os.name != "nt", punctuation_chars=True)
+        lexer.whitespace_split = True
+        lexer.commenters = ""
+        tokens = list(lexer)
     except ValueError:
         return []
 
     subcommands: list[dict[str, str]] = []
-    for index, token in enumerate(tokens[:-1]):
-        if Path(token.strip("\"'")).name != "task.py":
-            continue
-        name = tokens[index + 1]
-        if name not in SESSION_SUBCOMMANDS:
-            continue
-        item = {"name": name}
-        if name == "start" and index + 2 < len(tokens):
-            item["task_ref"] = tokens[index + 2]
-        subcommands.append(item)
+    for index, token in enumerate(tokens):
+        script_name = Path(token.strip("\"'").replace("\\", "/")).name
+        if script_name == "task.py" and index + 1 < len(tokens):
+            name = tokens[index + 1]
+            if name not in SESSION_SUBCOMMANDS:
+                continue
+            item = {"name": name}
+            if (
+                name == "start"
+                and index + 2 < len(tokens)
+                and not _is_shell_operator(tokens[index + 2])
+            ):
+                item["task_ref"] = tokens[index + 2]
+            subcommands.append(item)
+        elif script_name == "get_context.py" and _is_script_invocation(tokens, index):
+            subcommands.append({"script": "get_context.py", "name": "get_context"})
     return subcommands
 
 

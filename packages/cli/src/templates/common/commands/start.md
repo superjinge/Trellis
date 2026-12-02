@@ -5,7 +5,7 @@ Initialize a Trellis-managed development session. This platform has no session-s
 ---
 
 ## Step 1: Current state
-Identity, git status, current task, active tasks, journal location.
+Identity, resolved active workflow, git status, current task, active tasks, journal location.
 
 ```bash
 {{PYTHON_CMD}} ./.trellis/scripts/get_context.py
@@ -14,13 +14,13 @@ Identity, git status, current task, active tasks, journal location.
 If this output includes a line beginning `Trellis update available:`, copy the full line verbatim when summarizing session context. Do not shorten operational command hints.
 
 ## Step 2: Workflow overview
-Compact Phase Index, request triage rules, planning artifact contract, and the step-detail command.
+Compact Phase Index, request triage rules, planning artifact contract, and the step-detail command from the active workflow.
 
 ```bash
 {{PYTHON_CMD}} ./.trellis/scripts/get_context.py --mode phase
 ```
 
-Full guide in `.trellis/workflow.md` (read on demand).
+Full guide lives in the resolved `Workflow:` path reported in Step 1 (read on demand).
 
 ## Step 3: Guideline indexes
 Discover packages + spec layers, then read each relevant index file.
@@ -34,15 +34,18 @@ cat .trellis/spec/<package>/<layer>/index.md   # for each relevant layer
 Index files list the specific guideline docs to read when you actually start coding.
 
 ## Step 4: Decide next action
-From Step 1 you know the current task and status. Check the task directory:
+From Step 1 you know whether this session has a bound active task:
 
-- **Active task status `planning` + no `prd.md`** → Phase 1.1. Load the `trellis-brainstorm` skill.
-- **Active task status `planning` + `prd.md` exists** → stay in Phase 1. Lightweight tasks can be PRD-only; complex tasks need `design.md` + `implement.md`. Load the relevant Phase 1 step detail before `task.py start`.
-- **Active task status `in_progress`** → Phase 2 step 2.1. Load the step detail:
+- **No active task** → follow the Request Triage rules from Step 2. Classify first and ask for task-creation consent before creating any Trellis task; if the user declines, skip Trellis for this session.
+- **Active task bound** → load the active workflow's continuation contract:
   ```bash
-  {{PYTHON_CMD}} ./.trellis/scripts/get_context.py --mode phase --step 2.1 --platform {{CLI_FLAG}}
+  {{PYTHON_CMD}} ./.trellis/scripts/get_context.py --mode continuation --platform {{CLI_FLAG}}
   ```
-- **No active task** → classify first. For simple conversation / small task, ask only whether this turn should create a Trellis task. For complex work, ask whether you may create a Trellis task and enter planning. If the user says no, skip Trellis for this session.
+  Follow the returned continuation contract, and load step detail on demand with:
+  ```bash
+  {{PYTHON_CMD}} ./.trellis/scripts/get_context.py --mode phase --step <X.Y> --platform {{CLI_FLAG}}
+  ```
+  If `--mode continuation` exits non-zero with `invalid_continuation_contract`, stop and report the error rather than guessing a route.
 
 ---
 
@@ -56,4 +59,4 @@ From Step 1 you know the current task and status. Check the task directory:
 | Stuck / fixed same bug multiple times | `trellis-break-loop` |
 | Learned something worth capturing | `trellis-update-spec` |
 
-Full rules + anti-rationalization table in `.trellis/workflow.md`.
+Full workflow rules live in the resolved `Workflow:` file reported by Step 1.

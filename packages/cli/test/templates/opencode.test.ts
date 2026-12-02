@@ -1619,4 +1619,81 @@ describe("opencode context injection limits (issue #441)", () => {
       expect(prompt).not.toContain("IGNORED_TXT_CONTENT");
     });
   });
+
+  describe("opencode session-utils multi-workflow resolution & continuation stripping", () => {
+    let dir: string;
+
+    beforeEach(() => {
+      dir = mkdtempSync(join(tmpdir(), "trellis-oc-wf-"));
+      mkdirSync(join(dir, ".trellis", "workflows"), { recursive: true });
+      mkdirSync(join(dir, ".trellis", "tasks", "01-demo"), { recursive: true });
+      mkdirSync(join(dir, ".trellis", ".runtime", "sessions"), { recursive: true });
+      writeFileSync(join(dir, ".trellis", ".developer"), "name=tester\n", "utf-8");
+      writeFileSync(
+        join(dir, ".trellis", "workflow.md"),
+        [
+          "# Global Workflow",
+          "## Phase Index",
+          "- 2.1 Implement (GLOBAL)",
+          "[trellis-continuation]",
+          "CONT_GLOBAL_SECRET",
+          "[/trellis-continuation]",
+          "## Phase 1: Plan",
+        ].join("\n"),
+        "utf-8",
+      );
+      writeFileSync(
+        join(dir, ".trellis", "workflows", "review-first.md"),
+        [
+          "# Review-First Workflow",
+          "## Phase Index",
+          "- 2.2a Expert review (REVIEW_FIRST)",
+          "[trellis-continuation]",
+          "CONT_REVIEW_FIRST_SECRET",
+          "[/trellis-continuation]",
+          "## Phase 1: Plan",
+        ].join("\n"),
+        "utf-8",
+      );
+      writeFileSync(
+        join(dir, ".trellis", "tasks", "01-demo", "task.json"),
+        JSON.stringify({ status: "in_progress", workflow: "review-first" }),
+        "utf-8",
+      );
+      writeFileSync(
+        join(dir, ".trellis", ".runtime", "sessions", "opencode_sess-wf.json"),
+        JSON.stringify({ current_task: ".trellis/tasks/01-demo" }),
+        "utf-8",
+      );
+    });
+
+    afterEach(() => {
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    it("resolves per-task workflow pin, emits dynamic Full guide, and strips [trellis-continuation]", () => {
+      const ctx = new TrellisContext(dir);
+      const output = buildSessionContext(ctx, { sessionID: "sess-wf" });
+
+      expect(output).toContain("Full guide: .trellis/workflows/review-first.md.");
+      expect(output).not.toContain("Full guide: .trellis/workflow.md.");
+      expect(output).toContain("2.2a Expert review (REVIEW_FIRST)");
+      expect(output).not.toContain("[trellis-continuation]");
+      expect(output).not.toContain("CONT_REVIEW_FIRST_SECRET");
+    });
+
+    it("falls back to config.yaml default_workflow when no task pin is active", () => {
+      writeFileSync(
+        join(dir, ".trellis", "config.yaml"),
+        "default_workflow: review-first\n",
+        "utf-8",
+      );
+      const ctx = new TrellisContext(dir);
+      const output = buildSessionContext(ctx, { sessionID: "sess-unpinned" });
+
+      expect(output).toContain("Full guide: .trellis/workflows/review-first.md.");
+      expect(output).toContain("2.2a Expert review (REVIEW_FIRST)");
+      expect(output).not.toContain("CONT_REVIEW_FIRST_SECRET");
+    });
+  });
 });

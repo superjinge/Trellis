@@ -1,6 +1,6 @@
 # Continue Current Task
 
-Resume work on the current task — pick up at the right phase/step in `.trellis/workflow.md`.
+Resume work on the currently bound active task using the active workflow's continuation contract.
 
 ---
 
@@ -10,47 +10,36 @@ Resume work on the current task — pick up at the right phase/step in `.trellis
 python3 ./.trellis/scripts/get_context.py
 ```
 
-Confirms: current task, git state, recent commits.
+Confirms: `## CURRENT TASK` binding, resolved `Workflow:`, git state, and recent commits.
 
-## Step 2: Load the Phase Index
+## Step 2: Verify Current Task Binding
 
-```bash
-python3 ./.trellis/scripts/get_context.py --mode phase
-```
+Inspect `## CURRENT TASK` from Step 1:
 
-Shows the Phase Index (Plan / Execute / Finish) with routing + skill mapping.
+- If `## CURRENT TASK` is `(none)` (or reports a stale, ambiguous, or unreadable task state), **stop and report `no_current_task`** (or the exact resolver diagnostic).
+- Do **not** create a task automatically and do **not** pick or guess a task from `## ACTIVE TASKS`.
 
-## Step 3: Decide Where You Are
+## Step 3: Load the Workflow Continuation Contract
 
-`get_context.py` shows the active task's `status` field. Route by `status` + artifact presence. This command replaces the user needing to remember the Trellis flow; it does not itself approve implementation.
-
-- `status=planning` + no `prd.md` → **1.1** (load `trellis-brainstorm`)
-- `status=planning` + `prd.md` only → decide whether the task is lightweight or complex. Lightweight can move to **1.4** review; complex returns to **1.1** to add `design.md` + `implement.md`.
-- `status=planning` + complex artifacts complete + sub-agent jsonl not curated (empty, or only a legacy `_example` placeholder row) → **1.3**
-- `status=planning` + required artifacts complete + required jsonl curated or inline mode → **1.4** (ask for start review; only run `task.py start` after user confirms)
-- `status=in_progress` + implementation not started → **2.1**
-- `status=in_progress` + implementation done, not yet checked → **2.2**
-- `status=in_progress` + check passed → **3.3** (spec update) → **3.4** (commit)
-- `status=completed` (rare; usually archived immediately) → archive flow
-
-Phase rules (full detail in `.trellis/workflow.md`):
-
-1. Run steps **in order** within a phase — `[required]` steps must not be skipped
-2. `[once]` steps are already done if the required output exists. `prd.md` alone can be enough only for lightweight tasks; complex tasks also need `design.md` and `implement.md`.
-3. You may go back to an earlier phase if discoveries require it
-
-## Step 4: Load the Specific Step
-
-Once you know which step to resume at:
+Once an active task is confirmed, load the continuation rules owned by the active workflow:
 
 ```bash
-python3 ./.trellis/scripts/get_context.py --mode phase --step <X.X> --platform cursor
+python3 ./.trellis/scripts/get_context.py --mode continuation --platform cursor
 ```
 
-Follow the loaded instructions. After each `[required]` step completes, move to the next.
+- If this command exits non-zero with `invalid_continuation_contract`, **stop and report the exact error**. Do not fall back to any built-in or guessed route table.
+- This command helps locate the next workflow step; it does not by itself authorize implementation or bypass planning review gates.
+
+## Step 4: Follow the Contract and Load Step Detail
+
+Follow the continuation contract returned in Step 3. When it directs you to a workflow step, load that step's detailed instructions on demand:
+
+```bash
+python3 ./.trellis/scripts/get_context.py --mode phase --step <X.Y> --platform cursor
+```
 
 ---
 
 ## Reference
 
-Full workflow and detailed phase steps live in `.trellis/workflow.md`. This command is only an entry point — the canonical guidance is there.
+Continuation rules and detailed phase steps live in the resolved active workflow reported by `get_context.py`. This command is a thin, workflow-neutral entry point.

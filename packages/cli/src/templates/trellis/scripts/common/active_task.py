@@ -408,7 +408,23 @@ def _task_refs_match(left: str | None, right: str | None, repo_root: Path) -> bo
 
 
 def _pending_ticket_matches_args(ticket: dict[str, Any], repo_root: Path) -> bool:
-    if Path(sys.argv[0]).name != "task.py":
+    script_name = Path(sys.argv[0]).name
+    subcommands = ticket.get("subcommands")
+    if not isinstance(subcommands, list):
+        return False
+
+    if script_name == "get_context.py":
+        for subcommand in subcommands:
+            if not isinstance(subcommand, dict):
+                continue
+            if (
+                _string_value(subcommand.get("name")) == "get_context"
+                or _string_value(subcommand.get("script")) == "get_context.py"
+            ):
+                return True
+        return False
+
+    if script_name != "task.py":
         return False
     args = tuple(sys.argv[1:])
     if not args:
@@ -416,10 +432,6 @@ def _pending_ticket_matches_args(ticket: dict[str, Any], repo_root: Path) -> boo
 
     command_name = args[0]
     if command_name not in TASK_SESSION_COMMANDS:
-        return False
-
-    subcommands = ticket.get("subcommands")
-    if not isinstance(subcommands, list):
         return False
 
     for subcommand in subcommands:

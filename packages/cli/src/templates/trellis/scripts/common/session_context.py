@@ -21,6 +21,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from . import workflow_selection
 from .active_task import resolve_context_key
 from .config import get_git_packages
 from .git import run_git
@@ -491,6 +492,15 @@ def get_update_hint(repo_root: Path, context_key: str | None = None) -> str | No
 # JSON Output
 # =============================================================================
 
+def _resolve_workflow_relative(repo_root: Path) -> str:
+    workflow_path = workflow_selection.resolve_workflow_md(repo_root)
+    return workflow_selection.workflow_relative_path(
+        repo_root,
+        workflow_path,
+        fallback=f"{DIR_WORKFLOW}/workflow.md",
+    )
+
+
 def get_context_json(repo_root: Path | None = None) -> dict:
     """Get context as a dictionary.
 
@@ -537,6 +547,7 @@ def get_context_json(repo_root: Path | None = None) -> dict:
 
     result = {
         "developer": developer or "",
+        "workflow": _resolve_workflow_relative(repo_root),
         "git": {
             "isRepo": root_git_info["isRepo"],
             "branch": root_git_info["branch"],
@@ -714,6 +725,7 @@ def get_context_text(repo_root: Path | None = None) -> str:
     lines.append(f"Workspace: {DIR_WORKFLOW}/{DIR_WORKSPACE}/{developer}/")
     lines.append(f"Tasks: {DIR_WORKFLOW}/{DIR_TASKS}/")
     lines.append(f"Spec: {DIR_WORKFLOW}/{DIR_SPEC}/")
+    lines.append(f"Workflow: {_resolve_workflow_relative(repo_root)}")
     lines.append("")
 
     lines.append("========================================")

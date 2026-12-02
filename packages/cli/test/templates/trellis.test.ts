@@ -330,6 +330,112 @@ describe("trellis template constants", () => {
     expect(taskError).toContain("valid JSON object with a non-empty status");
   });
 
+  it("all built-in and marketplace workflows carry a single non-empty [trellis-continuation] block", () => {
+    const repoRoot = fs.existsSync(path.join(process.cwd(), "marketplace"))
+      ? process.cwd()
+      : path.resolve(process.cwd(), "../..");
+    const workflows = [
+      path.join(repoRoot, "packages/cli/src/templates/trellis/workflow.md"),
+      path.join(repoRoot, "marketplace/workflows/native/workflow.md"),
+      path.join(repoRoot, "marketplace/workflows/tdd/workflow.md"),
+      path.join(
+        repoRoot,
+        "marketplace/workflows/channel-driven-subagent-dispatch/workflow.md",
+      ),
+      path.join(repoRoot, ".trellis/workflow.md"),
+    ];
+
+    for (const wfPath of workflows) {
+      const content = fs.readFileSync(wfPath, "utf-8");
+      const matches = [
+        ...content.matchAll(
+          /^\s*\[trellis-continuation\]\s*\n([\s\S]*?)\n\s*\[\/trellis-continuation\]\s*$/gm,
+        ),
+      ];
+      expect(matches, `${wfPath} must have exactly one continuation block`).toHaveLength(1);
+      expect(matches[0][1].trim().length, `${wfPath} continuation body must be non-empty`).toBeGreaterThan(0);
+      expect(matches[0][1], `${wfPath} continuation must require exact CURRENT TASK binding`).toContain("CURRENT TASK");
+    }
+
+    // Dogfood workflow.md stays byte-identical to bundled native workflow
+    expect(
+      fs.readFileSync(path.join(repoRoot, ".trellis/workflow.md"), "utf-8"),
+    ).toBe(workflowMdTemplate);
+
+    // Step 1.4 explicitly restricts task.py start to the main session
+    expect(stepSection("1.4")).toContain("main session only");
+  });
+
+  it("canonical start and continue entries are workflow-neutral and delegate to --mode continuation", () => {
+    const repoRoot = fs.existsSync(path.join(process.cwd(), "marketplace"))
+      ? process.cwd()
+      : path.resolve(process.cwd(), "../..");
+    const continueMd = fs.readFileSync(
+      path.join(repoRoot, "packages/cli/src/templates/common/commands/continue.md"),
+      "utf-8",
+    );
+    const startMd = fs.readFileSync(
+      path.join(repoRoot, "packages/cli/src/templates/common/commands/start.md"),
+      "utf-8",
+    );
+    const copilotStart = fs.readFileSync(
+      path.join(repoRoot, "packages/cli/src/templates/copilot/prompts/start.prompt.md"),
+      "utf-8",
+    );
+
+    expect(continueMd).toContain("no_current_task");
+    for (const [label, content] of [
+      ["common continue.md", continueMd],
+      ["common start.md", startMd],
+      ["copilot start.prompt.md", copilotStart],
+    ] as const) {
+      expect(content, label).toContain("get_context.py --mode continuation");
+      expect(content, label).toContain("invalid_continuation_contract");
+      expect(content, label).not.toContain("→ **2.2**");
+      expect(content, label).not.toContain("→ **1.1**");
+      expect(content, label).not.toContain("--step 2.1");
+      expect(content, label).not.toContain(".trellis/workflow.md");
+    }
+  });
+
+  it("all platform trellis-implement and trellis-check templates forbid task.py lifecycle commands", () => {
+    const repoRoot = fs.existsSync(path.join(process.cwd(), "marketplace"))
+      ? process.cwd()
+      : path.resolve(process.cwd(), "../..");
+    const templatesRoot = path.join(repoRoot, "packages/cli/src/templates");
+
+    const agentFiles: string[] = [];
+    const walk = (dir: string) => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          walk(full);
+        } else if (
+          /^(trellis-)?(implement|check)\.(md|json|toml)$/.test(entry.name) &&
+          (full.includes("/agents/") || full.includes("/droids/"))
+        ) {
+          agentFiles.push(full);
+        }
+      }
+    };
+    walk(templatesRoot);
+
+    expect(agentFiles.length).toBeGreaterThanOrEqual(36);
+    for (const file of agentFiles) {
+      const raw = fs.readFileSync(file, "utf-8");
+      const text = file.endsWith(".json")
+        ? (JSON.parse(raw) as { prompt: string }).prompt
+        : raw;
+      expect(text, `${file} must forbid task.py create`).toContain("task.py create");
+      expect(text, `${file} must forbid task.py start`).toContain("task.py start");
+      expect(text, `${file} must forbid task.py finish`).toContain("task.py finish");
+      expect(text, `${file} must forbid task.py archive`).toContain("task.py archive");
+      expect(text, `${file} must not hardcode .trellis/workflow.md as workflow context`).not.toContain(
+        "- `.trellis/workflow.md` - Project workflow",
+      );
+    }
+  });
+
   it("gitignoreTemplate contains ignore patterns", () => {
     expect(gitignoreTemplate).toContain(".developer");
     expect(gitignoreTemplate).toContain("__pycache__");

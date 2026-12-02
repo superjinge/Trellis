@@ -29,7 +29,9 @@ from .packages_context import (
 )
 from .trellis_config import read_trellis_config
 from .workflow_phase import (
+    ContinuationContractError,
     filter_platform,
+    get_continuation,
     get_phase_index,
     get_step,
     resolve_effective_platform,
@@ -57,9 +59,9 @@ def main() -> None:
     parser.add_argument(
         "--mode",
         "-m",
-        choices=["default", "record", "packages", "phase"],
+        choices=["default", "record", "packages", "phase", "continuation"],
         default="default",
-        help="Output mode: default (full context), record (for record-session), packages (package info only), phase (workflow step extraction)",
+        help="Output mode: default (full context), record (for record-session), packages (package info only), phase (workflow step extraction), continuation (workflow-owned task continuation contract)",
     )
     parser.add_argument(
         "--step",
@@ -67,7 +69,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--platform",
-        help="Platform name for --mode phase, e.g. cursor, claude-code. Filters platform-tagged blocks.",
+        help="Platform name for --mode phase or --mode continuation, e.g. cursor, claude-code. Filters platform-tagged blocks.",
     )
 
     args = parser.parse_args()
@@ -89,6 +91,17 @@ def main() -> None:
                 parser.exit(2, f"Step not found: {args.step}\n")
             else:
                 parser.exit(2, "Phase Index section not found in workflow.md\n")
+        if args.platform:
+            effective = resolve_effective_platform(
+                args.platform, read_trellis_config()
+            )
+            content = filter_platform(content, effective)
+        print(content, end="")
+    elif args.mode == "continuation":
+        try:
+            content = get_continuation()
+        except ContinuationContractError as exc:
+            parser.exit(2, f"{exc}\n")
         if args.platform:
             effective = resolve_effective_platform(
                 args.platform, read_trellis_config()

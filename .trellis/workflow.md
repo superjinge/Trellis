@@ -52,8 +52,10 @@ python3 ./.trellis/scripts/task.py list [--mine] [--status <s>]
 python3 ./.trellis/scripts/task.py list-archive
 
 # Code-spec context (injected into implement/check agents via JSONL).
-# `implement.jsonl` / `check.jsonl` are seeded on `task create` for sub-agent-capable
-# platforms; the AI curates real spec + research entries during planning when needed.
+# `implement.jsonl` / `check.jsonl` are seeded (empty) on `task create` for sub-agent-capable
+# platforms; the AI curates real spec + research entries during planning. `validate` fails
+# and `start` refuses while a seeded manifest is still empty — sub-agents would run with
+# zero spec context. Pass `start --allow-empty-context` when that is intentional.
 python3 ./.trellis/scripts/task.py add-context <name> <action> <file> <reason>
 python3 ./.trellis/scripts/task.py list-context <name> [action]
 python3 ./.trellis/scripts/task.py validate <name>
@@ -94,6 +96,7 @@ python3 ./.trellis/scripts/add_session.py --title "Title" --commit "hash" --summ
 python3 ./.trellis/scripts/get_context.py                            # full session runtime
 python3 ./.trellis/scripts/get_context.py --mode packages            # available packages + spec layers
 python3 ./.trellis/scripts/get_context.py --mode phase --step <X.Y>  # detailed guide for a workflow step
+python3 ./.trellis/scripts/get_context.py --mode continuation        # workflow-owned task continuation contract
 ```
 
 ---
@@ -121,6 +124,7 @@ python3 ./.trellis/scripts/get_context.py --mode phase --step <X.Y>  # detailed 
 
   TAG ↔ PHASE scoping:
     [workflow-state:no_task]      → no active task; before Phase 1
+    [workflow-state:task_error]   → active task record is unreadable; repair it before continuing
     [workflow-state:planning]     → all of Phase 1 (status='planning')
     [workflow-state:planning-inline] → Codex inline variant of Phase 1
     [workflow-state:in_progress]  → Phase 2 + Phase 3.2-3.4
@@ -180,6 +184,14 @@ No active task. First classify the current turn and ask for task-creation consen
 Simple conversation / small task: ask only whether this turn should create a Trellis task. If the user says no, skip Trellis for this session.
 Complex task: ask the user if you can create a Trellis task and enter the planning phase. If the user says no, explain, clarify scope, or suggest a smaller split.
 [/workflow-state:no_task]
+
+<!-- Per-turn breadcrumb: shown when the active task record cannot be read. -->
+
+[workflow-state:task_error]
+The active task record could not be read. Do not create or activate another task.
+Inspect the task directory named above and repair its task.json. It must be a valid JSON object with a non-empty status.
+Preserve existing task fields and artifacts. If the correct status cannot be determined safely, ask the user before reconstructing the record.
+[/workflow-state:task_error]
 
 ### Phase 1: Plan
 - 1.0 Create task `[required · once]` (only after task-creation consent)
@@ -295,6 +307,29 @@ When a user request matches one of these intents inside an active task, route fi
 - Task creation approval is not implementation approval; implementation waits for `task.py start` after artifact review.
 - PRD-only is valid for lightweight tasks; complex tasks need `design.md` + `implement.md`.
 - Planning must be persisted to task artifacts; checks must run before reporting completion.
+
+<!-- Workflow-owned continuation contract: extracted on demand by
+     `get_context.py --mode continuation` for `/trellis:continue` and
+     `/trellis:start` (stripped from SessionStart and `--mode phase`). -->
+
+[trellis-continuation]
+Resume only the active task bound in `## CURRENT TASK` from `get_context.py` (never infer or pick a task from `## ACTIVE TASKS`).
+If the active task pointer is missing, stale, conflicting, or unreadable, stop and report that state before doing any work.
+
+Route by `task.json.status` and existing task artifacts:
+- `status=planning`, no `prd.md` → **1.1** (`trellis-brainstorm`: write `prd.md`, stay in planning)
+- `status=planning`, `prd.md` only → classify lightweight vs complex:
+  - lightweight → **1.4** (review gate before `task.py start`)
+  - complex → **1.1** (complete `design.md` and `implement.md` before start)
+- `status=planning`, required artifacts complete + sub-agent `implement.jsonl` / `check.jsonl` empty or seed-only → **1.3** (curate spec/research manifests)
+- `status=planning`, required artifacts + manifests complete (or inline mode) → **1.4** (ask user for review; run `task.py start` in the **main session only** after explicit confirmation — never delegate `task.py start` to a sub-agent)
+- `status=in_progress`, implementation not started or incomplete → **2.1**
+- `status=in_progress`, implementation done, not yet checked → **2.2**
+- `status=in_progress`, check passed → **3.3** (spec update) → **3.4** (commit) → `/trellis:finish-work`
+- `status=completed` → archive / `/trellis:finish-work` (if working tree is dirty, return to **3.4** first)
+
+Load detailed instructions for the chosen step via `python3 ./.trellis/scripts/get_context.py --mode phase --step <X.Y> --platform <platform>`.
+[/trellis-continuation]
 
 ### Loading Step Detail
 
@@ -442,6 +477,8 @@ After artifact review, flip the task status to `in_progress`:
 ```bash
 python3 ./.trellis/scripts/task.py start <task-dir>
 ```
+
+Run `task.py start` in the **main session only** — never delegate `task.py start` (or `create` / `finish` / `archive`) to a sub-agent, because running it in a child session binds the session pointer to the child instead of the main session.
 
 If another unfinished task is active, this command refuses without changing either task or the session pointer. Use `start <task-dir> --switch` only when the user has authorized replacing that active task; do not add the flag merely to bypass the refusal. Restarting the same task does not require it.
 
@@ -662,6 +699,7 @@ All tag blocks live in the `## Phase Index` section above, immediately after eac
 | Scope | Corresponding tag |
 |---|---|
 | No active task (before Phase 1) | `[workflow-state:no_task]` (after the Phase Index ASCII art) |
+| Active task record unreadable | `[workflow-state:task_error]` (repair the existing task before continuing) |
 | All of Phase 1 (task created → ready for implementation) | `[workflow-state:planning]` (after Phase 1 summary) |
 | Codex inline Phase 1 | `[workflow-state:planning-inline]` |
 | Phase 2 + Phase 3.2–3.4 (implementation + check + wrap-up) | `[workflow-state:in_progress]` (after Phase 2 summary) |

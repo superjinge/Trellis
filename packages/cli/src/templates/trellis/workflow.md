@@ -96,6 +96,7 @@ python3 ./.trellis/scripts/add_session.py --title "Title" --commit "hash" --summ
 python3 ./.trellis/scripts/get_context.py                            # full session runtime
 python3 ./.trellis/scripts/get_context.py --mode packages            # available packages + spec layers
 python3 ./.trellis/scripts/get_context.py --mode phase --step <X.Y>  # detailed guide for a workflow step
+python3 ./.trellis/scripts/get_context.py --mode continuation        # workflow-owned task continuation contract
 ```
 
 ---
@@ -307,6 +308,29 @@ When a user request matches one of these intents inside an active task, route fi
 - PRD-only is valid for lightweight tasks; complex tasks need `design.md` + `implement.md`.
 - Planning must be persisted to task artifacts; checks must run before reporting completion.
 
+<!-- Workflow-owned continuation contract: extracted on demand by
+     `get_context.py --mode continuation` for `/trellis:continue` and
+     `/trellis:start` (stripped from SessionStart and `--mode phase`). -->
+
+[trellis-continuation]
+Resume only the active task bound in `## CURRENT TASK` from `get_context.py` (never infer or pick a task from `## ACTIVE TASKS`).
+If the active task pointer is missing, stale, conflicting, or unreadable, stop and report that state before doing any work.
+
+Route by `task.json.status` and existing task artifacts:
+- `status=planning`, no `prd.md` → **1.1** (`trellis-brainstorm`: write `prd.md`, stay in planning)
+- `status=planning`, `prd.md` only → classify lightweight vs complex:
+  - lightweight → **1.4** (review gate before `task.py start`)
+  - complex → **1.1** (complete `design.md` and `implement.md` before start)
+- `status=planning`, required artifacts complete + sub-agent `implement.jsonl` / `check.jsonl` empty or seed-only → **1.3** (curate spec/research manifests)
+- `status=planning`, required artifacts + manifests complete (or inline mode) → **1.4** (ask user for review; run `task.py start` in the **main session only** after explicit confirmation — never delegate `task.py start` to a sub-agent)
+- `status=in_progress`, implementation not started or incomplete → **2.1**
+- `status=in_progress`, implementation done, not yet checked → **2.2**
+- `status=in_progress`, check passed → **3.3** (spec update) → **3.4** (commit) → `/trellis:finish-work`
+- `status=completed` → archive / `/trellis:finish-work` (if working tree is dirty, return to **3.4** first)
+
+Load detailed instructions for the chosen step via `python3 ./.trellis/scripts/get_context.py --mode phase --step <X.Y> --platform <platform>`.
+[/trellis-continuation]
+
 ### Loading Step Detail
 
 At each step, run this to fetch detailed guidance:
@@ -453,6 +477,8 @@ After artifact review, flip the task status to `in_progress`:
 ```bash
 python3 ./.trellis/scripts/task.py start <task-dir>
 ```
+
+Run `task.py start` in the **main session only** — never delegate `task.py start` (or `create` / `finish` / `archive`) to a sub-agent, because running it in a child session binds the session pointer to the child instead of the main session.
 
 If another unfinished task is active, this command refuses without changing either task or the session pointer. Use `start <task-dir> --switch` only when the user has authorized replacing that active task; do not add the flag merely to bypass the refusal. Restarting the same task does not require it.
 

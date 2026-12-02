@@ -11,10 +11,12 @@ warnings.filterwarnings("ignore")
 
 import json
 import os
+import queue
 import re
 import shlex
 import subprocess
 import sys
+import threading
 from io import StringIO
 from pathlib import Path
 
@@ -160,6 +162,7 @@ def should_skip_injection() -> bool:
         return True
     non_interactive_vars = [
         "CLAUDE_NON_INTERACTIVE",
+        "ANTIGRAVITY_NON_INTERACTIVE",
         "QODER_NON_INTERACTIVE",
         "CODEBUDDY_NON_INTERACTIVE",
         "FACTORY_NON_INTERACTIVE",
@@ -215,9 +218,20 @@ def _format_git_state(repo_root: Path) -> str:
     return f"Git: branch {branch}; {dirty_text}."
 
 
+def _is_antigravity_payload(input_data: dict) -> bool:
+    return (
+        isinstance(input_data.get("workspacePaths"), list)
+        or isinstance(input_data.get("artifactDirectoryPath"), str)
+        or isinstance(input_data.get("toolCall"), dict)
+        or input_data.get("hookEventName") in ("PreInvocation", "PostInvocation")
+    )
+
+
 def _detect_platform(input_data: dict) -> str | None:
     if isinstance(input_data.get("cursor_version"), str):
         return "cursor"
+    if _is_antigravity_payload(input_data):
+        return "antigravity"
     # CLAUDE_PROJECT_DIR is a compatibility alias that several hosts set
     # alongside their own variable — CodeBuddy, ZCode and Trae all do. It must
     # therefore be checked LAST, or every one of them is detected as claude and
@@ -227,6 +241,7 @@ def _detect_platform(input_data: dict) -> str | None:
     # Observed on CodeBuddy IDE 4.10.4: session file `codebuddy_ae54840e….json`
     # alongside marker `update-check-claude_ae54840e….marker`, same id.
     env_map = {
+        "ANTIGRAVITY_PROJECT_DIR": "antigravity",
         "ZCODE_PROJECT_DIR": "zcode",
         "CURSOR_PROJECT_DIR": "cursor",
         "CODEBUDDY_PROJECT_DIR": "codebuddy",
@@ -243,6 +258,8 @@ def _detect_platform(input_data: dict) -> str | None:
         if os.environ.get(env_name):
             return platform
     script_parts = set(Path(sys.argv[0]).parts)
+    if ".agents" in script_parts or ".agent" in script_parts:
+        return "antigravity"
     if ".claude" in script_parts:
         return "claude"
     if ".cursor" in script_parts:
@@ -783,32 +800,62 @@ _BREADCRUMB_TAG_RE = re.compile(
     r"\[workflow-state:([A-Za-z0-9_-]+)\]\s*\n.*?\n\s*\[/workflow-state:\1\]",
     re.DOTALL,
 )
+# Keep in parity with common/workflow_phase.py, codex/hooks/session-start.py,
+# copilot/hooks/session-start.py, and opencode/lib/session-utils.js.
+_CONTINUATION_TAG_RE = re.compile(
+    r"\[trellis-continuation\]\s*\n(?:.*?\n)?\s*\[/trellis-continuation\]",
+    re.DOTALL,
+)
 
 
 def _strip_breadcrumb_tag_blocks(content: str) -> str:
-    """Remove `[workflow-state:STATUS]...[/workflow-state:STATUS]` blocks.
+    """Remove `[workflow-state:STATUS]...[/workflow-state:STATUS]` and
+    `[trellis-continuation]...[/trellis-continuation]` blocks.
 
     The tag blocks live inside `## Phase Index` (since v0.5.0-rc.0, when
     they were colocated with their phase summaries) and are consumed by the
-    UserPromptSubmit hook (`inject-workflow-state.py`). The session-start
-    payload already covers the full step bodies, so re-inlining the
-    breadcrumbs here would just duplicate context.
+    UserPromptSubmit hook (`inject-workflow-state.py`) or loaded on demand via
+    `get_context.py --mode continuation`. Re-inlining them here would duplicate
+    context.
     """
     stripped = _BREADCRUMB_TAG_RE.sub("", content)
+    stripped = _CONTINUATION_TAG_RE.sub("", stripped)
     stripped = re.sub(r"<!--.*?-->", "", stripped, flags=re.DOTALL)
     stripped = re.sub(r"^\[(?!/?workflow-state:)/?[^\]\n]+\]\s*\n?", "", stripped, flags=re.MULTILINE)
     return re.sub(r"\n{3,}", "\n\n", stripped).strip()
 
 
-def _build_workflow_overview(workflow_path: Path) -> str:
+def _resolve_workflow_md(root: Path, input_data: dict) -> Path:
+    """Resolve the active task's workflow file, falling back to the global one.
+
+    The per-task resolution rule lives in common.workflow_selection inside
+    .trellis/scripts. Older installed projects may not ship that module, and
+    hooks must never crash the session — ANY failure (import error, old
+    scripts tree, resolver bug) falls back to the global workflow.md.
+    """
+    try:
+        scripts_dir = root / ".trellis" / "scripts"
+        if str(scripts_dir) not in sys.path:
+            sys.path.insert(0, str(scripts_dir))
+        from common.workflow_selection import resolve_workflow_md  # type: ignore[import-not-found]
+
+        return resolve_workflow_md(
+            root, input_data, platform=_detect_platform(input_data)
+        )
+    except Exception:
+        return root / ".trellis" / "workflow.md"
+
+
+def _build_workflow_overview(workflow_path: Path, repo_root: Path | None = None) -> str:
     """Inject only the compact Phase Index summary for SessionStart."""
     content = read_file(workflow_path)
     if not content:
         return "No workflow.md found"
 
+    guide_rel = _repo_relative(repo_root, workflow_path) if repo_root else ".trellis/workflow.md"
     out_lines = [
         "# Development Workflow - Session Summary",
-        "Full guide: .trellis/workflow.md. Step detail: `python3 ./.trellis/scripts/get_context.py --mode phase --step <X.Y>`.",
+        f"Full guide: {guide_rel}. Step detail: `python3 ./.trellis/scripts/get_context.py --mode phase --step <X.Y>`.",
         "",
     ]
 
@@ -819,19 +866,52 @@ def _build_workflow_overview(workflow_path: Path) -> str:
     return "\n".join(out_lines).rstrip()
 
 
+def _load_hook_input() -> dict:
+    """Read hook JSON without trusting host runners to close stdin.
+
+    Kiro IDE `runCommand` and similar hook runners can leave stdin open while
+    sending no payload. A plain `json.load(sys.stdin)` then blocks forever.
+    Normal hook runners write the complete JSON payload and close stdin, so the
+    short daemon read preserves that path while failing closed to `{}` for
+    non-piping hosts. The abandoned daemon thread is safe: interpreter
+    shutdown discards daemon threads outright (threading docs), so the
+    process exits without waiting for the pipe.
+    """
+    result_queue: "queue.Queue[str | Exception]" = queue.Queue(maxsize=1)
+
+    def _read() -> None:
+        """Read all of stdin onto the queue; never raises."""
+        try:
+            result_queue.put(sys.stdin.read())
+        except Exception as exc:
+            result_queue.put(exc)
+
+    reader = threading.Thread(target=_read, daemon=True)
+    reader.start()
+    try:
+        raw = result_queue.get(timeout=0.2)
+    except queue.Empty:
+        return {}
+
+    if isinstance(raw, Exception):
+        return {}
+    try:
+        data = json.loads(raw) if raw.strip() else {}
+    except (json.JSONDecodeError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
 def main():
+    """Assemble and print the SessionStart additionalContext payload."""
     if should_skip_injection():
         sys.exit(0)
 
-    try:
-        hook_input = json.loads(sys.stdin.read())
-        if not isinstance(hook_input, dict):
-            hook_input = {}
-    except (json.JSONDecodeError, ValueError):
-        hook_input = {}
+    hook_input = _load_hook_input()
 
-    # Try platform-specific env vars, hook cwd, fallback to cwd
+    # Try platform-specific env vars, hook cwd, workspacePaths, fallback to cwd
     project_dir_env_vars = [
+        "ANTIGRAVITY_PROJECT_DIR",
         "CLAUDE_PROJECT_DIR",
         "QODER_PROJECT_DIR",
         "CODEBUDDY_PROJECT_DIR",
@@ -850,7 +930,21 @@ def main():
             project_dir = Path(_normalize_windows_shell_path(val)).resolve()
             break
     if project_dir is None:
-        project_dir = Path(_normalize_windows_shell_path(hook_input.get("cwd", "."))).resolve()
+        raw_cwd = hook_input.get("cwd")
+        if not raw_cwd:
+            ws_paths = hook_input.get("workspacePaths")
+            if isinstance(ws_paths, list) and ws_paths and isinstance(ws_paths[0], str):
+                raw_cwd = ws_paths[0]
+        candidate = Path(_normalize_windows_shell_path(raw_cwd or ".")).resolve()
+        # Walk up to nearest .trellis/ so hooks invoked from `.agents/` or subdirectories still find the workspace.
+        cur = candidate
+        while cur != cur.parent:
+            if (cur / ".trellis").is_dir():
+                project_dir = cur
+                break
+            cur = cur.parent
+        if project_dir is None:
+            project_dir = candidate
 
     trellis_dir = project_dir / ".trellis"
     context_key = _resolve_context_key(trellis_dir, hook_input)
@@ -885,7 +979,7 @@ Trellis compact SessionStart context. Use it to orient the session; load details
     output.write("\n</current-state>\n\n")
 
     output.write("<trellis-workflow>\n")
-    output.write(_build_workflow_overview(trellis_dir / "workflow.md"))
+    output.write(_build_workflow_overview(_resolve_workflow_md(project_dir, hook_input), project_dir))
     output.write("\n</trellis-workflow>\n\n")
 
     output.write("<guidelines>\n")
@@ -925,6 +1019,24 @@ Context loaded. Follow <task-status>. Load workflow/spec/task details only when 
         return
 
     platform = _detect_platform(hook_input)
+    if platform == "antigravity":
+        print(
+            json.dumps(
+                {
+                    "injectSteps": [
+                        {
+                            "systemMessage": {
+                                "systemMessage": context_text,
+                            }
+                        }
+                    ]
+                },
+                ensure_ascii=False,
+            ),
+            flush=True,
+        )
+        return
+
     result: dict[str, object] = {
         # Claude Code / Qoder / CodeBuddy / Droid / Gemini / Copilot / Trae /
         # ZCode format.
