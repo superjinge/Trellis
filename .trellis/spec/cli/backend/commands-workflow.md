@@ -238,3 +238,80 @@ if (explicitTemplate || !isInteractive()) {
 ```
 
 Only the no-argument interactive picker may prompt for conflict resolution.
+
+---
+
+## Scenario: workflow-owned `[trellis-continuation]` contract & multi-workflow runtime closure
+
+### 1. Scope / Trigger
+
+Trigger: any change to `/trellis:start`, `/trellis:continue`, `get_context.py --mode continuation`, multi-workflow resolution (`workflow_selection.py`), pre-shell ticket bridging (`inject-shell-session-context.py` / `active_task.py`), SessionStart `Full guide:` output, or sub-agent `task.py start` guardrails.
+
+### 2. Signatures
+
+```text
+python3 ./.trellis/scripts/get_context.py --mode continuation [--platform <id>]
+```
+
+Python helpers (`common/workflow_phase.py`):
+
+```python
+class ContinuationContractError(ValueError):
+    workflow_label: str
+    reason: str
+
+def extract_continuation(text: str, workflow_label: str = ".trellis/workflow.md") -> str
+def get_continuation() -> str
+```
+
+### 3. Contracts
+
+- **Single source of truth for resume routing**: Every workflow participating in active-task resumption defines exactly one non-empty `[trellis-continuation]...[/trellis-continuation]` block. Canonical entry templates (`common/commands/continue.md`, `common/commands/start.md`, `copilot/prompts/start.prompt.md`) stay workflow-neutral and delegate active-task continuation to `get_context.py --mode continuation --platform {{CLI_FLAG}}`.
+- **Fail-closed extraction**: `get_context.py --mode continuation` resolves the active workflow via `workflow_selection.resolve_workflow_md()` (`task.json.workflow` → `.developer` → `config.yaml` → `.trellis/workflow.md`). On any contract violation it prints `invalid_continuation_contract (<path>): <reason>` to stderr and exits `2` — never falling back to native or legacy route tables.
+- **SessionStart / Phase Index stripping**: `get_phase_index()`, shared/codex/copilot `session-start.py`, and OpenCode `session-utils.js` strip `[trellis-continuation]` in a separate pass without modifying the `[workflow-state:STATUS]` `\1` backreference regex, and render a dynamic repo-relative `Full guide: <resolved-rel-path>.`.
+- **Pre-shell ticket bridge for `get_context.py`**: `inject-shell-session-context.py` uses `shlex.shlex(..., punctuation_chars=True)` to detect both `task.py {start,current,finish}` and `get_context.py` (including chained `;`/`&&`/`|` commands). `active_task._pending_ticket_matches_args()` allows `get_context.py` to consume matching fresh single-context tickets from the same repo so default output (`Workflow:` / `"workflow"`), `--mode phase`, and `--mode continuation` honor per-task workflow pins.
+- **Sub-agent `task.py start` guardrails**: All platform `trellis-implement` / `trellis-check` templates forbid `task.py create/start/finish/archive`. `inject-subagent-context.py` enforces `fallback_requires_missing_identity=True` for `implement`/`check` (no cross-window borrowing when parent identity is explicit) and prepends `<trellis-subagent-guard>` when the parent has no bound task or the bound task is still in `planning` (including Codex `SubagentStart` for `planning`), while preserving `_exit_noop()` on outside-repo containment errors.
+
+### 4. Validation & Error Matrix
+
+| Condition | Behavior |
+|---|---|
+| Missing `[trellis-continuation]` block | Exit 2: `invalid_continuation_contract (<path>): missing [trellis-continuation] block` |
+| Duplicate blocks (> 1) | Exit 2: `invalid_continuation_contract (<path>): duplicate [trellis-continuation] blocks` |
+| Empty or whitespace-only body | Exit 2: `invalid_continuation_contract (<path>): empty [trellis-continuation] block` |
+| Unclosed open / orphan close / nested / malformed tag | Exit 2 with matching structural reason |
+| Multi-window concurrent `get_context.py` shell tickets (> 1 context key) | Safely degrades to `None` (no cross-window borrowing) |
+| Parent with explicit unmatched identity spawns `trellis-implement` / `trellis-check` | No cross-window borrow; prepends `<trellis-subagent-guard>` soft warning |
+
+### 5. Good/Base/Bad Cases
+
+- **Good**: Custom `.trellis/workflows/review-first.md` pinned on `task.json.workflow` with valid `[trellis-continuation]`; `inject-shell-session-context.py` → `get_context.py --mode continuation` resolves the pinned variant without `TRELLIS_CONTEXT_ID`.
+- **Base**: Bundled `native`, `marketplace/workflows/native`, `tdd`, and `channel-driven-subagent-dispatch` all pass `--mode continuation` and strip `[trellis-continuation]` from `--mode phase` / SessionStart.
+- **Bad**: Custom workflow omits `[trellis-continuation]` → `get_context.py --mode continuation` exits `2` (`invalid_continuation_contract`) instead of silently falling back to `.trellis/workflow.md`.
+
+### 6. Tests Required
+
+- `packages/cli/test/scripts/workflow-selection.integration.test.ts`: all 7 invalid continuation contract shapes, fail-closed non-fallback, multi-workflow precedence, `--platform` filtering, SessionStart stripping + dynamic `Full guide:`, `get_context.py` workflow output, and shell-ticket bridge (including `;` chained commands + concurrent ambiguity degradation).
+- `packages/cli/test/templates/trellis.test.ts`: native/tdd/channel-driven continuation contract validity, thin `start`/`continue` invariant (no hardcoded route rows), and all-platform `implement`/`check` `task.py` prohibition.
+- `packages/cli/test/templates/research-prompt.test.ts`: `implement`/`check` unbound explicit parent no-borrow + `<trellis-subagent-guard>`, `planning` guard (PreToolUse + Codex `SubagentStart`), `in_progress` clean pass, and containment `_exit_noop`.
+- `packages/cli/test/templates/opencode.test.ts`: `buildSessionContext` multi-workflow resolution, dynamic `Full guide:`, and CRLF-safe `[trellis-continuation]` stripping.
+
+### 7. Wrong vs Correct
+
+#### Wrong
+
+```markdown
+<!-- Inside common/commands/continue.md -->
+- `status=in_progress` + implementation done, not yet checked → **2.2**
+```
+
+Hardcoding step numbers in canonical entry commands causes custom workflows (e.g. `2.2a` / `2.2b`) to drift back to native.
+
+#### Correct
+
+```bash
+{{PYTHON_CMD}} ./.trellis/scripts/get_context.py --mode continuation --platform {{CLI_FLAG}}
+```
+
+Canonical entries remain workflow-neutral; each workflow owns its resumption rules inside `[trellis-continuation]`.
+

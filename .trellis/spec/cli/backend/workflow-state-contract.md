@@ -451,4 +451,8 @@ nested Trellis sub-agents.
 
 Cross-reference: `cli/backend/quality-guidelines.md` "Routing Fixes: Audit
 ALL Entry Paths" — that audit pattern is what this contract enforces for
-the breadcrumb subsystem.
+the breadcrumb subsystem. See also `cli/backend/commands-workflow.md`
+"Scenario: workflow-owned `[trellis-continuation]` contract & multi-workflow
+runtime closure" for `[trellis-continuation]` stripping parity (kept separate
+from the `[workflow-state:STATUS]` `\1` regex) and `<trellis-subagent-guard>`
+unbound/`planning` sub-agent protection.
