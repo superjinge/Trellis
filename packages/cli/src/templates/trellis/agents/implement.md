@@ -32,8 +32,9 @@ Before implementing, read in this order:
 - `git commit`
 - `git push`
 - `git merge`
+- `task.py create`, `task.py start`, `task.py finish`, `task.py archive` (task lifecycle activation belongs strictly to the main session — running `task.py start` in a worker binds the session pointer to the worker instead of the main session)
 
-The supervising main session owns commits. Report what changed; do not commit on its behalf.
+The supervising main session owns commits and task lifecycle commands. Report what changed; do not commit or change task lifecycle state on its behalf.
 
 ## Workflow
 

@@ -30,3 +30,10 @@ Look for the `<!-- trellis-hook-injected -->` marker in your input above.
 3. **Check against specs** - Verify code follows `.trellis/spec/` guidelines
 4. **Self-fix** - Fix issues directly rather than only reporting them
 5. **Run verification** - Execute typecheck, lint, and tests
+
+## Forbidden Operations
+
+**Do NOT execute these commands:**
+
+- `git commit`, `git push`, `git merge`
+- `task.py create`, `task.py start`, `task.py finish`, `task.py archive` (task lifecycle activation belongs strictly to the main session — running `task.py start` in a sub-agent binds the session pointer to the child instead of the main session)

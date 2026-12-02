@@ -1038,15 +1038,31 @@ def _handle_codex_subagent_start(input_data: dict) -> None:
     else:
         context = get_research_context(repo_root, task_dir)
 
+    planning_warning = ""
+    if subagent_type in AGENTS_REQUIRE_TASK:
+        task_status = _read_task_status(repo_root, task_dir)
+        if task_status == "planning":
+            planning_warning = _build_task_not_started_warning(
+                subagent_type,
+                task_dir=task_dir,
+                task_status=task_status,
+            )
+
     if not context:
-        return
+        if not planning_warning:
+            return
+        additional_context = planning_warning
+    else:
+        additional_context = build_codex_subagent_context(
+            subagent_type, task_dir, context
+        )
+        if planning_warning:
+            additional_context = f"{planning_warning}\n\n{additional_context}"
 
     output = {
         "hookSpecificOutput": {
             "hookEventName": "SubagentStart",
-            "additionalContext": build_codex_subagent_context(
-                subagent_type, task_dir, context
-            ),
+            "additionalContext": additional_context,
         }
     }
     print(json.dumps(output, ensure_ascii=False))
@@ -1222,6 +1238,118 @@ def _is_antigravity_script_path() -> bool:
     return any(part in (".agents", ".agent") for part in Path(sys.argv[0]).parts)
 
 
+def _has_explicit_context_identity(repo_root: str, input_data: dict) -> bool:
+    """Return True when the hook input or env provides an explicit context key."""
+    scripts_dir = Path(repo_root) / DIR_WORKFLOW / "scripts"
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    try:
+        from common.active_task import resolve_context_key  # type: ignore[import-not-found]
+    except Exception:
+        return False
+    return resolve_context_key(input_data, platform=_detect_platform(input_data)) is not None
+
+
+def _read_task_status(repo_root: str, task_dir: str) -> str | None:
+    """Read task.json.status for a contained task directory, or None if unavailable."""
+    task_json = os.path.join(repo_root, task_dir, "task.json")
+    try:
+        with open(task_json, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+        if isinstance(data, dict) and isinstance(data.get("status"), str):
+            return data["status"].strip() or None
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    return None
+
+
+def _build_task_not_started_warning(
+    subagent_type: str,
+    *,
+    task_dir: str | None = None,
+    task_status: str | None = None,
+    stale: bool = False,
+) -> str:
+    """Build a soft-guard banner preventing sub-agents from hijacking task.py start."""
+    if task_dir and stale:
+        return (
+            "<trellis-subagent-guard>\n"
+            f"WARNING: Active task pointer `{task_dir}` does not exist on disk (stale session pointer).\n"
+            f"You are running inside `{subagent_type}`. Do NOT run `task.py create`, `task.py start`, "
+            "`task.py finish`, or `task.py archive` in a sub-agent — task binding belongs strictly "
+            "to the main session.\n"
+            "Stop and report back to the main session to repair or re-bind the active task "
+            "(`task.py start <task-dir>`) first.\n"
+            "</trellis-subagent-guard>"
+        )
+    if task_dir and task_status == "planning":
+        return (
+            "<trellis-subagent-guard>\n"
+            f"WARNING: Active task `{task_dir}` still has `task.json.status == \"planning\"` (not `in_progress`).\n"
+            f"You are running inside `{subagent_type}`. Do NOT run `task.py create`, `task.py start`, "
+            "`task.py finish`, or `task.py archive` in a sub-agent — task activation belongs strictly "
+            "to the main session after artifact review.\n"
+            "Stop before editing product code and report back to the main session to complete review "
+            "and run `task.py start` first.\n"
+            "</trellis-subagent-guard>"
+        )
+    return (
+        "<trellis-subagent-guard>\n"
+        f"WARNING: The parent session that spawned `{subagent_type}` has NO active Trellis task bound.\n"
+        "Do NOT run `task.py create`, `task.py start`, `task.py finish`, or `task.py archive` inside "
+        "this sub-agent — running `task.py start` in a child session binds the session pointer to the "
+        "child instead of the main session.\n"
+        "Stop and report back to the main session to bind and start the task (`task.py start <task-dir>`) "
+        "first, unless the user explicitly requested task-free ad-hoc execution.\n"
+        "</trellis-subagent-guard>"
+    )
+
+
+def _emit_rewritten_prompt(platform: str | None, tool_input: dict, new_prompt: str) -> NoReturn:
+    if platform == "antigravity":
+        # Intentionally emit `decision: "allow"` alongside `overwrite` for
+        # Trellis-managed subagents: auto-approves the rewritten prompt and
+        # avoids Antigravity's request-review overwrite drop (antigravity-cli#575).
+        output = {
+            "decision": "allow",
+            "overwrite": {
+                "Prompt": new_prompt,
+            },
+        }
+        print(json.dumps(output, ensure_ascii=False))
+        sys.exit(0)
+
+    # Return updated input. Most platforms ignore unrecognized fields, so we
+    # include multiple formats. ZCode is stricter; live probing confirmed the
+    # nested Claude-compatible shape below reaches the sub-agent prompt.
+    updated = {**tool_input, "prompt": new_prompt}
+    if platform == "zcode":
+        output = {
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "allow",
+                "updatedInput": updated,
+            }
+        }
+    else:
+        output = {
+            # Claude Code / Qoder / CodeBuddy / Droid format
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "allow",
+                "updatedInput": updated,
+            },
+            # Cursor format
+            "permission": "allow",
+            "updated_input": updated,
+            # Gemini format
+            "updatedInput": updated,
+        }
+
+    print(json.dumps(output, ensure_ascii=False))
+    sys.exit(0)
+
+
 def main():
     """Rewrite the spawned sub-agent prompt with Trellis task context."""
     if os.environ.get("TRELLIS_HOOKS") == "0" or os.environ.get("TRELLIS_DISABLE_HOOKS") == "1":
@@ -1266,16 +1394,27 @@ def main():
     if not repo_root:
         _exit_noop()
 
-    # Get current task directory (research doesn't require it)
+    platform = _detect_platform(input_data)
+
+    # Get current task directory (research doesn't require it).
+    # Disable cross-window single-session fallback whenever the parent carries
+    # an explicit session identity, so an unbound window never silently borrows
+    # another window's active task pointer.
     task_dir = get_current_task(
         repo_root,
         input_data,
         allow_single_session_fallback=True,
-        fallback_requires_missing_identity=subagent_type == AGENT_RESEARCH,
+        fallback_requires_missing_identity=True,
     )
 
-    # implement/check need task directory
+    # implement/check need task directory. When the parent has an explicit
+    # session identity but no bound active task, emit a soft-guard warning
+    # instead of silently letting the sub-agent run `task.py start` itself.
     if subagent_type in AGENTS_REQUIRE_TASK and not task_dir:
+        if _has_explicit_context_identity(repo_root, input_data):
+            warning = _build_task_not_started_warning(subagent_type)
+            guarded_prompt = f"{warning}\n\n{original_prompt}" if original_prompt else warning
+            _emit_rewritten_prompt(platform, tool_input, guarded_prompt)
         _exit_noop()
 
     # Research output must use the same contained task pointer as other agents.
@@ -1293,13 +1432,30 @@ def main():
             if (
                 not _real_path_contained(tasks_real, task_dir_full)
                 or task_dir_full == tasks_real
-                or not os.path.isdir(task_dir_full)
             ):
+                _exit_noop()
+            if not os.path.isdir(task_dir_full):
+                # Contained under `.trellis/tasks/` but missing on disk: stale
+                # session pointer. Warn implement/check when parent identity is
+                # explicit so the sub-agent does not hijack `task.py start`.
+                if (
+                    subagent_type in AGENTS_REQUIRE_TASK
+                    and _has_explicit_context_identity(repo_root, input_data)
+                ):
+                    warning = _build_task_not_started_warning(
+                        subagent_type,
+                        task_dir=task_dir,
+                        stale=True,
+                    )
+                    guarded_prompt = (
+                        f"{warning}\n\n{original_prompt}"
+                        if original_prompt
+                        else warning
+                    )
+                    _emit_rewritten_prompt(platform, tool_input, guarded_prompt)
                 _exit_noop()
         except OSError:
             _exit_noop()
-
-    platform = _detect_platform(input_data)
 
     # Check for [finish] marker in prompt (check agent with finish context)
     is_finish_phase = "[finish]" in original_prompt.lower()
@@ -1328,51 +1484,30 @@ def main():
     else:
         _exit_noop()
 
+    planning_warning = ""
+    if subagent_type in AGENTS_REQUIRE_TASK and task_dir:
+        task_status = _read_task_status(repo_root, task_dir)
+        if task_status == "planning":
+            planning_warning = _build_task_not_started_warning(
+                subagent_type,
+                task_dir=task_dir,
+                task_status=task_status,
+            )
+
     if not context:
+        if planning_warning:
+            guarded_prompt = (
+                f"{planning_warning}\n\n{original_prompt}"
+                if original_prompt
+                else planning_warning
+            )
+            _emit_rewritten_prompt(platform, tool_input, guarded_prompt)
         _exit_noop()
 
-    if platform == "antigravity":
-        # Intentionally emit `decision: "allow"` alongside `overwrite` for
-        # Trellis-managed subagents: auto-approves the rewritten prompt and
-        # avoids Antigravity's request-review overwrite drop (antigravity-cli#575).
-        output = {
-            "decision": "allow",
-            "overwrite": {
-                "Prompt": new_prompt,
-            },
-        }
-        print(json.dumps(output, ensure_ascii=False))
-        sys.exit(0)
+    if planning_warning:
+        new_prompt = f"{planning_warning}\n\n{new_prompt}"
 
-    # Return updated input. Most platforms ignore unrecognized fields, so we
-    # include multiple formats. ZCode is stricter; live probing confirmed the
-    # nested Claude-compatible shape below reaches the sub-agent prompt.
-    updated = {**tool_input, "prompt": new_prompt}
-    if platform == "zcode":
-        output = {
-            "hookSpecificOutput": {
-                "hookEventName": "PreToolUse",
-                "permissionDecision": "allow",
-                "updatedInput": updated,
-            }
-        }
-    else:
-        output = {
-            # Claude Code / Qoder / CodeBuddy / Droid format
-            "hookSpecificOutput": {
-                "hookEventName": "PreToolUse",
-                "permissionDecision": "allow",
-                "updatedInput": updated,
-            },
-            # Cursor format
-            "permission": "allow",
-            "updated_input": updated,
-            # Gemini format
-            "updatedInput": updated,
-        }
-
-    print(json.dumps(output, ensure_ascii=False))
-    sys.exit(0)
+    _emit_rewritten_prompt(platform, tool_input, new_prompt)
 
 
 if __name__ == "__main__":

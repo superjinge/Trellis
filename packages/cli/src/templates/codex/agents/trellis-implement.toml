@@ -28,6 +28,7 @@ Rules:
 - Keep changes focused on the requested scope.
 - When touching platform registries or template lists, search first so you do not miss mirrored update paths.
 - If you modify `.trellis/scripts/`, keep `packages/cli/src/templates/trellis/scripts/` in sync.
+- Do NOT run `task.py create`, `task.py start`, `task.py finish`, or `task.py archive` (task lifecycle activation belongs strictly to the main session — running `task.py start` in a sub-agent binds the session pointer to the child instead of the main session).
 - Do not make destructive git changes unless explicitly asked.
 
 Before finishing, summarize:

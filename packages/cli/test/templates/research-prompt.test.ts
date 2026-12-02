@@ -191,4 +191,206 @@ describe("research prompt output scope (#634)", () => {
       ).toBe(shared);
     }
   });
+
+  describe("implement/check task.py start soft-guard & cross-window isolation", () => {
+    beforeEach(() => {
+      writeFile(".trellis/spec/guides/index.md", "# Guides\n");
+      writeFile(
+        `${TASK_DIR}/implement.jsonl`,
+        '{"file":".trellis/spec/guides/index.md","reason":"guide"}\n',
+      );
+      writeFile(
+        `${TASK_DIR}/check.jsonl`,
+        '{"file":".trellis/spec/guides/index.md","reason":"guide"}\n',
+      );
+    });
+
+    function dispatchRole(
+      subagentType: "trellis-implement" | "trellis-check",
+      contextKey = "claude_research-test",
+      sessionId: string | null = "research-test",
+      allowStderr = false,
+    ): string {
+      const env: NodeJS.ProcessEnv = {
+        ...process.env,
+        ...(contextKey ? { TRELLIS_CONTEXT_ID: contextKey } : {}),
+      };
+      if (!contextKey) {
+        delete env.TRELLIS_CONTEXT_ID;
+        delete env.CURSOR_CONVERSATION_ID;
+        delete env.CURSOR_CONVERSATIONID;
+        delete env.CLAUDE_CODE_SESSION_ID;
+        delete env.CODEX_THREAD_ID;
+        delete env.DSH_SESSION_ID;
+        delete env.SNOW_SESSION_ID;
+      }
+      if (sessionId === null) delete env.CLAUDE_CODE_SESSION_ID;
+      const result = spawnSync(pythonCmd, [path.join(tmpDir, HOOK)], {
+        cwd: tmpDir,
+        encoding: "utf-8",
+        env,
+        input: JSON.stringify({
+          cwd: tmpDir,
+          ...(sessionId === null ? {} : { session_id: sessionId }),
+          hook_event_name: "PreToolUse",
+          tool_name: "Agent",
+          tool_input: {
+            subagent_type: subagentType,
+            prompt: "Execute scoped work.",
+          },
+        }),
+      });
+      expect(result.status).toBe(0);
+      if (!allowStderr) {
+        expect(result.stderr).toBe("");
+      }
+      return result.stdout.trim();
+    }
+
+    it.each(["trellis-implement", "trellis-check"] as const)(
+      "%s does not borrow another window's task and emits soft-guard warning for unbound explicit parent",
+      (role) => {
+        writeFile(
+          `${TASK_DIR}/task.json`,
+          JSON.stringify({ status: "in_progress" }),
+        );
+        const raw = dispatchRole(role, "claude_other-window", "other-window");
+        const prompt = promptFrom(raw);
+        expect(prompt).toContain("<trellis-subagent-guard>");
+        expect(prompt).toContain("NO active Trellis task bound");
+        expect(prompt).toContain("task.py start");
+        expect(prompt).not.toContain("# Task persistence");
+        expect(prompt).toContain("Execute scoped work.");
+      },
+    );
+
+    it.each(["trellis-implement", "trellis-check"] as const)(
+      "%s prepends soft-guard warning when bound task is still in planning status",
+      (role) => {
+        writeFile(
+          `${TASK_DIR}/task.json`,
+          JSON.stringify({ status: "planning" }),
+        );
+        const raw = dispatchRole(role);
+        const prompt = promptFrom(raw);
+        expect(prompt).toContain("<trellis-subagent-guard>");
+        expect(prompt).toContain('task.json.status == "planning"');
+        expect(prompt).toContain("task.py start");
+        expect(prompt).toContain("# Task persistence");
+      },
+    );
+
+    it("omits soft-guard warning when bound task is in_progress", () => {
+      writeFile(
+        `${TASK_DIR}/task.json`,
+        JSON.stringify({ status: "in_progress" }),
+      );
+      const prompt = promptFrom(dispatchRole("trellis-implement"));
+      expect(prompt).not.toContain("<trellis-subagent-guard>");
+      expect(prompt).toContain("# Task persistence");
+    });
+
+    it("preserves single-session fallback for identity-less implement callers", () => {
+      writeFile(
+        `${TASK_DIR}/task.json`,
+        JSON.stringify({ status: "in_progress" }),
+      );
+      const prompt = promptFrom(dispatchRole("trellis-implement", "", null));
+      expect(prompt).toContain("# Task persistence");
+      expect(prompt).not.toContain("<trellis-subagent-guard>");
+    });
+
+    it("still exits no-op on out-of-repo task pointer containment errors", () => {
+      setTask("../");
+      expect(dispatchRole("trellis-implement")).toBe("");
+    });
+
+    it("prepends soft-guard warning on Codex SubagentStart when bound task is still in planning status", () => {
+      writeFile(
+        `${TASK_DIR}/task.json`,
+        JSON.stringify({ status: "planning" }),
+      );
+      writeFile(
+        ".trellis/.runtime/sessions/codex_codex-plan.json",
+        JSON.stringify({ current_task: TASK_DIR }),
+      );
+      const result = spawnSync(pythonCmd, [path.join(tmpDir, HOOK)], {
+        cwd: tmpDir,
+        encoding: "utf-8",
+        input: JSON.stringify({
+          cwd: tmpDir,
+          hook_event_name: "SubagentStart",
+          agent_type: "trellis-implement",
+          session_id: "codex-plan",
+        }),
+      });
+      expect(result.status).toBe(0);
+      expect(result.stderr).toBe("");
+      const parsed = JSON.parse(result.stdout) as {
+        hookSpecificOutput: {
+          hookEventName: string;
+          additionalContext: string;
+        };
+      };
+      expect(parsed.hookSpecificOutput.hookEventName).toBe("SubagentStart");
+      expect(parsed.hookSpecificOutput.additionalContext).toContain(
+        "<trellis-subagent-guard>",
+      );
+      expect(parsed.hookSpecificOutput.additionalContext).toContain(
+        'task.json.status == "planning"',
+      );
+      expect(parsed.hookSpecificOutput.additionalContext).toContain(
+        "# Task persistence",
+      );
+    });
+
+    it("still emits planning soft-guard warning when a planning task has empty context (PreToolUse and Codex SubagentStart)", () => {
+      writeFile(
+        `${TASK_DIR}/task.json`,
+        JSON.stringify({ status: "planning" }),
+      );
+      writeFile(`${TASK_DIR}/implement.jsonl`, "");
+      fs.rmSync(path.join(tmpDir, TASK_DIR, "prd.md"), { force: true });
+
+      const preToolPrompt = promptFrom(
+        dispatchRole("trellis-implement", "claude_research-test", "research-test", true),
+      );
+      expect(preToolPrompt).toContain("<trellis-subagent-guard>");
+      expect(preToolPrompt).toContain('task.json.status == "planning"');
+      expect(preToolPrompt).toContain("Execute scoped work.");
+
+      writeFile(
+        ".trellis/.runtime/sessions/codex_codex-empty-plan.json",
+        JSON.stringify({ current_task: TASK_DIR }),
+      );
+      const codexRes = spawnSync(pythonCmd, [path.join(tmpDir, HOOK)], {
+        cwd: tmpDir,
+        encoding: "utf-8",
+        input: JSON.stringify({
+          cwd: tmpDir,
+          hook_event_name: "SubagentStart",
+          agent_type: "trellis-implement",
+          session_id: "codex-empty-plan",
+        }),
+      });
+      expect(codexRes.status).toBe(0);
+      const parsed = JSON.parse(codexRes.stdout) as {
+        hookSpecificOutput: { additionalContext: string };
+      };
+      expect(parsed.hookSpecificOutput.additionalContext).toContain(
+        "<trellis-subagent-guard>",
+      );
+      expect(parsed.hookSpecificOutput.additionalContext).toContain(
+        'task.json.status == "planning"',
+      );
+    });
+
+    it("emits soft-guard warning when session pointer references a deleted task directory (stale pointer)", () => {
+      setTask(".trellis/tasks/deleted-task");
+      const prompt = promptFrom(dispatchRole("trellis-implement"));
+      expect(prompt).toContain("<trellis-subagent-guard>");
+      expect(prompt).toContain("stale session pointer");
+      expect(prompt).toContain("Execute scoped work.");
+    });
+  });
 });

@@ -33,7 +33,7 @@ Grok does not auto-inject SessionStart task context. Always pull context as requ
 ## Context
 
 Before implementing, read:
-- `.trellis/workflow.md` - Project workflow
+- Active workflow (via `get_context.py --mode phase`) - Project workflow
 - `.trellis/spec/` - Development guidelines
 - Task `prd.md` - Requirements document
 - Task `design.md` / `implement.md` if present
@@ -48,11 +48,12 @@ Before implementing, read:
 
 ## Forbidden Operations
 
-**Do NOT execute these git commands:**
+**Do NOT execute these git or task-lifecycle commands:**
 
 - `git commit`
 - `git push`
 - `git merge`
+- `task.py create`, `task.py start`, `task.py finish`, `task.py archive` (task lifecycle activation belongs strictly to the main session — running `task.py start` in a sub-agent binds the session pointer to the child instead of the main session)
 
 ---
 

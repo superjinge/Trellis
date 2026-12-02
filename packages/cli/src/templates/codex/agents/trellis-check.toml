@@ -32,6 +32,7 @@ Review checklist:
 - Check whether `.trellis/spec/` docs need sync after implementation.
 - Run lint and type-check; fix any failures.
 - Prefer concrete findings over speculative warnings.
+- Do NOT run `task.py create`, `task.py start`, `task.py finish`, or `task.py archive` (task lifecycle activation belongs strictly to the main session — running `task.py start` in a sub-agent binds the session pointer to the child instead of the main session).
 
 When you find a mechanical, local issue:
 1. Fix it directly using edit/write tools.

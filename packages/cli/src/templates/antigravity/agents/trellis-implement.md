@@ -33,8 +33,9 @@ Look for the `<!-- trellis-hook-injected -->` marker in your input above.
 
 ## Forbidden Operations
 
-**Do NOT execute these git commands:**
+**Do NOT execute these git or task-lifecycle commands:**
 
 - `git commit`
 - `git push`
 - `git merge`
+- `task.py create`, `task.py start`, `task.py finish`, `task.py archive` (task lifecycle activation belongs strictly to the main session — running `task.py start` in a sub-agent binds the session pointer to the child instead of the main session)
