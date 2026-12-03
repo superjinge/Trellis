@@ -1,0 +1,8 @@
+{
+  "version": "0.7.1-personal.3",
+  "description": "Workflow-owned continuation contract, get_context shell-ticket bridge, and sub-agent task-binding soft-guard",
+  "breaking": false,
+  "recommendMigrate": false,
+  "changelog": "**Features & Fixes:**\n- Workflow-owned continuation contract: `get_context.py --mode continuation` strictly extracts and validates `[trellis-continuation]` from the resolved workflow (fail-closed `invalid_continuation_contract`), and `/trellis:continue` + `/trellis:start` become workflow-neutral thin entries.\n- Multi-workflow closure: SessionStart hooks (shared, Codex, Copilot, OpenCode) emit dynamic `Full guide: <resolved-workflow>`, `get_context.py` reports `Workflow: <resolved-workflow>`, and the pre-shell session-identity ticket bridge extends to `get_context.py`.\n- Sub-agent task-binding isolation: all platform `trellis-implement` / `trellis-check` templates forbid `task.py create/start/finish/archive`, and both `inject-subagent-context.py` and the Pi extension inject a `<trellis-subagent-guard>` banner on unbound, stale, or `planning` tasks.",
+  "migrations": []
+}

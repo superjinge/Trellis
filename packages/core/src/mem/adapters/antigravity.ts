@@ -238,9 +238,7 @@ export function antigravityListSessions(f: MemFilter): MemSessionInfo[] {
           ? entry.created_at.trim()
           : undefined;
       if (ts && !created) created = ts;
-      if (!explicitCwd) {
-        explicitCwd = explicitCwdFromEntry(entry);
-      }
+      explicitCwd ??= explicitCwdFromEntry(entry);
       if (!explicitCwd) {
         recordToolCwdVotes(entry, cwdVotes);
       }

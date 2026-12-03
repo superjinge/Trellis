@@ -95,7 +95,8 @@ describe("antigravity mem adapter", () => {
 
     const sessions = antigravityListSessions({ cwd: projectDir });
     expect(sessions).toHaveLength(1);
-    const session = sessions[0]!;
+    const session = sessions[0];
+    if (!session) throw new Error("expected a session");
     expect(session.platform).toBe("antigravity");
     expect(session.id).toBe("conv-agy-1");
     expect(session.title).toBe("Implement Antigravity hooks support");
@@ -169,8 +170,10 @@ describe("antigravity mem adapter", () => {
 
     const sessions = antigravityListSessions({ cwd: projectDir });
     expect(sessions).toHaveLength(1);
-    expect(sessions[0]?.cwd).toBe(path.resolve(projectDir));
-    const turns = antigravityExtractDialogue(sessions[0]!);
+    const session = sessions[0];
+    if (!session) throw new Error("expected a session");
+    expect(session.cwd).toBe(path.resolve(projectDir));
+    const turns = antigravityExtractDialogue(session);
     expect(turns[0]?.text).toBe(
       "Fix regex when input mentions </USER_REQUEST> literally",
     );

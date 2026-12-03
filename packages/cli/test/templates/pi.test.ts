@@ -82,6 +82,11 @@ interface PiExtensionInternals {
     agent: string,
     key: string | null,
   ) => string;
+  buildPromptForTest: (
+    root: string,
+    input: { agent?: string; prompt?: string },
+    key: string | null,
+  ) => string;
   servingSessionId: () => string | null;
   currentSessionId: (ctx?: {
     sessionManager?: { getSessionId?: () => string };
@@ -151,6 +156,7 @@ export {
   truncateUtf8,
   readContextInjectionLimits,
   buildContext as buildContextForTest,
+  buildPrompt as buildPromptForTest,
   servingSessionId,
   currentSessionId,
   parentSessionIdForChild,
@@ -1574,6 +1580,108 @@ describe("pi extension: context injection limits (issue #441)", () => {
       expect(out).toContain(
         `[Trellis: truncated at 20 bytes — read ${relTaskDir}/prd.md for the full content]`,
       );
+    });
+  });
+
+  describe("buildPrompt: sub-agent task-binding soft guard", () => {
+    it("prepends unbound warning for trellis-implement / trellis-check when no task is bound", () => {
+      const root = createRoot();
+      try {
+        const { buildPromptForTest } = loadExtensionInternals();
+        const implPrompt = buildPromptForTest(
+          root,
+          { agent: "trellis-implement", prompt: "Implement feature" },
+          SESSION_KEY,
+        );
+        expect(implPrompt).toContain("<trellis-subagent-guard>");
+        expect(implPrompt).toContain("NO active Trellis task bound");
+        expect(implPrompt).toContain("Do NOT run `task.py create`, `task.py start`");
+        expect(implPrompt).toContain("Implement feature");
+
+        const checkPrompt = buildPromptForTest(
+          root,
+          { agent: "check", prompt: "Verify changes" },
+          SESSION_KEY,
+        );
+        expect(checkPrompt).toContain("<trellis-subagent-guard>");
+        expect(checkPrompt).toContain("`trellis-check`");
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+
+    it("prepends stale-pointer warning when session points to a missing task directory", () => {
+      const root = createRoot();
+      try {
+        mkdirSync(join(root, ".trellis", ".runtime", "sessions"), {
+          recursive: true,
+        });
+        writeFileSync(
+          join(root, ".trellis", ".runtime", "sessions", `${SESSION_KEY}.json`),
+          JSON.stringify({ current_task: "tasks/12-03-deleted-task" }),
+        );
+        const { buildPromptForTest } = loadExtensionInternals();
+        const out = buildPromptForTest(
+          root,
+          { agent: "trellis-implement", prompt: "Implement feature" },
+          SESSION_KEY,
+        );
+        expect(out).toContain("<trellis-subagent-guard>");
+        expect(out).toContain("stale session pointer");
+        expect(out).toContain(".trellis/tasks/12-03-deleted-task");
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+
+    it("prepends planning-status warning when active task is still in planning", () => {
+      const root = createRoot();
+      try {
+        const taskDir = activateTask(root, "12-03-still-planning");
+        writeFileSync(
+          join(taskDir, "task.json"),
+          JSON.stringify({ id: "12-03-still-planning", status: "planning" }),
+        );
+        const { buildPromptForTest } = loadExtensionInternals();
+        const out = buildPromptForTest(
+          root,
+          { agent: "trellis-check", prompt: "Check changes" },
+          SESSION_KEY,
+        );
+        expect(out).toContain("<trellis-subagent-guard>");
+        expect(out).toContain('task.json.status == "planning"');
+        expect(out).toContain(".trellis/tasks/12-03-still-planning");
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+
+    it("omits guard when active task is in_progress or agent is trellis-research", () => {
+      const root = createRoot();
+      try {
+        const { buildPromptForTest } = loadExtensionInternals();
+        // Research never requires a bound task.
+        const researchOut = buildPromptForTest(
+          root,
+          { agent: "trellis-research", prompt: "Explore codebase" },
+          SESSION_KEY,
+        );
+        expect(researchOut).not.toContain("<trellis-subagent-guard>");
+
+        const taskDir = activateTask(root, "12-03-ready-task");
+        writeFileSync(
+          join(taskDir, "task.json"),
+          JSON.stringify({ id: "12-03-ready-task", status: "in_progress" }),
+        );
+        const implOut = buildPromptForTest(
+          root,
+          { agent: "trellis-implement", prompt: "Implement feature" },
+          SESSION_KEY,
+        );
+        expect(implOut).not.toContain("<trellis-subagent-guard>");
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
     });
   });
 });
