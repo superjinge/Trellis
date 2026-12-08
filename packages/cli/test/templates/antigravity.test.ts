@@ -478,4 +478,229 @@ describe("Antigravity 2.0 & CLI integration", () => {
     expect(merged["trellis-session-start"]?.enabled).toBe(true);
     expect(merged["trellis-subagent-context"]?.enabled).toBe(true);
   });
+
+  it("bridges task.py create and start via shell tickets and re-injects PreInvocation on mid-turn state changes", async () => {
+    await configurePlatform("antigravity", tmpDir);
+    const repoRoot = path.resolve(__dirname, "../../../..");
+    fs.cpSync(
+      path.join(repoRoot, "packages/cli/src/templates/trellis"),
+      path.join(tmpDir, ".trellis"),
+      { recursive: true },
+    );
+    fs.writeFileSync(path.join(tmpDir, ".trellis", ".developer"), "name=tester\n");
+
+    const hooksDir = path.join(tmpDir, ".agents", "hooks");
+    const taskScript = path.join(tmpDir, ".trellis", "scripts", "task.py");
+    const convId = "81545cda-e358-49a2-9206-7e49a7cd7de2";
+    const transcriptPath = path.join(tmpDir, "transcript.jsonl");
+    fs.writeFileSync(
+      transcriptPath,
+      JSON.stringify({ step_index: 0, type: "USER_INPUT", content: "继续" }) + "\n",
+    );
+
+    // Strip ambient session env vars so task.py MUST resolve via shell tickets.
+    const strippedEnvKeys = new Set([
+      "TRELLIS_CONTEXT_ID",
+      "CLAUDE_CODE_SESSION_ID",
+      "CODEX_THREAD_ID",
+      "CURSOR_CONVERSATION_ID",
+      "CURSOR_CONVERSATIONID",
+      "DSH_SESSION_ID",
+      "SNOW_SESSION_ID",
+    ]);
+    const cleanEnv: NodeJS.ProcessEnv = Object.fromEntries(
+      Object.entries(process.env).filter(([key]) => !strippedEnvKeys.has(key)),
+    );
+
+    const runPreInvocation = (
+      invocationNum: number,
+      initialNumSteps: number,
+      lastUserInput: string,
+    ): { injectSteps?: { systemMessage: { systemMessage: string } }[] } => {
+      const out = execFileSync(
+        PYTHON_CMD,
+        [path.join(hooksDir, "inject-workflow-state.py")],
+        {
+          cwd: path.join(tmpDir, ".agents"),
+          env: cleanEnv,
+          input: JSON.stringify({
+            conversationId: convId,
+            workspacePaths: [tmpDir],
+            cwd: tmpDir,
+            transcriptPath,
+            hookEventName: "PreInvocation",
+            invocationNum,
+            initialNumSteps,
+            lastUserInput,
+          }),
+          encoding: "utf-8",
+        },
+      );
+      return JSON.parse(out) as {
+        injectSteps?: { systemMessage: { systemMessage: string } }[];
+      };
+    };
+
+    // 1. Initial PreInvocation injects no_task; subsequent model steps in the
+    // same turn deduplicate even when Antigravity increments initialNumSteps.
+    const turn1Step1 = runPreInvocation(1, 2, "继续");
+    expect(turn1Step1.injectSteps?.[0]?.systemMessage.systemMessage).toContain(
+      "Status: no_task",
+    );
+    expect(runPreInvocation(2, 9, "继续")).toEqual({});
+
+    // 2. Non-invocation commands mentioning `task.py create` must NOT write tickets;
+    // real `task.py create` writes a shell ticket and ignores whitespace-only alias keys.
+    const ticketsDir = path.join(tmpDir, ".trellis", ".runtime", "shell-tickets");
+    const echoOut = execFileSync(
+      PYTHON_CMD,
+      [path.join(hooksDir, "inject-shell-session-context.py")],
+      {
+        cwd: path.join(tmpDir, ".agents"),
+        env: cleanEnv,
+        input: JSON.stringify({
+          conversationId: convId,
+          workspacePaths: [tmpDir],
+          cwd: tmpDir,
+          hookEventName: "PreToolUse",
+          toolCall: {
+            id: "tc-echo",
+            name: "run_command",
+            args: { CommandLine: "echo ./.trellis/scripts/task.py create demo" },
+          },
+        }),
+        encoding: "utf-8",
+      },
+    );
+    expect(JSON.parse(echoOut)).toEqual({ decision: "ask" });
+    expect(fs.existsSync(ticketsDir)).toBe(false);
+
+    const createCmd = `python3 ./.trellis/scripts/task.py create "Demo task" --slug demo-create --description "Demo desc"`;
+    const createHookOut = execFileSync(
+      PYTHON_CMD,
+      [path.join(hooksDir, "inject-shell-session-context.py")],
+      {
+        cwd: path.join(tmpDir, ".agents"),
+        env: cleanEnv,
+        input: JSON.stringify({
+          conversation_id: "   ",
+          conversationId: convId,
+          workspacePaths: [tmpDir],
+          cwd: tmpDir,
+          hookEventName: "PreToolUse",
+          toolCall: {
+            id: "tc-create",
+            name: "run_command",
+            args: { CommandLine: createCmd },
+          },
+        }),
+        encoding: "utf-8",
+      },
+    );
+    expect(JSON.parse(createHookOut)).toEqual({ decision: "ask" });
+
+    const createTickets = fs.readdirSync(ticketsDir).filter((f) => f.endsWith(".json"));
+    expect(createTickets.length).toBe(1);
+    const createTicket = JSON.parse(
+      fs.readFileSync(path.join(ticketsDir, createTickets[0] ?? ""), "utf-8"),
+    ) as { context_key: string; conversation_id: string | null };
+    expect(createTicket.context_key).toBe(`antigravity_${convId}`);
+    expect(createTicket.conversation_id).toBe(convId);
+
+    // 3. Running `task.py create` without TRELLIS_CONTEXT_ID binds the session pointer.
+    const createStdout = execFileSync(
+      PYTHON_CMD,
+      [taskScript, "create", "Demo task", "--slug", "demo-create", "--description", "Demo desc"],
+      { cwd: tmpDir, env: cleanEnv, encoding: "utf-8" },
+    );
+    const createdTaskDir = createStdout.trim().split("\n").pop() ?? "";
+    expect(createdTaskDir).toContain("demo-create");
+
+    const sessionFile = path.join(
+      tmpDir,
+      ".trellis",
+      ".runtime",
+      "sessions",
+      `antigravity_${convId}.json`,
+    );
+    expect(fs.existsSync(sessionFile)).toBe(true);
+
+    // 4. Mid-turn PreInvocation detects no_task -> planning and injects immediately,
+    // then deduplicates on the next step with higher initialNumSteps.
+    const turn1AfterCreate = runPreInvocation(3, 15, "继续");
+    expect(turn1AfterCreate.injectSteps?.[0]?.systemMessage.systemMessage).toContain(
+      "(planning)",
+    );
+    expect(runPreInvocation(4, 21, "继续")).toEqual({});
+
+    // 5. `task.py start` via shell ticket flips planning -> in_progress;
+    // mid-turn PreInvocation immediately injects in_progress without waiting for a new user turn.
+    const startCmd = `python3 ./.trellis/scripts/task.py start ${createdTaskDir}`;
+    execFileSync(
+      PYTHON_CMD,
+      [path.join(hooksDir, "inject-shell-session-context.py")],
+      {
+        cwd: path.join(tmpDir, ".agents"),
+        env: cleanEnv,
+        input: JSON.stringify({
+          conversationId: convId,
+          workspacePaths: [tmpDir],
+          cwd: tmpDir,
+          hookEventName: "PreToolUse",
+          toolCall: {
+            id: "tc-start",
+            name: "run_command",
+            args: { CommandLine: startCmd },
+          },
+        }),
+        encoding: "utf-8",
+      },
+    );
+    const startStdout = execFileSync(
+      PYTHON_CMD,
+      [taskScript, "start", createdTaskDir],
+      { cwd: tmpDir, env: cleanEnv, encoding: "utf-8" },
+    );
+    expect(startStdout).toContain(`Source: session:antigravity_${convId}`);
+
+    const turn1AfterStart = runPreInvocation(5, 28, "继续");
+    expect(turn1AfterStart.injectSteps?.[0]?.systemMessage.systemMessage).toContain(
+      "(in_progress)",
+    );
+    expect(runPreInvocation(6, 35, "继续")).toEqual({});
+
+    // 6. A new user turn with IDENTICAL user text ("继续") advances USER_INPUT
+    // step_index in transcriptPath and re-injects fresh workflow-state.
+    fs.appendFileSync(
+      transcriptPath,
+      JSON.stringify({ step_index: 40, type: "USER_INPUT", content: "继续" }) + "\n",
+    );
+    const turn2Step1 = runPreInvocation(7, 41, "继续");
+    expect(turn2Step1.injectSteps?.[0]?.systemMessage.systemMessage).toContain(
+      "(in_progress)",
+    );
+    expect(runPreInvocation(8, 46, "继续")).toEqual({});
+
+    // 7. Even when USER_INPUT entries omit step_index (or carry a bool) inside the
+    // same <64KB chunk, exact byte offsets still distinguish consecutive turns.
+    fs.appendFileSync(
+      transcriptPath,
+      JSON.stringify({ type: "USER_INPUT", content: "继续" }) + "\n",
+    );
+    const turn3Step1 = runPreInvocation(9, 50, "继续");
+    expect(turn3Step1.injectSteps?.[0]?.systemMessage.systemMessage).toContain(
+      "(in_progress)",
+    );
+    expect(runPreInvocation(10, 54, "继续")).toEqual({});
+
+    fs.appendFileSync(
+      transcriptPath,
+      JSON.stringify({ step_index: true, type: "USER_INPUT", content: "继续" }) + "\n",
+    );
+    const turn4Step1 = runPreInvocation(11, 58, "继续");
+    expect(turn4Step1.injectSteps?.[0]?.systemMessage.systemMessage).toContain(
+      "(in_progress)",
+    );
+    expect(runPreInvocation(12, 62, "继续")).toEqual({});
+  });
 });

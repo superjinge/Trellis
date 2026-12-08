@@ -456,35 +456,109 @@ def _load_hook_input() -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def _should_skip_antigravity_repeat(root: Path, data: dict) -> bool:
-    """Deduplicate PreInvocation within a single user turn without assuming
-    invocationNum resets to 1 on every turn.
+def _latest_antigravity_user_step(transcript_path: object) -> int | None:
+    """Return the step_index (or exact byte offset) of the latest USER_INPUT
+    entry in transcript.jsonl.
 
-    Antigravity fires PreInvocation before each model step inside a tool loop.
-    We key each turn on `(initialNumSteps, lastUserInput)` (when available) per
-    conversation and persist the last seen signature under `.trellis/.runtime/`.
-    A new user turn changes `initialNumSteps` or `lastUserInput` and always
-    injects fresh workflow-state; repeated calls within the same turn skip.
+    Reads backwards in fixed-size chunks with a tail byte cap so huge
+    transcripts stay bounded inside the synchronous PreInvocation hook.
+    """
+    if not isinstance(transcript_path, str) or not transcript_path.strip():
+        return None
+    path = Path(transcript_path.strip())
+    if not path.is_file():
+        return None
+
+    chunk_size = 65536
+    max_scan_bytes = 2 * 1024 * 1024
+    try:
+        with path.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            pos = fh.tell()
+            buf = b""
+            bytes_scanned = 0
+            while pos > 0 and bytes_scanned < max_scan_bytes:
+                read_len = min(chunk_size, pos, max_scan_bytes - bytes_scanned)
+                pos -= read_len
+                bytes_scanned += read_len
+                fh.seek(pos)
+                buf = fh.read(read_len) + buf
+                parts = buf.split(b"\n")
+                at_scan_start = pos == 0 or bytes_scanned >= max_scan_bytes
+                line_offsets: list[tuple[int, bytes]] = []
+                cursor = pos
+                for idx, part in enumerate(parts):
+                    if not at_scan_start and idx == 0:
+                        cursor += len(part) + 1
+                        continue
+                    line_offsets.append((cursor, part))
+                    cursor += len(part) + 1
+                buf = b"" if at_scan_start else parts[0]
+                for line_offset, raw_line in reversed(line_offsets):
+                    if b"USER_INPUT" not in raw_line:
+                        continue
+                    try:
+                        entry = json.loads(
+                            raw_line.decode("utf-8", errors="replace").strip()
+                        )
+                    except (json.JSONDecodeError, ValueError):
+                        continue
+                    if isinstance(entry, dict) and entry.get("type") == "USER_INPUT":
+                        step_idx = entry.get("step_index")
+                        if isinstance(step_idx, int) and not isinstance(step_idx, bool):
+                            return step_idx
+                        return line_offset
+    except OSError:
+        return None
+    return None
+
+
+def _should_skip_antigravity_repeat(
+    root: Path, data: dict, breadcrumb: str
+) -> bool:
+    """Deduplicate PreInvocation within a single user turn while still firing
+    immediately when workflow state changes mid-turn.
+
+    Antigravity fires PreInvocation before each model step inside a tool loop
+    and increments `initialNumSteps` on every model step, so keying on
+    `initialNumSteps` breaks deduplication in real sessions. Instead, key each
+    injection on:
+    - `userTurnStep`: latest `USER_INPUT` step_index from `transcriptPath`
+      (distinguishes consecutive turns even with identical user text), falling
+      back to `lastUserInputHash` when `transcriptPath` is unavailable;
+    - `breadcrumbHash`: hash of the rendered `<workflow-state>` block so
+      mid-turn transitions (`no_task` -> `planning` -> `in_progress`) inject
+      fresh state immediately on the very next model step.
     """
     conv_id = data.get("conversationId") or data.get("conversation_id")
     if not isinstance(conv_id, str) or not conv_id.strip():
         return False
 
-    initial_steps = data.get("initialNumSteps")
+    transcript_path = (
+        data.get("transcriptPath")
+        or data.get("transcript_path")
+        or data.get("transcript")
+    )
+    user_turn_step = _latest_antigravity_user_step(transcript_path)
+
     last_input = data.get("lastUserInput")
-    has_steps = isinstance(initial_steps, int)
-    last_input_str = last_input if isinstance(last_input, str) and last_input.strip() else None
-    if not has_steps and last_input_str is None:
+    last_input_str = (
+        last_input if isinstance(last_input, str) and last_input.strip() else None
+    )
+    if user_turn_step is None and last_input_str is None:
         return False
 
     sig_payload = json.dumps(
         {
-            "initialNumSteps": initial_steps if has_steps else None,
+            "breadcrumbHash": hashlib.sha256(
+                breadcrumb.encode("utf-8")
+            ).hexdigest()[:16],
             "lastUserInputHash": (
                 hashlib.sha256(last_input_str.encode("utf-8")).hexdigest()[:16]
                 if last_input_str is not None
                 else None
             ),
+            "userTurnStep": user_turn_step,
         },
         sort_keys=True,
     )
@@ -497,11 +571,16 @@ def _should_skip_antigravity_repeat(root: Path, data: dict) -> bool:
     except OSError:
         return False
 
+    tmp_path = marker_path.with_name(f".{marker_path.name}.{os.getpid()}.tmp")
     try:
         marker_path.parent.mkdir(parents=True, exist_ok=True)
-        marker_path.write_text(sig_payload, encoding="utf-8")
+        tmp_path.write_text(sig_payload, encoding="utf-8")
+        os.replace(tmp_path, marker_path)
     except OSError:
-        pass  # Best-effort dedup marker; never block injection.
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass  # Best-effort cleanup of temp dedup marker.
     return False
 
 
@@ -524,10 +603,6 @@ def main() -> int:
         if platform == "antigravity":
             print("{}")
         return 0  # not a Trellis project
-
-    if platform == "antigravity" and _should_skip_antigravity_repeat(root, data):
-        print("{}")
-        return 0
 
     config = _read_trellis_config(root)
     prompt_text = data.get("prompt") or data.get("lastUserInput") or ""
@@ -569,6 +644,9 @@ def main() -> int:
         return 0
 
     if platform == "antigravity":
+        if _should_skip_antigravity_repeat(root, data, breadcrumb):
+            print("{}")
+            return 0
         print(
             json.dumps(
                 {

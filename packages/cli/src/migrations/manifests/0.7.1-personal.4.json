@@ -1,0 +1,8 @@
+{
+  "version": "0.7.1-personal.4",
+  "description": "Bridge task.py create via shell tickets and fix Antigravity PreInvocation turn deduplication",
+  "breaking": false,
+  "recommendMigrate": false,
+  "changelog": "**Fixes:**\n- Shell-ticket bridge for `task.py create`: add `create` to `SESSION_SUBCOMMANDS` (`inject-shell-session-context.py`) and `TASK_SESSION_COMMANDS` (`active_task.py`), and record camelCase `conversationId`/`sessionId` metadata so platforms relying on shell tickets (Antigravity, Cursor IDE, etc.) auto-bind the session pointer right after `task.py create`.\n- Antigravity `PreInvocation` deduplication: stop keying on `initialNumSteps` (which increments on every model step inside a turn); key on the latest `USER_INPUT` `step_index` from `transcriptPath` (falling back to `lastUserInputHash`) plus `breadcrumbHash`, preventing tool-loop spam while immediately injecting mid-turn `no_task -> planning -> in_progress` transitions.\n- Degraded-mode hint in `task.py start`: warn against inventing a custom `TRELLIS_CONTEXT_ID` inside hook-managed sessions where a mismatched prefix overrides the hook's shell ticket.",
+  "migrations": []
+}

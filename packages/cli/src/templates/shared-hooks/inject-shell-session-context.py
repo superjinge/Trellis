@@ -4,7 +4,7 @@
 No researched platform exports a session id into its shell tool's child
 process, but every hook-capable one puts that id on hook stdin. So the hook
 that fires just before a shell command writes a short-lived runtime ticket
-whenever the pending command calls `task.py start/current/finish`, and the
+whenever the pending command calls `task.py create/start/current/finish`, and the
 task script consumes it when it has no native session environment.
 
 Registered on whichever pre-shell event the host provides — Cursor's
@@ -37,7 +37,7 @@ if callable(_stdin_reconfigure):
 DIR_WORKFLOW = ".trellis"
 DIR_RUNTIME = ".runtime"
 DIR_SHELL_TICKETS = "shell-tickets"
-SESSION_SUBCOMMANDS = {"start", "current", "finish"}
+SESSION_SUBCOMMANDS = {"create", "start", "current", "finish"}
 TICKET_TTL_SECONDS = 30
 CONTEXT_IDENTITY_KEYS = (
     "session_id",
@@ -64,6 +64,14 @@ def _string_value(value: Any) -> str | None:
     if isinstance(value, str):
         stripped = value.strip()
         return stripped or None
+    return None
+
+
+def _first_string(data: dict[str, Any], keys: tuple[str, ...]) -> str | None:
+    for key in keys:
+        value = _string_value(data.get(key))
+        if value:
+            return value
     return None
 
 
@@ -253,7 +261,11 @@ def _extract_task_subcommands(command: str) -> list[dict[str, str]]:
     subcommands: list[dict[str, str]] = []
     for index, token in enumerate(tokens):
         script_name = Path(token.strip("\"'").replace("\\", "/")).name
-        if script_name == "task.py" and index + 1 < len(tokens):
+        if (
+            script_name == "task.py"
+            and index + 1 < len(tokens)
+            and _is_script_invocation(tokens, index)
+        ):
             name = tokens[index + 1]
             if name not in SESSION_SUBCOMMANDS:
                 continue
@@ -313,8 +325,12 @@ def _write_ticket(
         # and subcommand — never on this field.
         "platform": platform_name,
         "context_key": context_key,
-        "conversation_id": _string_value(hook_input.get("conversation_id")),
-        "session_id": _string_value(hook_input.get("session_id")),
+        "conversation_id": _first_string(
+            hook_input, ("conversation_id", "conversationId", "conversationID")
+        ),
+        "session_id": _first_string(
+            hook_input, ("session_id", "sessionId", "sessionID")
+        ),
         "generation_id": _string_value(hook_input.get("generation_id")),
         # The resolved project root, not the payload's cwd. The consumer
         # rejects a ticket whose cwd is outside the repo, and CodeBuddy IDE

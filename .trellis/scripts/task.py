@@ -258,8 +258,9 @@ def cmd_start(args: argparse.Namespace) -> int:
             Colors.YELLOW,
         ))
         print(colored(
-            "Hint: run inside an AI IDE/session that exposes session identity, "
-            "or set TRELLIS_CONTEXT_ID before running task.py start.",
+            "Hint: run inside an AI IDE/session whose hooks expose session identity "
+            "(do not invent a custom TRELLIS_CONTEXT_ID; it must match the hook's "
+            "context key or per-turn breadcrumbs will not see this task).",
             Colors.YELLOW,
         ))
 
