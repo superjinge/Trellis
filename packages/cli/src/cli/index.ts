@@ -158,6 +158,7 @@ program
   .command("update")
   .description("Update trellis configuration and commands to latest version")
   .option("--dry-run", "Preview changes without applying them")
+  .option("--diff", "Show unified diff for user-modified files")
   .option("-f, --force", "Overwrite all changed files without asking")
   .option("-s, --skip-all", "Skip all changed files without asking")
   .option("-n, --create-new", "Create .new copies for all changed files")
@@ -167,6 +168,7 @@ program
     try {
       await update({
         dryRun: options.dryRun as boolean,
+        diff: options.diff as boolean,
         force: options.force as boolean,
         skipAll: options.skipAll as boolean,
         createNew: options.createNew as boolean,

@@ -22,6 +22,7 @@ Usage:
     python3 task.py list-archive [month]        # List archived tasks
     python3 task.py add-subtask <parent-dir> <child-dir>     # Link child to parent
     python3 task.py remove-subtask <parent-dir> <child-dir>  # Unlink child from parent
+    python3 task.py spec-check [--json] [--strict]           # Check .trellis/spec/ health
 """
 
 from __future__ import annotations
@@ -76,6 +77,7 @@ from common.task_context import (
     cmd_list_context,
     curated_entry_count,
 )
+from common.spec_check import cmd_spec_check
 
 
 # =============================================================================
@@ -645,6 +647,7 @@ Usage:
   python3 task.py remove-subtask <parent> <child>    Unlink child from parent
   python3 task.py list [--mine] [--status <status>] [--json]  List tasks
   python3 task.py list-archive [YYYY-MM]             List archived tasks
+  python3 task.py spec-check [--json] [--strict]     Audit .trellis/spec/ health & budgets
 
 Monorepo options:
   --package <pkg>      Package name (validated against config.yaml packages)
@@ -880,6 +883,22 @@ def main() -> int:
     p_listarch = subparsers.add_parser("list-archive", help="List archived tasks")
     p_listarch.add_argument("month", nargs="?", help="Month (YYYY-MM)")
 
+    # spec-check
+    p_speccheck = subparsers.add_parser(
+        "spec-check",
+        help="Audit .trellis/spec/ size budgets, links, orphans, and paths globs",
+    )
+    p_speccheck.add_argument(
+        "--json",
+        action="store_true",
+        help="Output machine-readable JSON",
+    )
+    p_speccheck.add_argument(
+        "--strict",
+        action="store_true",
+        help="Exit non-zero when hard spec issues (oversized, broken links, orphans, dead globs) exist",
+    )
+
     args = parser.parse_args()
 
     if not args.command:
@@ -905,6 +924,7 @@ def main() -> int:
         "remove-subtask": cmd_remove_subtask,
         "list": cmd_list,
         "list-archive": cmd_list_archive,
+        "spec-check": cmd_spec_check,
     }
 
     if args.command in commands:

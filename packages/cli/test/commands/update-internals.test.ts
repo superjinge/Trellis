@@ -11,8 +11,12 @@ import os from "node:os";
 import path from "node:path";
 
 import {
+  DEFAULT_MAX_UPDATE_BACKUPS,
   cleanupEmptyDirs,
+  formatUnifiedDiff,
+  loadUpdateMaxBackups,
   loadUpdateSkipPaths,
+  pruneOldBackups,
   renameTracesToJournal,
   shouldExcludeFromBackup,
   sortMigrationsForExecution,
@@ -443,5 +447,227 @@ describe("classifyMigrations rename-dir ownership gate", () => {
     expect(result.skip).toHaveLength(0);
     expect(result.auto).toHaveLength(1);
     expect(result.auto[0].to).toBe(".devin/workflows");
+  });
+});
+
+// =============================================================================
+// Update backup retention: loadUpdateMaxBackups & pruneOldBackups
+// =============================================================================
+
+describe("loadUpdateMaxBackups", () => {
+  let tmpDir: string;
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "trellis-max-backups-"));
+    fs.mkdirSync(path.join(tmpDir, ".trellis"), { recursive: true });
+  });
+
+  afterEach(() => {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it("returns default when config.yaml is absent or omits update.max_backups", () => {
+    expect(loadUpdateMaxBackups(tmpDir)).toBe(DEFAULT_MAX_UPDATE_BACKUPS);
+
+    fs.writeFileSync(
+      path.join(tmpDir, ".trellis", "config.yaml"),
+      "max_journal_lines: 2000\n",
+    );
+    expect(loadUpdateMaxBackups(tmpDir)).toBe(DEFAULT_MAX_UPDATE_BACKUPS);
+  });
+
+  it("parses update.max_backups alongside update.skip and inline comments", () => {
+    fs.writeFileSync(
+      path.join(tmpDir, ".trellis", "config.yaml"),
+      [
+        "update:",
+        "  skip:",
+        "    - .trellis/workflow.md",
+        "  max_backups: 5 # keep last 5",
+      ].join("\n"),
+    );
+    expect(loadUpdateMaxBackups(tmpDir)).toBe(5);
+  });
+
+  it("allows 0 to disable backup pruning", () => {
+    fs.writeFileSync(
+      path.join(tmpDir, ".trellis", "config.yaml"),
+      "update:\n  max_backups: 0\n",
+    );
+    expect(loadUpdateMaxBackups(tmpDir)).toBe(0);
+  });
+
+  it("falls back to default on invalid negative or non-numeric values", () => {
+    fs.writeFileSync(
+      path.join(tmpDir, ".trellis", "config.yaml"),
+      "update:\n  max_backups: -2\n",
+    );
+    expect(loadUpdateMaxBackups(tmpDir)).toBe(DEFAULT_MAX_UPDATE_BACKUPS);
+
+    fs.writeFileSync(
+      path.join(tmpDir, ".trellis", "config.yaml"),
+      "update:\n  max_backups: abc\n",
+    );
+    expect(loadUpdateMaxBackups(tmpDir)).toBe(DEFAULT_MAX_UPDATE_BACKUPS);
+  });
+});
+
+describe("pruneOldBackups", () => {
+  let tmpDir: string;
+  let trellisDir: string;
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "trellis-prune-backups-"));
+    trellisDir = path.join(tmpDir, ".trellis");
+    fs.mkdirSync(trellisDir, { recursive: true });
+  });
+
+  afterEach(() => {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it("prunes oldest timestamped backups and keeps the newest maxBackups", () => {
+    const names = [
+      ".backup-2026-07-01T01-00-00",
+      ".backup-2026-08-01T01-00-00",
+      ".backup-2026-09-01T01-00-00",
+      ".backup-2026-10-01T01-00-00",
+      ".backup-2026-11-01T01-00-00",
+    ];
+    for (const name of names) {
+      fs.mkdirSync(path.join(trellisDir, name), { recursive: true });
+      fs.writeFileSync(path.join(trellisDir, name, "marker.txt"), name);
+    }
+
+    const pruned = pruneOldBackups(
+      tmpDir,
+      2,
+      path.join(trellisDir, ".backup-2026-11-01T01-00-00"),
+    );
+
+    expect(pruned).toHaveLength(3);
+    expect(
+      fs.existsSync(path.join(trellisDir, ".backup-2026-11-01T01-00-00")),
+    ).toBe(true);
+    expect(
+      fs.existsSync(path.join(trellisDir, ".backup-2026-10-01T01-00-00")),
+    ).toBe(true);
+    expect(
+      fs.existsSync(path.join(trellisDir, ".backup-2026-09-01T01-00-00")),
+    ).toBe(false);
+    expect(
+      fs.existsSync(path.join(trellisDir, ".backup-2026-08-01T01-00-00")),
+    ).toBe(false);
+    expect(
+      fs.existsSync(path.join(trellisDir, ".backup-2026-07-01T01-00-00")),
+    ).toBe(false);
+  });
+
+  it("always preserves preserveBackupDir even if its timestamp sorts older", () => {
+    const names = [
+      ".backup-2026-07-01T01-00-00",
+      ".backup-2026-10-01T01-00-00",
+      ".backup-2026-11-01T01-00-00",
+    ];
+    for (const name of names) {
+      fs.mkdirSync(path.join(trellisDir, name), { recursive: true });
+    }
+
+    const pruned = pruneOldBackups(
+      tmpDir,
+      2,
+      path.join(trellisDir, ".backup-2026-07-01T01-00-00"),
+    );
+
+    expect(pruned).toHaveLength(1);
+    expect(
+      fs.existsSync(path.join(trellisDir, ".backup-2026-07-01T01-00-00")),
+    ).toBe(true);
+    expect(
+      fs.existsSync(path.join(trellisDir, ".backup-2026-11-01T01-00-00")),
+    ).toBe(true);
+    expect(
+      fs.existsSync(path.join(trellisDir, ".backup-2026-10-01T01-00-00")),
+    ).toBe(false);
+  });
+
+  it("disables pruning when maxBackups is 0", () => {
+    for (const name of [
+      ".backup-2026-07-01T01-00-00",
+      ".backup-2026-08-01T01-00-00",
+    ]) {
+      fs.mkdirSync(path.join(trellisDir, name), { recursive: true });
+    }
+
+    expect(pruneOldBackups(tmpDir, 0)).toEqual([]);
+    expect(
+      fs.existsSync(path.join(trellisDir, ".backup-2026-07-01T01-00-00")),
+    ).toBe(true);
+  });
+
+  it("never deletes non-timestamped user backup dirs or symlinks", () => {
+    const userDir = path.join(trellisDir, ".backup-custom-keep");
+    fs.mkdirSync(userDir, { recursive: true });
+    const tsOld = path.join(trellisDir, ".backup-2026-07-01T01-00-00");
+    const tsNew = path.join(trellisDir, ".backup-2026-11-01T01-00-00");
+    fs.mkdirSync(tsOld, { recursive: true });
+    fs.mkdirSync(tsNew, { recursive: true });
+
+    const external = fs.mkdtempSync(
+      path.join(os.tmpdir(), "trellis-backup-symlink-target-"),
+    );
+    const symlinkBackup = path.join(trellisDir, ".backup-2026-06-01T01-00-00");
+    if (process.platform !== "win32") {
+      fs.symlinkSync(external, symlinkBackup, "dir");
+    }
+
+    try {
+      pruneOldBackups(tmpDir, 1, tsNew);
+      expect(fs.existsSync(userDir)).toBe(true);
+      expect(fs.existsSync(tsNew)).toBe(true);
+      expect(fs.existsSync(tsOld)).toBe(false);
+      if (process.platform !== "win32") {
+        expect(fs.existsSync(external)).toBe(true);
+        expect(fs.lstatSync(symlinkBackup).isSymbolicLink()).toBe(true);
+      }
+    } finally {
+      fs.rmSync(external, { recursive: true, force: true });
+    }
+  });
+});
+
+// =============================================================================
+// Unified diff generator: formatUnifiedDiff
+// =============================================================================
+
+describe("formatUnifiedDiff", () => {
+  it("returns empty string for identical content (ignoring CRLF vs LF)", () => {
+    expect(formatUnifiedDiff("a.md", "line1\nline2", "line1\r\nline2")).toBe("");
+  });
+
+  it("produces standard unified diff hunks with context lines", () => {
+    const oldText = ["a", "b", "c", "old-line", "d", "e", "f"].join("\n");
+    const newText = ["a", "b", "c", "new-line", "added", "d", "e", "f"].join(
+      "\n",
+    );
+    const diff = formatUnifiedDiff(".trellis/config.yaml", oldText, newText, {
+      contextLines: 2,
+    });
+    expect(diff).toContain("--- .trellis/config.yaml (current)");
+    expect(diff).toContain("+++ .trellis/config.yaml (new template)");
+    expect(diff).toContain("@@ -2,5 +2,6 @@");
+    expect(diff).toContain("-old-line");
+    expect(diff).toContain("+new-line");
+    expect(diff).toContain("+added");
+  });
+
+  it("truncates long diffs cleanly when exceeding maxDiffLines", () => {
+    const oldText = Array.from({ length: 40 }, (_, i) => `old-${i}`).join("\n");
+    const newText = Array.from({ length: 40 }, (_, i) => `new-${i}`).join("\n");
+    const diff = formatUnifiedDiff("big.md", oldText, newText, {
+      maxDiffLines: 15,
+    });
+    expect(diff).toContain("more diff line(s) truncated");
+    expect(diff.split("\n").length).toBe(16);
   });
 });

@@ -248,6 +248,44 @@ def get_context_injection_limits(repo_root: Path | None = None) -> dict[str, int
 
 
 DEFAULT_PROMPT_INJECTION_SKIP_KEYWORD = "no-trellis"
+DEFAULT_SPEC_SOFT_MAX_CHARS = 9400
+DEFAULT_UPDATE_MAX_BACKUPS = 3
+
+
+def get_spec_soft_max_chars(repo_root: Path | None = None) -> int:
+    """Return the recommended per-spec character ceiling for spec health checks.
+
+    Reads ``spec_injection.max_spec_chars`` from ``.trellis/config.yaml``.
+    Defaults to 9400 (sized below Claude Code's 10,000-character hook budget).
+    ``0`` disables the soft character limit.
+    """
+    config = _load_config(repo_root)
+    section = config.get("spec_injection")
+    if not isinstance(section, dict) or "max_spec_chars" not in section:
+        return DEFAULT_SPEC_SOFT_MAX_CHARS
+    raw = section["max_spec_chars"]
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_SPEC_SOFT_MAX_CHARS
+    return value if value >= 0 else DEFAULT_SPEC_SOFT_MAX_CHARS
+
+
+def get_update_max_backups(repo_root: Path | None = None) -> int:
+    """Return the configured ``update.max_backups`` retention limit.
+
+    Defaults to 3. ``0`` disables backup accumulation warnings/pruning.
+    """
+    config = _load_config(repo_root)
+    section = config.get("update")
+    if not isinstance(section, dict) or "max_backups" not in section:
+        return DEFAULT_UPDATE_MAX_BACKUPS
+    raw = section["max_backups"]
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_UPDATE_MAX_BACKUPS
+    return value if value >= 0 else DEFAULT_UPDATE_MAX_BACKUPS
 
 
 def get_prompt_injection_config(repo_root: Path | None = None) -> dict[str, str]:

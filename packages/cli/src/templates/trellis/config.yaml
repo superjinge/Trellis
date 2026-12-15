@@ -172,3 +172,13 @@ channel:
 #
 # prompt_injection:
 #   skip_keyword: "no-trellis"   # "" disables the escape hatch entirely
+
+#-------------------------------------------------------------------------------
+# Update Backup Retention
+#-------------------------------------------------------------------------------
+# Maximum number of `.trellis/.backup-<timestamp>` snapshots kept after
+# `trellis update` completes. Older snapshots are pruned automatically.
+# `0` disables automatic pruning (keep all backups).
+#
+# update:
+#   max_backups: 3

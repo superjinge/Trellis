@@ -1,0 +1,8 @@
+{
+  "version": "0.7.1-personal.5",
+  "description": "Add update backup rotation, deterministic task.py spec-check health auditor, and anti-bloat update-spec guardrails",
+  "breaking": false,
+  "recommendMigrate": false,
+  "changelog": "**Features:**\n- Automatic update backup rotation (`update.max_backups`, default `3`): `trellis update` prunes older `.trellis/.backup-<timestamp>` snapshots after a successful update while skipping symlinks and non-timestamp directories (`0` disables pruning).\n- Deterministic spec health checker (`python3 ./.trellis/scripts/task.py spec-check [--json] [--strict]` via `common/spec_check.py`): checks hard byte limits (`context_injection.max_file_bytes`), soft character caps (`spec_injection.max_spec_chars`), unindexed orphan specs, broken relative Markdown links, dead frontmatter `paths:` globs, `.DS_Store` clutter, and excess update backups.\n- Non-blocking one-line `Spec health:` hint in `get_context.py` default/record output only when issues are detected (silent when healthy).\n- Anti-bloat guardrails and Slimming & Cleanup Mode in `update-spec` skill template: prefer updating contracts in place over appending endless `## Scenario:` sections, enforce size budgets, omit one-off task noise, and run `task.py spec-check` after edits.",
+  "migrations": []
+}

@@ -87,6 +87,7 @@ export {
 
 export interface UpdateOptions {
   dryRun?: boolean;
+  diff?: boolean;
   force?: boolean;
   skipAll?: boolean;
   createNew?: boolean;
@@ -592,6 +593,140 @@ export function loadUpdateSkipPaths(cwd: string): string[] {
     );
     return [];
   }
+}
+
+/**
+ * Default number of `.trellis/.backup-<timestamp>` snapshots retained after `trellis update`.
+ */
+export const DEFAULT_MAX_UPDATE_BACKUPS = 3;
+
+const BACKUP_DIR_NAME_PATTERN =
+  /^\.backup-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}$/;
+
+/**
+ * Load update.max_backups from .trellis/config.yaml.
+ *
+ * Returns `DEFAULT_MAX_UPDATE_BACKUPS` when unset or invalid. `0` disables
+ * automatic backup pruning.
+ *
+ * @internal Exported for testing only
+ */
+export function loadUpdateMaxBackups(cwd: string): number {
+  const configPath = path.join(cwd, DIR_NAMES.WORKFLOW, "config.yaml");
+  if (!fs.existsSync(configPath)) return DEFAULT_MAX_UPDATE_BACKUPS;
+
+  try {
+    const content = fs.readFileSync(configPath, "utf-8");
+    const lines = content.split("\n");
+    let inUpdate = false;
+
+    for (const line of lines) {
+      const trimmed = line.trimEnd();
+      if (/^update:\s*(?:#.*)?$/.test(trimmed)) {
+        inUpdate = true;
+        continue;
+      }
+
+      if (
+        inUpdate &&
+        trimmed !== "" &&
+        !trimmed.startsWith(" ") &&
+        !trimmed.startsWith("\t") &&
+        !trimmed.startsWith("#")
+      ) {
+        inUpdate = false;
+        continue;
+      }
+
+      if (!inUpdate) continue;
+
+      const match = trimmed.match(/^\s+max_backups:\s*([^#]+?)\s*(?:#.*)?$/);
+      if (match) {
+        const raw = match[1].trim().replace(/^['"]|['"]$/g, "");
+        if (/^\d+$/.test(raw)) {
+          return Number.parseInt(raw, 10);
+        }
+        console.warn(
+          `Warning: invalid update.max_backups value '${raw}' in ${configPath}; using default (${DEFAULT_MAX_UPDATE_BACKUPS})`,
+        );
+        return DEFAULT_MAX_UPDATE_BACKUPS;
+      }
+    }
+
+    return DEFAULT_MAX_UPDATE_BACKUPS;
+  } catch {
+    return DEFAULT_MAX_UPDATE_BACKUPS;
+  }
+}
+
+/**
+ * Prune old `.trellis/.backup-<ISO-timestamp>` directories, retaining the newest `maxBackups`.
+ *
+ * Safety invariants:
+ * - Only direct children of `.trellis/` matching the exact timestamped backup naming pattern
+ *   created by `createBackupDirPath` are eligible (user dirs like `.backup-custom` are ignored).
+ * - Symlinks are never followed or removed.
+ * - `preserveBackupDir` (if provided) is always retained even on clock skew.
+ * - `maxBackups <= 0` disables pruning completely.
+ *
+ * @internal Exported for testing only
+ */
+export function pruneOldBackups(
+  cwd: string,
+  maxBackups: number,
+  preserveBackupDir?: string | null,
+): string[] {
+  if (maxBackups <= 0) return [];
+
+  const workflowDir = path.join(cwd, DIR_NAMES.WORKFLOW);
+  if (!fs.existsSync(workflowDir)) return [];
+
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(workflowDir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+
+  const backupNames = entries
+    .filter(
+      (entry) =>
+        !entry.isSymbolicLink() &&
+        entry.isDirectory() &&
+        BACKUP_DIR_NAME_PATTERN.test(entry.name),
+    )
+    .map((entry) => entry.name)
+    .sort((a, b) => b.localeCompare(a));
+
+  if (backupNames.length <= maxBackups) return [];
+
+  const preserveName = preserveBackupDir
+    ? path.basename(preserveBackupDir)
+    : null;
+  const keep = new Set<string>();
+  if (preserveName && backupNames.includes(preserveName)) {
+    keep.add(preserveName);
+  }
+  for (const name of backupNames) {
+    if (keep.size >= maxBackups) break;
+    keep.add(name);
+  }
+
+  const pruned: string[] = [];
+  for (const name of backupNames) {
+    if (keep.has(name)) continue;
+    const fullPath = path.join(workflowDir, name);
+    try {
+      const stat = fs.lstatSync(fullPath);
+      if (stat.isSymbolicLink() || !stat.isDirectory()) continue;
+      fs.rmSync(fullPath, { recursive: true, force: true });
+      pruned.push(path.join(DIR_NAMES.WORKFLOW, name));
+    } catch {
+      // Best-effort pruning; never fail a completed update over old backup cleanup.
+    }
+  }
+
+  return pruned;
 }
 
 /**
@@ -1258,6 +1393,238 @@ function printChangeSummary(changes: ChangeAnalysis): void {
   }
 }
 
+interface DiffOp {
+  kind: "equal" | "delete" | "insert";
+  line: string;
+}
+
+/**
+ * Compute a lightweight unified diff between `oldText` (on disk) and `newText` (template).
+ *
+ * Uses common prefix/suffix trimming + LCS DP so typical config/skill files diff in <2ms
+ * with zero external dependencies, and falls back gracefully on huge dissimilar files.
+ *
+ * @internal Exported for testing only
+ */
+export function formatUnifiedDiff(
+  relativePath: string,
+  oldText: string,
+  newText: string,
+  options?: { contextLines?: number; maxDiffLines?: number },
+): string {
+  const contextLines = options?.contextLines ?? 3;
+  const maxDiffLines = options?.maxDiffLines ?? 160;
+  const oldLines = oldText.replace(/\r\n/g, "\n").split("\n");
+  const newLines = newText.replace(/\r\n/g, "\n").split("\n");
+
+  // Trim identical prefix & suffix to keep DP matrix tiny.
+  let prefix = 0;
+  while (
+    prefix < oldLines.length &&
+    prefix < newLines.length &&
+    oldLines[prefix] === newLines[prefix]
+  ) {
+    prefix++;
+  }
+
+  let oldEnd = oldLines.length;
+  let newEnd = newLines.length;
+  while (
+    oldEnd > prefix &&
+    newEnd > prefix &&
+    oldLines[oldEnd - 1] === newLines[newEnd - 1]
+  ) {
+    oldEnd--;
+    newEnd--;
+  }
+
+  if (prefix === oldEnd && prefix === newEnd) {
+    return "";
+  }
+
+  const midOld = oldLines.slice(prefix, oldEnd);
+  const midNew = newLines.slice(prefix, newEnd);
+  const ops: DiffOp[] = [];
+
+  for (let i = 0; i < prefix; i++) {
+    ops.push({ kind: "equal", line: oldLines[i] });
+  }
+
+  const MAX_DP_CELLS = 2_000_000;
+  if (midOld.length * midNew.length <= MAX_DP_CELLS) {
+    const m = midOld.length;
+    const n = midNew.length;
+    const stride = n + 1;
+    const dp = new Uint32Array((m + 1) * stride);
+
+    for (let i = m - 1; i >= 0; i--) {
+      const rowOffset = i * stride;
+      const nextRowOffset = (i + 1) * stride;
+      for (let j = n - 1; j >= 0; j--) {
+        if (midOld[i] === midNew[j]) {
+          dp[rowOffset + j] = dp[nextRowOffset + j + 1] + 1;
+        } else {
+          const down = dp[nextRowOffset + j];
+          const right = dp[rowOffset + j + 1];
+          dp[rowOffset + j] = down >= right ? down : right;
+        }
+      }
+    }
+
+    let i = 0;
+    let j = 0;
+    while (i < m && j < n) {
+      if (midOld[i] === midNew[j]) {
+        ops.push({ kind: "equal", line: midOld[i] });
+        i++;
+        j++;
+      } else if (dp[(i + 1) * stride + j] >= dp[i * stride + j + 1]) {
+        ops.push({ kind: "delete", line: midOld[i] });
+        i++;
+      } else {
+        ops.push({ kind: "insert", line: midNew[j] });
+        j++;
+      }
+    }
+    while (i < m) {
+      ops.push({ kind: "delete", line: midOld[i] });
+      i++;
+    }
+    while (j < n) {
+      ops.push({ kind: "insert", line: midNew[j] });
+      j++;
+    }
+  } else {
+    for (const line of midOld) {
+      ops.push({ kind: "delete", line });
+    }
+    for (const line of midNew) {
+      ops.push({ kind: "insert", line });
+    }
+  }
+
+  for (let i = oldEnd; i < oldLines.length; i++) {
+    ops.push({ kind: "equal", line: oldLines[i] });
+  }
+
+  // Group non-equal indices into hunks padded by `contextLines`.
+  const changeIndices: number[] = [];
+  for (let idx = 0; idx < ops.length; idx++) {
+    if (ops[idx].kind !== "equal") {
+      changeIndices.push(idx);
+    }
+  }
+  if (changeIndices.length === 0) return "";
+
+  const ranges: { start: number; end: number }[] = [];
+  for (const idx of changeIndices) {
+    const start = Math.max(0, idx - contextLines);
+    const end = Math.min(ops.length - 1, idx + contextLines);
+    const prev = ranges[ranges.length - 1];
+    if (prev && start <= prev.end + 1) {
+      prev.end = Math.max(prev.end, end);
+    } else {
+      ranges.push({ start, end });
+    }
+  }
+
+  const out: string[] = [
+    `--- ${relativePath} (current)`,
+    `+++ ${relativePath} (new template)`,
+  ];
+
+  // Track 1-based line numbers across ops.
+  const oldLineAt: number[] = new Array<number>(ops.length);
+  const newLineAt: number[] = new Array<number>(ops.length);
+  let oldCursor = 1;
+  let newCursor = 1;
+  for (let idx = 0; idx < ops.length; idx++) {
+    oldLineAt[idx] = oldCursor;
+    newLineAt[idx] = newCursor;
+    if (ops[idx].kind === "equal") {
+      oldCursor++;
+      newCursor++;
+    } else if (ops[idx].kind === "delete") {
+      oldCursor++;
+    } else {
+      newCursor++;
+    }
+  }
+
+  for (const range of ranges) {
+    let oldCount = 0;
+    let newCount = 0;
+    for (let idx = range.start; idx <= range.end; idx++) {
+      const k = ops[idx].kind;
+      if (k === "equal" || k === "delete") oldCount++;
+      if (k === "equal" || k === "insert") newCount++;
+    }
+    const oldStart =
+      oldCount === 0
+        ? Math.max(0, oldLineAt[range.start] - 1)
+        : oldLineAt[range.start];
+    const newStart =
+      newCount === 0
+        ? Math.max(0, newLineAt[range.start] - 1)
+        : newLineAt[range.start];
+    out.push(`@@ -${oldStart},${oldCount} +${newStart},${newCount} @@`);
+
+    for (let idx = range.start; idx <= range.end; idx++) {
+      const op = ops[idx];
+      if (op.kind === "equal") {
+        out.push(` ${op.line}`);
+      } else if (op.kind === "delete") {
+        out.push(`-${op.line}`);
+      } else {
+        out.push(`+${op.line}`);
+      }
+    }
+  }
+
+  if (maxDiffLines > 0 && out.length > maxDiffLines) {
+    const remaining = out.length - maxDiffLines;
+    return [
+      ...out.slice(0, maxDiffLines),
+      `... (${remaining} more diff line(s) truncated; compare with --create-new for full view)`,
+    ].join("\n");
+  }
+
+  return out.join("\n");
+}
+
+function printFileDiff(file: FileChange, maxDiffLines = 160): void {
+  if (!fs.existsSync(file.path)) {
+    console.log(chalk.gray(`  (current file missing: ${file.relativePath})`));
+    return;
+  }
+  const existing = fs.readFileSync(file.path, "utf-8");
+  const diffText = formatUnifiedDiff(
+    file.relativePath,
+    existing,
+    file.newContent,
+    {
+      maxDiffLines,
+    },
+  );
+  if (!diffText) {
+    console.log(chalk.gray(`  (no textual diff for ${file.relativePath})`));
+    return;
+  }
+  for (const line of diffText.split("\n")) {
+    if (line.startsWith("--- ") || line.startsWith("+++ ")) {
+      console.log(chalk.bold(line));
+    } else if (line.startsWith("@@ ")) {
+      console.log(chalk.cyan(line));
+    } else if (line.startsWith("+")) {
+      console.log(chalk.green(line));
+    } else if (line.startsWith("-")) {
+      console.log(chalk.red(line));
+    } else {
+      console.log(chalk.gray(line));
+    }
+  }
+}
+
 /**
  * Prompt user for conflict resolution
  */
@@ -1282,44 +1649,57 @@ async function promptConflictResolution(
     return "create-new";
   }
 
-  // Interactive prompt
-  const { action } = await inquirer.prompt<{ action: string }>([
-    {
-      type: "list",
-      name: "action",
-      message: `${file.relativePath} has changes.`,
-      choices: [
-        {
-          name: "[1] Overwrite - Replace with new version",
-          value: "overwrite",
-        },
-        { name: "[2] Skip - Keep your current version", value: "skip" },
-        {
-          name: "[3] Create copy - Save new version as .new",
-          value: "create-new",
-        },
-        { name: "[a] Apply Overwrite to all", value: "overwrite-all" },
-        { name: "[s] Apply Skip to all", value: "skip-all" },
-        { name: "[n] Apply Create copy to all", value: "create-new-all" },
-      ],
-      default: "skip",
-    },
-  ]);
+  // Interactive prompt loop (supports inspecting unified diff before choosing)
+  for (;;) {
+    const { action } = await inquirer.prompt<{ action: string }>([
+      {
+        type: "list",
+        name: "action",
+        message: `${file.relativePath} has changes.`,
+        choices: [
+          {
+            name: "[d] Show diff - Preview differences before deciding",
+            value: "diff",
+          },
+          {
+            name: "[1] Overwrite - Replace with new version",
+            value: "overwrite",
+          },
+          { name: "[2] Skip - Keep your current version", value: "skip" },
+          {
+            name: "[3] Create copy - Save new version as .new",
+            value: "create-new",
+          },
+          { name: "[a] Apply Overwrite to all", value: "overwrite-all" },
+          { name: "[s] Apply Skip to all", value: "skip-all" },
+          { name: "[n] Apply Create copy to all", value: "create-new-all" },
+        ],
+        default: "skip",
+      },
+    ]);
 
-  if (action === "overwrite-all") {
-    applyToAll.action = "overwrite";
-    return "overwrite";
-  }
-  if (action === "skip-all") {
-    applyToAll.action = "skip";
-    return "skip";
-  }
-  if (action === "create-new-all") {
-    applyToAll.action = "create-new";
-    return "create-new";
-  }
+    if (action === "diff") {
+      console.log("");
+      printFileDiff(file, 400);
+      console.log("");
+      continue;
+    }
 
-  return action as ConflictAction;
+    if (action === "overwrite-all") {
+      applyToAll.action = "overwrite";
+      return "overwrite";
+    }
+    if (action === "skip-all") {
+      applyToAll.action = "skip";
+      return "skip";
+    }
+    if (action === "create-new-all") {
+      applyToAll.action = "create-new";
+      return "create-new";
+    }
+
+    return action as ConflictAction;
+  }
 }
 
 /**
@@ -1935,7 +2315,7 @@ export function sortMigrationsForExecution(
 export async function executeMigrations(
   classified: ClassifiedMigrations,
   cwd: string,
-  options: { force?: boolean; skipAll?: boolean },
+  options: { force?: boolean; skipAll?: boolean; createNew?: boolean },
   templates: Map<string, string>,
 ): Promise<MigrationResult> {
   const result: MigrationResult = {
@@ -2054,8 +2434,8 @@ export async function executeMigrations(
     if (options.force) {
       // Force mode: proceed (already backed up)
       action = "rename";
-    } else if (options.skipAll) {
-      // Skip mode: skip all modified files
+    } else if (options.skipAll || options.createNew) {
+      // Non-interactive safe modes: skip modified migrations rather than hanging on prompt
       action = "skip";
     } else {
       // Default: interactive prompt
@@ -2623,6 +3003,15 @@ export async function update(options: UpdateOptions): Promise<void> {
     }
   }
 
+  // Show unified diffs for user-modified files when requested (works in --dry-run too)
+  if (options.diff && changes.changedFiles.length > 0) {
+    console.log(chalk.cyan("--- Diffs for modified files ---\n"));
+    for (const file of changes.changedFiles) {
+      printFileDiff(file);
+      console.log("");
+    }
+  }
+
   // Dry run mode
   if (options.dryRun) {
     console.log(chalk.gray("[Dry run] No changes made."));
@@ -2664,6 +3053,7 @@ export async function update(options: UpdateOptions): Promise<void> {
       {
         force: options.force,
         skipAll: options.skipAll,
+        createNew: options.createNew,
       },
       templates,
     );
@@ -2825,6 +3215,12 @@ export async function update(options: UpdateOptions): Promise<void> {
     updateHashes(cwd, filesToHash);
   }
 
+  // Prune older update backups once the update has succeeded cleanly.
+  const maxBackups = loadUpdateMaxBackups(cwd);
+  const prunedBackups = backupDir
+    ? pruneOldBackups(cwd, maxBackups, backupDir)
+    : [];
+
   // Print summary
   console.log(chalk.cyan("\n--- Summary ---\n"));
   if (added > 0) {
@@ -2850,6 +3246,11 @@ export async function update(options: UpdateOptions): Promise<void> {
   }
   if (backupDir) {
     console.log(`  Backup: ${path.relative(cwd, backupDir)}/`);
+  }
+  if (prunedBackups.length > 0) {
+    console.log(
+      `  Pruned old backups: ${prunedBackups.length} (kept latest ${maxBackups})`,
+    );
   }
 
   const actionWord = isDowngrade ? "Downgrade" : "Update";

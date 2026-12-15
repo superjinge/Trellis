@@ -26,6 +26,7 @@ from .active_task import resolve_context_key
 from .config import get_git_packages
 from .git import run_git
 from .packages_context import get_packages_section
+from .spec_check import get_spec_health_summary
 from .tasks import iter_active_tasks, load_task, get_all_statuses, children_progress
 from .paths import (
     DIR_SCRIPTS,
@@ -726,6 +727,9 @@ def get_context_text(repo_root: Path | None = None) -> str:
     lines.append(f"Tasks: {DIR_WORKFLOW}/{DIR_TASKS}/")
     lines.append(f"Spec: {DIR_WORKFLOW}/{DIR_SPEC}/")
     lines.append(f"Workflow: {_resolve_workflow_relative(repo_root)}")
+    spec_health = get_spec_health_summary(repo_root)
+    if spec_health:
+        lines.append(f"[!] {spec_health}")
     lines.append("")
 
     lines.append("========================================")
@@ -883,6 +887,11 @@ def get_context_text_record(repo_root: Path | None = None) -> str:
     else:
         lines.append("(none)")
     lines.append("")
+
+    spec_health = get_spec_health_summary(repo_root)
+    if spec_health:
+        lines.append(f"[!] {spec_health}")
+        lines.append("")
 
     lines.append("========================================")
 

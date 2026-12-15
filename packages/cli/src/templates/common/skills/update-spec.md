@@ -124,15 +124,24 @@ cat .trellis/spec/<category>/<file>.md
 
 Follow these principles:
 
-1. **Be Specific**: Include concrete examples, not just abstract rules
-2. **Explain Why**: State the problem this prevents
-3. **Show Contracts**: Add signatures, payload fields, and error behavior
-4. **Show Code**: Add code snippets for key patterns
-5. **Keep it Short**: One concept per section
+1. **Update in Place, Don't Append Forever**: When a domain contract evolves, **merge/edit the existing section in place** instead of appending a brand-new `## Scenario:` block for every ticket.
+2. **Respect Size Budgets (Anti-Bloat Gate)**:
+   - Keep each spec file compact — target **≤ 9,000 characters (~250 lines)** so on-demand path hooks and sub-agent context injection never truncate the tail, and **never exceed `context_injection.max_file_bytes`** (default 32 KB in `.trellis/config.yaml`).
+   - If an edit pushes a spec past ~9,000 characters, **split by sub-domain** (with narrow `paths:` globs that do not overlap siblings) or compress superseded prose first — do not keep piling onto a single file.
+3. **Never Write One-Off Task Noise**: Omit ticket-local progress notes (`Task7`, `Task22`), long test-method inventories, host-specific IDE runbooks, and point-in-time grep snapshots. Record durable contracts, invariants, and real file paths only.
+4. **Be Specific & Concise**: Concrete signatures, payload fields, error behavior, and short code examples — explain WHY, not generic advice.
 
-### Step 5: Update the Index (if needed)
+### Step 5: Update the Index & Run Health Check
 
-If you added a new section or the code-spec status changed, update the category's `index.md`.
+If you added, renamed, or split a spec file, update the category's `index.md` and keep `paths:` globs narrow and non-overlapping.
+
+Run the deterministic health check after editing:
+
+```bash
+{{PYTHON_CMD}} ./.trellis/scripts/task.py spec-check
+```
+
+Fix any oversized-file warnings, broken relative links, orphan files, or dead `paths:` globs surfaced by the check.
 
 ---
 
@@ -313,15 +322,23 @@ If you're unsure what to update, answer these prompts:
 Before finishing your code-spec update:
 
 - [ ] Is the content specific and actionable?
-- [ ] Did you include a code example?
-- [ ] Did you explain WHY, not just WHAT?
-- [ ] Did you include executable signatures/contracts?
-- [ ] Did you include validation and error matrix?
-- [ ] Did you include Good/Base/Bad cases?
-- [ ] Did you include required tests with assertion points?
-- [ ] Is it in the right code-spec file?
-- [ ] Does it duplicate existing content?
-- [ ] Would a new team member understand it?
+- [ ] Did you merge/update existing sections in place instead of endlessly appending?
+- [ ] Is the target spec within the size budget (target ≤ 9,000 chars; strictly below `context_injection.max_file_bytes`)?
+- [ ] Did you omit one-off task IDs, test rosters, and transient snapshots?
+- [ ] Did you include concrete signatures/contracts and explain WHY?
+- [ ] Is it in the right code-spec file without duplicating existing content or overlapping sibling `paths:` globs?
+- [ ] Did `{{PYTHON_CMD}} ./.trellis/scripts/task.py spec-check` pass cleanly?
+
+---
+
+## Slimming & Cleanup Mode
+
+When `task.py spec-check` (or Trellis HUD) reports oversized specs, broken links, orphans, or dead globs:
+
+1. Run `{{PYTHON_CMD}} ./.trellis/scripts/task.py spec-check --json` to get the exact deterministic inventory.
+2. **P0**: Split any file exceeding `max_file_bytes` (or > 9,000 chars) along real sub-domain boundaries; tighten overlapping `paths:` globs; fix broken links and orphan `index.md` references.
+3. **P1**: Deduplicate rules shared with skills/guides, strip one-off task/ticket prose, and remove `.DS_Store` clutter.
+4. Re-run `{{PYTHON_CMD}} ./.trellis/scripts/task.py spec-check` to confirm zero hard issues before finishing.
 
 ---
 
