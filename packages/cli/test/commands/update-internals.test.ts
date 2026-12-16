@@ -12,7 +12,12 @@ import path from "node:path";
 
 import {
   DEFAULT_MAX_UPDATE_BACKUPS,
+  applyConfigSectionsAdded,
   cleanupEmptyDirs,
+  collectPendingConfigSections,
+  collectShadowedLegacyAntigravitySkills,
+  executeShadowedLegacySkillDeletes,
+  extractConfigSection,
   formatUnifiedDiff,
   loadUpdateMaxBackups,
   loadUpdateSkipPaths,
@@ -21,6 +26,7 @@ import {
   shouldExcludeFromBackup,
   sortMigrationsForExecution,
 } from "../../src/commands/update.js";
+import { computeHash, loadHashes, saveHashes } from "../../src/utils/template-hash.js";
 
 // =============================================================================
 // cleanupEmptyDirs
@@ -669,5 +675,235 @@ describe("formatUnifiedDiff", () => {
     });
     expect(diff).toContain("more diff line(s) truncated");
     expect(diff.split("\n").length).toBe(16);
+  });
+});
+
+// =============================================================================
+// Shadowed legacy Antigravity skills cleanup (.agent/skills/trellis-*)
+// =============================================================================
+
+describe("collectShadowedLegacyAntigravitySkills & executeShadowedLegacySkillDeletes", () => {
+  let tmpDir: string;
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "trellis-legacy-agy-"));
+    fs.mkdirSync(path.join(tmpDir, ".trellis"), { recursive: true });
+    fs.mkdirSync(path.join(tmpDir, ".agents", "skills"), { recursive: true });
+  });
+
+  afterEach(() => {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it("deletes unmodified legacy trellis-* dirs while preserving custom skills and modified dirs", () => {
+    const templates = new Map<string, string>([
+      [".agents/skills/trellis-update-spec/SKILL.md", "# new update-spec\n"],
+      [".agents/skills/trellis-check/SKILL.md", "# new check\n"],
+      [".agents/skills/trellis-meta/SKILL.md", "# new meta\n"],
+      [".agents/skills/trellis-meta/references/overview.md", "# overview\n"],
+    ]);
+
+    // 1. Tracked unmodified legacy skill -> should delete
+    const oldUpdateSpec = "# old update-spec\n";
+    fs.mkdirSync(path.join(tmpDir, ".agent/skills/trellis-update-spec"), {
+      recursive: true,
+    });
+    fs.writeFileSync(
+      path.join(tmpDir, ".agent/skills/trellis-update-spec/SKILL.md"),
+      oldUpdateSpec,
+    );
+
+    // 2. Tracked user-modified legacy skill -> should skip-modified
+    fs.mkdirSync(path.join(tmpDir, ".agent/skills/trellis-check"), {
+      recursive: true,
+    });
+    fs.writeFileSync(
+      path.join(tmpDir, ".agent/skills/trellis-check/SKILL.md"),
+      "# user customized check\n",
+    );
+
+    // 3. Untracked legacy bundled skill matching canonical layout -> should delete
+    fs.mkdirSync(path.join(tmpDir, ".agent/skills/trellis-meta/references"), {
+      recursive: true,
+    });
+    fs.writeFileSync(
+      path.join(tmpDir, ".agent/skills/trellis-meta/SKILL.md"),
+      "# old meta\n",
+    );
+    fs.writeFileSync(
+      path.join(tmpDir, ".agent/skills/trellis-meta/references/overview.md"),
+      "# old overview\n",
+    );
+
+    // 4. User custom skill under .agent/skills/ -> must never be touched
+    fs.mkdirSync(path.join(tmpDir, ".agent/skills/report-tpl"), {
+      recursive: true,
+    });
+    fs.writeFileSync(
+      path.join(tmpDir, ".agent/skills/report-tpl/SKILL.md"),
+      "# custom report skill\n",
+    );
+
+    const hashes: Record<string, string> = {
+      ".agent/skills/trellis-update-spec/SKILL.md": computeHash(oldUpdateSpec),
+      ".agent/skills/trellis-check/SKILL.md": computeHash("# pristine check\n"),
+      ".agents/skills/trellis-update-spec/SKILL.md": computeHash(
+        "# new update-spec\n",
+      ),
+    };
+    saveHashes(tmpDir, hashes);
+
+    const classified = collectShadowedLegacyAntigravitySkills(
+      tmpDir,
+      templates,
+      hashes,
+      [],
+    );
+
+    const byName = Object.fromEntries(
+      classified.map((c) => [c.skillName, c.action]),
+    );
+    expect(byName).toEqual({
+      "trellis-update-spec": "delete",
+      "trellis-check": "skip-modified",
+      "trellis-meta": "delete",
+    });
+
+    const deletedCount = executeShadowedLegacySkillDeletes(classified, tmpDir);
+    expect(deletedCount).toBe(2);
+
+    expect(
+      fs.existsSync(path.join(tmpDir, ".agent/skills/trellis-update-spec")),
+    ).toBe(false);
+    expect(
+      fs.existsSync(path.join(tmpDir, ".agent/skills/trellis-meta")),
+    ).toBe(false);
+    // Modified legacy skill and user custom skill remain intact
+    expect(
+      fs.existsSync(path.join(tmpDir, ".agent/skills/trellis-check/SKILL.md")),
+    ).toBe(true);
+    expect(
+      fs.existsSync(path.join(tmpDir, ".agent/skills/report-tpl/SKILL.md")),
+    ).toBe(true);
+
+    // Stale hashes for deleted dirs are pruned; unrelated hashes preserved
+    const remainingHashes = loadHashes(tmpDir);
+    expect(
+      remainingHashes[".agent/skills/trellis-update-spec/SKILL.md"],
+    ).toBeUndefined();
+    expect(
+      remainingHashes[".agent/skills/trellis-check/SKILL.md"],
+    ).toBeDefined();
+    expect(
+      remainingHashes[".agents/skills/trellis-update-spec/SKILL.md"],
+    ).toBeDefined();
+  });
+
+  it("skips when extra unknown files exist, when update.skip matches, or when .agent/skills is symlinked", () => {
+    const templates = new Map<string, string>([
+      [".agents/skills/trellis-meta/SKILL.md", "# new meta\n"],
+      [".agents/skills/trellis-update-spec/SKILL.md", "# new update-spec\n"],
+    ]);
+
+    fs.mkdirSync(path.join(tmpDir, ".agent/skills/trellis-meta"), {
+      recursive: true,
+    });
+    fs.writeFileSync(
+      path.join(tmpDir, ".agent/skills/trellis-meta/SKILL.md"),
+      "# old meta\n",
+    );
+    fs.writeFileSync(
+      path.join(tmpDir, ".agent/skills/trellis-meta/custom-notes.md"),
+      "# keep me\n",
+    );
+
+    fs.mkdirSync(path.join(tmpDir, ".agent/skills/trellis-update-spec"), {
+      recursive: true,
+    });
+    fs.writeFileSync(
+      path.join(tmpDir, ".agent/skills/trellis-update-spec/SKILL.md"),
+      "# old update-spec\n",
+    );
+
+    const classified = collectShadowedLegacyAntigravitySkills(
+      tmpDir,
+      templates,
+      {},
+      [".agent/skills/trellis-update-spec"],
+    );
+    expect(
+      Object.fromEntries(classified.map((c) => [c.skillName, c.action])),
+    ).toEqual({
+      "trellis-meta": "skip-modified",
+      "trellis-update-spec": "skip-update-skip",
+    });
+
+    if (process.platform !== "win32") {
+      const symDir = fs.mkdtempSync(
+        path.join(os.tmpdir(), "trellis-legacy-agy-sym-"),
+      );
+      try {
+        fs.mkdirSync(path.join(symDir, ".agents/skills/trellis-meta"), {
+          recursive: true,
+        });
+        fs.mkdirSync(path.join(symDir, ".agent"), { recursive: true });
+        fs.symlinkSync(
+          path.join(symDir, ".agents/skills"),
+          path.join(symDir, ".agent/skills"),
+          "dir",
+        );
+        expect(
+          collectShadowedLegacyAntigravitySkills(symDir, templates, {}, []),
+        ).toEqual([]);
+      } finally {
+        fs.rmSync(symDir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it("extracts and appends Spec Injection (Soft Cap) config section idempotently", () => {
+    const configTemplatePath = path.resolve(
+      import.meta.dirname,
+      "../../src/templates/trellis/config.yaml",
+    );
+    const configTemplate = fs.readFileSync(configTemplatePath, "utf-8");
+
+    const extracted = extractConfigSection(
+      configTemplate,
+      "Spec Injection (Soft Cap)",
+    );
+    expect(extracted).not.toBeNull();
+    expect(extracted).toContain("spec_injection:");
+    expect(extracted).toContain("max_spec_chars: 9400");
+
+    const userConfigPath = path.join(tmpDir, ".trellis", "config.yaml");
+    fs.writeFileSync(userConfigPath, "max_journal_lines: 2000\n");
+
+    const templates = new Map<string, string>([
+      [".trellis/config.yaml", configTemplate],
+    ]);
+    const entries = [
+      {
+        file: ".trellis/config.yaml",
+        sentinel: "max_spec_chars:",
+        sectionHeading: "Spec Injection (Soft Cap)",
+      },
+    ];
+
+    expect(
+      collectPendingConfigSections(entries, tmpDir, templates),
+    ).toHaveLength(1);
+    expect(applyConfigSectionsAdded(entries, tmpDir, templates).appended).toBe(
+      1,
+    );
+    const updated = fs.readFileSync(userConfigPath, "utf-8");
+    expect(updated).toContain("max_spec_chars: 9400");
+    // Second pass detects zero pending sections and is idempotent
+    expect(
+      collectPendingConfigSections(entries, tmpDir, templates),
+    ).toHaveLength(0);
+    expect(applyConfigSectionsAdded(entries, tmpDir, templates).appended).toBe(
+      0,
+    );
   });
 });

@@ -162,6 +162,17 @@ channel:
 #   max_total_bytes: 131072      # whole injected payload; overflow degrades to index lines
 
 #-------------------------------------------------------------------------------
+# Spec Injection (Soft Cap)
+#-------------------------------------------------------------------------------
+# Recommended per-spec character ceiling audited by `task.py spec-check` and
+# Trellis HUD. Defaults to 9400 (sized below Claude Code's 10,000-character
+# hook injection budget). Set to `0` to disable the soft character warning
+# (the hard `context_injection.max_file_bytes` ceiling still applies).
+#
+# spec_injection:
+#   max_spec_chars: 9400
+
+#-------------------------------------------------------------------------------
 # Per-turn prompt injection
 #-------------------------------------------------------------------------------
 # Escape hatch for the per-turn <workflow-state> breadcrumb. When a user

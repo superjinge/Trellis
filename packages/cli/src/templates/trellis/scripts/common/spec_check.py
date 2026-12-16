@@ -25,6 +25,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
+from urllib.parse import unquote
 
 from .config import (
     get_context_injection_limits,
@@ -40,6 +41,10 @@ SpecSizeStatus = Literal["ok", "soft_oversized", "oversized"]
 _BACKUP_DIR_RE = re.compile(r"^\.backup-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}$")
 _MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 _INLINE_CODE_RE = re.compile(r"`[^`]*`")
+_FENCE_OPEN_RE = re.compile(r"^(`{3,}|~{3,})")
+_INDEX_MD_REF_RE = re.compile(
+    r"(?:^|[\s`(\[])(?:\./)?([A-Za-z0-9_./%+-]+\.md)(?=$|[\s`)\]#?,;:])"
+)
 _SKIP_WALK_DIRS = frozenset(
     {
         ".git",
@@ -200,6 +205,35 @@ def _strip_inline_comment(raw: str) -> str:
     return raw.strip()
 
 
+def _split_inline_yaml_list(inner: str) -> list[str]:
+    """Split a YAML inline list body on top-level commas (respecting quotes and `{a,b}` braces)."""
+    parts: list[str] = []
+    buf: list[str] = []
+    in_single = False
+    in_double = False
+    brace_depth = 0
+    for ch in inner:
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            buf.append(ch)
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+            buf.append(ch)
+        elif ch == "{" and not in_single and not in_double:
+            brace_depth += 1
+            buf.append(ch)
+        elif ch == "}" and not in_single and not in_double:
+            brace_depth = max(0, brace_depth - 1)
+            buf.append(ch)
+        elif ch == "," and not in_single and not in_double and brace_depth == 0:
+            parts.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+    parts.append("".join(buf))
+    return parts
+
+
 def extract_frontmatter_paths(markdown: str) -> tuple[str, ...]:
     """Extract `paths:` glob list from leading YAML frontmatter."""
     lines = markdown.splitlines()
@@ -243,7 +277,7 @@ def extract_frontmatter_paths(markdown: str) -> tuple[str, ...]:
             elif rest.startswith("[") and rest.endswith("]"):
                 inner = rest[1:-1].strip()
                 if inner:
-                    for part in inner.split(","):
+                    for part in _split_inline_yaml_list(inner):
                         item = _strip_quotes(part)
                         if item:
                             paths.append(item)
@@ -268,23 +302,30 @@ def _extract_relative_md_links(markdown: str) -> list[str]:
 
     targets: list[str] = []
     in_fence = False
-    fence_marker = ""
+    fence_char = ""
+    fence_len = 0
 
     for line in lines[idx:]:
         stripped = line.lstrip()
-        if not in_fence and (stripped.startswith("```") or stripped.startswith("~~~")):
-            in_fence = True
-            fence_marker = stripped[:3]
-            continue
-        if in_fence:
-            if stripped.startswith(fence_marker):
+        if not in_fence:
+            fence_match = _FENCE_OPEN_RE.match(stripped)
+            if fence_match:
+                in_fence = True
+                fence_char = fence_match.group(1)[0]
+                fence_len = len(fence_match.group(1))
+                continue
+        else:
+            if (
+                stripped.startswith(fence_char * fence_len)
+                and stripped.strip(fence_char).strip() == ""
+            ):
                 in_fence = False
             continue
 
         cleaned = _INLINE_CODE_RE.sub("", line)
         for match in _MD_LINK_RE.finditer(cleaned):
             raw_target = match.group(1).strip()
-            if not raw_target or raw_target.startswith("#"):
+            if not raw_target or raw_target.startswith("#") or raw_target.startswith("/"):
                 continue
             lower = raw_target.lower()
             if lower.startswith(("http://", "https://", "mailto:", "file://")):
@@ -297,6 +338,26 @@ def _extract_relative_md_links(markdown: str) -> list[str]:
             targets.append(target_no_frag)
 
     return targets
+
+
+def _resolve_link_within_root(
+    root_resolved: Path,
+    source_dir: Path,
+    target: str,
+) -> Path | None:
+    """Resolve a relative Markdown target inside `root_resolved`; return None if it escapes."""
+    decoded = unquote(target).replace("\\", "/")
+    if not decoded or decoded.startswith("/"):
+        return None
+    if decoded.startswith(f"{DIR_WORKFLOW}/"):
+        candidate = (root_resolved / decoded).resolve()
+    else:
+        candidate = (source_dir / decoded).resolve()
+    try:
+        candidate.relative_to(root_resolved)
+    except ValueError:
+        return None
+    return candidate
 
 
 def _normalize_rel_path(raw: str) -> str:
@@ -388,14 +449,31 @@ def compile_glob(pattern: str) -> re.Pattern[str] | None:
 
 
 def _list_repo_files(repo_root: Path) -> list[str]:
-    """List repository relative paths efficiently via `git ls-files` with walk fallback."""
-    rc, out, _ = run_git(["ls-files"], cwd=repo_root, timeout=3.0)
+    """List repository relative paths via `git ls-files` (UTF-8 unescaped + untracked) with walk fallback."""
+    rc, out, _ = run_git(
+        [
+            "-c",
+            "core.quotepath=false",
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ],
+        cwd=repo_root,
+        timeout=3.0,
+    )
     if rc == 0 and out.strip():
-        return [
-            _normalize_rel_path(line)
-            for line in out.splitlines()
-            if line.strip() and not _normalize_rel_path(line).startswith(".trellis/")
-        ]
+        seen: set[str] = set()
+        git_files: list[str] = []
+        for line in out.splitlines():
+            if not line.strip():
+                continue
+            norm = _normalize_rel_path(line)
+            if norm.startswith(".trellis/") or norm in seen:
+                continue
+            seen.add(norm)
+            git_files.append(norm)
+        return git_files
 
     files: list[str] = []
     for root, dirs, filenames in os.walk(repo_root):
@@ -458,8 +536,10 @@ def analyze_spec_health(
             backup_count=backup_count,
         )
 
+    root_resolved = root.resolve()
     file_reports: list[SpecFileReport] = []
-    index_contents: list[str] = []
+    has_any_index = False
+    indexed_targets: set[str] = set()
     broken_links: list[BrokenLink] = []
     seen_broken: set[tuple[str, str]] = set()
     globs_to_check: list[tuple[str, str]] = []
@@ -484,7 +564,7 @@ def analyze_spec_health(
             text = raw_bytes.decode("utf-8", errors="replace")
             byte_len = len(raw_bytes)
             char_len = len(text)
-            line_count = text.count("\n") + (1 if text else 0)
+            line_count = len(text.splitlines())
             is_index = name == "index.md"
             globs = extract_frontmatter_paths(text)
 
@@ -506,15 +586,32 @@ def analyze_spec_health(
                 )
             )
 
-            if is_index:
-                index_contents.append(text)
+            extracted_links = _extract_relative_md_links(text)
 
-            for target in _extract_relative_md_links(text):
-                if target.startswith(f"{DIR_WORKFLOW}/"):
-                    candidate = (root / target).resolve()
-                else:
-                    candidate = (full_path.parent / target).resolve()
-                if not candidate.exists():
+            if is_index:
+                has_any_index = True
+                for target in extracted_links:
+                    resolved = _resolve_link_within_root(
+                        root_resolved, full_path.parent, target
+                    )
+                    if resolved is not None:
+                        indexed_targets.add(
+                            _normalize_rel_path(str(resolved.relative_to(root_resolved)))
+                        )
+                for ref_match in _INDEX_MD_REF_RE.finditer(text):
+                    resolved = _resolve_link_within_root(
+                        root_resolved, full_path.parent, ref_match.group(1)
+                    )
+                    if resolved is not None:
+                        indexed_targets.add(
+                            _normalize_rel_path(str(resolved.relative_to(root_resolved)))
+                        )
+
+            for target in extracted_links:
+                candidate = _resolve_link_within_root(
+                    root_resolved, full_path.parent, target
+                )
+                if candidate is None or not candidate.exists():
                     key = (rel_posix, target)
                     if key not in seen_broken:
                         seen_broken.add(key)
@@ -523,21 +620,13 @@ def analyze_spec_health(
             for pattern in globs:
                 globs_to_check.append((rel_posix, pattern))
 
-    # Orphan detection against combined index.md text (only when at least one index exists)
+    # Orphan detection via resolved link/reference paths from every index.md
     orphans: list[str] = []
-    if index_contents:
-        combined_index = "\n".join(index_contents)
-        spec_prefix = f"{DIR_WORKFLOW}/{DIR_SPEC}/"
+    if has_any_index:
         for item in file_reports:
             if item.is_index:
                 continue
-            rel_inside = (
-                item.path[len(spec_prefix) :]
-                if item.path.startswith(spec_prefix)
-                else item.path
-            )
-            base = Path(item.path).name
-            if base not in combined_index and rel_inside not in combined_index:
+            if item.path not in indexed_targets:
                 orphans.append(item.path)
 
     # Dead glob detection

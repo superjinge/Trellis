@@ -228,4 +228,79 @@ describe("task.py spec-check", () => {
     expect(ctx.stdout).toContain("1 orphan");
     expect(ctx.stdout).toContain("1 broken link(s)");
   });
+
+  it("counts physical lines accurately without trailing-newline off-by-one", () => {
+    fs.writeFileSync(
+      path.join(tmpDir, ".trellis", "spec", "backend", "index.md"),
+      "# Backend\n- [Lines](./lines.md)\n",
+    );
+    // 5 physical lines ending with a trailing LF (must report 5, not 6)
+    fs.writeFileSync(
+      path.join(tmpDir, ".trellis", "spec", "backend", "lines.md"),
+      "---\nname: lines\n---\n\n# Body\n",
+    );
+
+    const res = runPy(tmpDir, ".trellis/scripts/task.py", [
+      "spec-check",
+      "--json",
+    ]);
+    expect(res.status).toBe(0);
+    const parsed = JSON.parse(res.stdout) as {
+      summary: { totalLines: number };
+    };
+    // index.md has 2 physical lines + lines.md has 5 physical lines = 7
+    expect(parsed.summary.totalLines).toBe(7);
+  });
+
+  it("preserves brace globs in inline paths arrays, decodes %20 links, enforces path-exact orphan detection, and includes untracked/CJK git files", () => {
+    // Initialize a real git repo to exercise `git ls-files` path (including untracked + CJK files)
+    execFileSync("git", ["init"], { cwd: tmpDir, stdio: "ignore" });
+    fs.mkdirSync(path.join(tmpDir, "src", "foo"), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, "src", "foo", "中文.ts"), "export {};\n");
+    // Leave src/foo/中文.ts untracked to confirm --others --exclude-standard discovers it
+
+    fs.mkdirSync(path.join(tmpDir, ".trellis", "spec", "frontend"), {
+      recursive: true,
+    });
+    fs.writeFileSync(
+      path.join(tmpDir, ".trellis", "spec", "backend", "index.md"),
+      "# Backend\n- [OAuth](./oauth.md)\n- [Spaced](./my%20doc.md)\n",
+    );
+    fs.writeFileSync(
+      path.join(tmpDir, ".trellis", "spec", "backend", "oauth.md"),
+      '---\npaths: ["src/{foo,bar}/**/*.ts"]\n---\n# OAuth\n',
+    );
+    fs.writeFileSync(
+      path.join(tmpDir, ".trellis", "spec", "backend", "my doc.md"),
+      "# Spaced Doc\n",
+    );
+    // Unindexed auth.md must NOT be masked by oauth.md or by frontend/index.md -> ./auth.md
+    fs.writeFileSync(
+      path.join(tmpDir, ".trellis", "spec", "backend", "auth.md"),
+      "# Unindexed Backend Auth\n",
+    );
+    fs.writeFileSync(
+      path.join(tmpDir, ".trellis", "spec", "frontend", "index.md"),
+      "# Frontend\n- [Auth](./auth.md)\n",
+    );
+    fs.writeFileSync(
+      path.join(tmpDir, ".trellis", "spec", "frontend", "auth.md"),
+      "# Frontend Auth\n",
+    );
+
+    const res = runPy(tmpDir, ".trellis/scripts/task.py", [
+      "spec-check",
+      "--json",
+    ]);
+    expect(res.status).toBe(0);
+    const parsed = JSON.parse(res.stdout) as {
+      orphans: string[];
+      brokenLinks: { source: string; target: string }[];
+      deadGlobs: { source: string; pattern: string }[];
+    };
+
+    expect(parsed.deadGlobs).toEqual([]);
+    expect(parsed.brokenLinks).toEqual([]);
+    expect(parsed.orphans).toEqual([".trellis/spec/backend/auth.md"]);
+  });
 });

@@ -1,0 +1,20 @@
+{
+  "version": "0.7.1-personal.6",
+  "description": "Clean up shadowed legacy Antigravity .agent/skills/trellis-* directories on update, document spec_injection.max_spec_chars in config.yaml, fix spec-check physical line count, and align update-spec verification rules",
+  "breaking": false,
+  "recommendMigrate": false,
+  "changelog": "**Fixes & Improvements:**\n- Auto-cleanup of shadowed legacy Antigravity skill directories (`.agent/skills/trellis-*`) during `trellis update` once superseded by `.agents/skills/trellis-*`: removes unmodified legacy copies and prunes stale hashes after full backup while preserving user custom skills, symlinks, `update.skip` paths, and user-modified files.\n- Document `spec_injection.max_spec_chars` (default `9400`) in `.trellis/config.yaml` template and register additive `configSectionsAdded` entries for `Spec Injection (Soft Cap)` and `Update Backup Retention`.\n- Fix `task.py spec-check` physical line counting (`len(text.splitlines())`) to eliminate trailing-newline `+1` off-by-one discrepancy.\n- Align `update-spec` skill template size budget (`spec_injection.max_spec_chars`, default 9,400 chars) and require explicit verification of both hard errors and soft-cap `[WARN]` output after edits.",
+  "configSectionsAdded": [
+    {
+      "file": ".trellis/config.yaml",
+      "sectionHeading": "Spec Injection (Soft Cap)",
+      "sentinel": "max_spec_chars:"
+    },
+    {
+      "file": ".trellis/config.yaml",
+      "sectionHeading": "Update Backup Retention",
+      "sentinel": "max_backups:"
+    }
+  ],
+  "migrations": []
+}
