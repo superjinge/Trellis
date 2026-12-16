@@ -93,6 +93,7 @@ const TRELLIS_AGENT_JSONL: Record<string, string> = {
   "trellis-check": "check.jsonl",
   check: "check.jsonl",
 };
+const AGENTS_REQUIRE_TASK = new Set(["trellis-implement", "trellis-check"]);
 const MAX_FINAL_OUTPUT = 64 * 1024;
 const MAX_STDERR = 1024 * 1024;
 const MAX_TAIL = 256 * 1024;
@@ -1115,15 +1116,19 @@ function containInRoot(root: string, candidate: string): string | null {
   }
 }
 
-function readTaskDir(root: string, key: string | null): string | null {
-  if (!key) return null;
+interface TaskPointerInfo {
+  dir: string | null;
+  staleRef?: string;
+}
+
+function readTaskPointer(root: string, key: string | null): TaskPointerInfo {
+  if (!key) return { dir: null };
   try {
     const ctx = JSON.parse(
       readText(join(root, ".trellis", ".runtime", "sessions", `${key}.json`)),
     ) as JsonObject;
     let ref = str(ctx.current_task);
-    if (!ref) return null;
-    ref = ref;
+    if (!ref) return { dir: null };
     ref = ref.replace(/\\/g, "/").replace(/^\.\//, "");
     if (ref.startsWith("tasks/")) ref = `.trellis/${ref}`;
     const candidate = ref.startsWith(".trellis/")
@@ -1131,17 +1136,144 @@ function readTaskDir(root: string, key: string | null): string | null {
       : isAbsolute(ref)
         ? ref
         : join(root, ".trellis", "tasks", ref);
-    return containInRoot(root, candidate);
+    const contained = containInRoot(root, candidate);
+    if (contained) {
+      try {
+        if (statSync(contained).isDirectory()) return { dir: contained };
+      } catch {}
+    }
+    const tasksDir = resolve(root, ".trellis", "tasks");
+    const resolvedCandidate = resolve(candidate);
+    const relToTasks = relative(tasksDir, resolvedCandidate);
+    if (
+      relToTasks !== "" &&
+      !relToTasks.startsWith("..") &&
+      !isAbsolute(relToTasks) &&
+      !existsSync(resolvedCandidate)
+    ) {
+      return {
+        dir: null,
+        staleRef: relative(root, resolvedCandidate).replace(/\\/g, "/"),
+      };
+    }
+    return { dir: null };
+  } catch {
+    return { dir: null };
+  }
+}
+
+function readTaskDir(root: string, key: string | null): string | null {
+  return readTaskPointer(root, key).dir;
+}
+
+function readTaskStatus(taskDir: string): string | null {
+  try {
+    const task = JSON.parse(readText(join(taskDir, "task.json"))) as JsonObject;
+    return str(task.status);
   } catch {
     return null;
   }
 }
 
+function buildSubagentTaskGuard(
+  root: string,
+  agent: string,
+  key: string | null,
+): string {
+  if (!AGENTS_REQUIRE_TASK.has(agent)) return "";
+  const pointer = readTaskPointer(root, key);
+  if (pointer.staleRef) {
+    return [
+      "<trellis-subagent-guard>",
+      `WARNING: Active task pointer \`${pointer.staleRef}\` does not exist on disk (stale session pointer).`,
+      `You are running inside \`${agent}\`. Do NOT run \`task.py create\`, \`task.py start\`, \`task.py finish\`, or \`task.py archive\` in a sub-agent — task binding belongs strictly to the main session.`,
+      "Stop and report back to the main session to repair or re-bind the active task (`task.py start <task-dir>`) first.",
+      "</trellis-subagent-guard>",
+    ].join("\n");
+  }
+  if (!pointer.dir) {
+    return [
+      "<trellis-subagent-guard>",
+      `WARNING: The parent session that spawned \`${agent}\` has NO active Trellis task bound.`,
+      "Do NOT run `task.py create`, `task.py start`, `task.py finish`, or `task.py archive` inside this sub-agent — running `task.py start` in a child session binds the session pointer to the child instead of the main session.",
+      "Stop and report back to the main session to bind and start the task (`task.py start <task-dir>`) first, unless the user explicitly requested task-free ad-hoc execution.",
+      "</trellis-subagent-guard>",
+    ].join("\n");
+  }
+  if (readTaskStatus(pointer.dir) === "planning") {
+    const relTaskDir = relative(root, pointer.dir).replace(/\\/g, "/");
+    return [
+      "<trellis-subagent-guard>",
+      `WARNING: Active task \`${relTaskDir}\` still has \`task.json.status == "planning"\` (not \`in_progress\`).`,
+      `You are running inside \`${agent}\`. Do NOT run \`task.py create\`, \`task.py start\`, \`task.py finish\`, or \`task.py archive\` in a sub-agent — task activation belongs strictly to the main session after artifact review.`,
+      "Stop before editing product code and report back to the main session to complete review and run `task.py start` first.",
+      "</trellis-subagent-guard>",
+    ].join("\n");
+  }
+  return "";
+}
+
 // ── Workflow State Breadcrumb ─────────────────────────────────────────
+const WORKFLOW_ID_RE = /^[A-Za-z0-9_-]+$/;
+const DEFAULT_WORKFLOW_RE =
+  /^default_workflow:\s*(['"]?)([A-Za-z0-9_-]+)\1\s*(?:#.*)?$/m;
+
+function workflowVariant(root: string, workflowId: string): string {
+  if (!WORKFLOW_ID_RE.test(workflowId)) return "";
+  const path = join(root, ".trellis", "workflows", `${workflowId}.md`);
+  return exists(path) ? path : "";
+}
+
+function developerWorkflowId(root: string): string {
+  for (const line of readText(join(root, ".trellis", ".developer")).split(
+    /\r?\n/,
+  )) {
+    if (line.startsWith("workflow="))
+      return line.slice("workflow=".length).trim();
+  }
+  return "";
+}
+
+function configDefaultWorkflowId(root: string): string {
+  return (
+    readText(join(root, ".trellis", "config.yaml")).match(
+      DEFAULT_WORKFLOW_RE,
+    )?.[2] ?? ""
+  );
+}
+
+/** Mirrors common/workflow_selection.py without spawning another Python
+ * process on every Pi turn. Invalid or missing selections fall through. */
+function resolveWorkflowMd(root: string, key: string | null): string {
+  const taskDir = readTaskDir(root, key);
+  let workflowId = "";
+  if (taskDir) {
+    try {
+      const task = JSON.parse(
+        readText(join(taskDir, "task.json")),
+      ) as JsonObject;
+      workflowId = typeof task.workflow === "string" ? task.workflow : "";
+    } catch {}
+  }
+  if (workflowId) {
+    const pinned = workflowVariant(root, workflowId);
+    if (pinned) return pinned;
+    console.error(
+      `Warning: active task selects workflow ${JSON.stringify(workflowId)} but .trellis/workflows/ has no matching file; using default workflow resolution`,
+    );
+  }
+
+  const personal = workflowVariant(root, developerWorkflowId(root));
+  if (personal) return personal;
+  const team = workflowVariant(root, configDefaultWorkflowId(root));
+  if (team) return team;
+  return join(root, ".trellis", "workflow.md");
+}
+
 const WF_RE =
   /\[workflow-state:([A-Za-z0-9_-]+)\]\s*\n([\s\S]*?)\n\s*\[\/workflow-state:\1\]/g;
 function workflowBreadcrumb(root: string, key: string | null): string {
-  const wf = readText(join(root, ".trellis", "workflow.md"));
+  const wf = readText(resolveWorkflowMd(root, key));
   if (!wf) return "";
   const templates: Record<string, string> = {};
   for (const m of wf.matchAll(WF_RE)) {
@@ -1299,7 +1431,9 @@ function buildPrompt(
   const raw = readText(join(root, ".pi", "agents", `${agent}.md`));
   const def = stripFM(raw);
   const ctx = buildContext(root, agent, key);
+  const guard = buildSubagentTaskGuard(root, agent, key);
   return [
+    ...(guard ? [guard, ""] : []),
     "## Trellis Agent Definition",
     def || "(missing)",
     "",

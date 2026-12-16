@@ -514,6 +514,7 @@ Trellis compact SessionStart context. Use it to orient the session; load details
         .slice(rangeStart, rangeEnd)
         .join("\n")
         .replace(/\[workflow-state:([A-Za-z0-9_-]+)\]\s*\n[\s\S]*?\n\s*\[\/workflow-state:\1\]\n?/g, "")
+        // Keep in parity with common/workflow_phase.py and Python session-start hooks.
         .replace(/\[trellis-continuation\]\s*\n(?:[\s\S]*?\n)?\s*\[\/trellis-continuation\]\r?\n?/g, "")
         .replace(/<!--[\s\S]*?-->/g, "")
         .replace(/^\[(?!\/?workflow-state:)\/?[^\]\n]+\]\s*\n?/gm, "")

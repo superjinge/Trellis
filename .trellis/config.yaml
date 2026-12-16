@@ -85,6 +85,22 @@ packages:
 default_package: cli
 
 #-------------------------------------------------------------------------------
+# Default workflow
+#-------------------------------------------------------------------------------
+# Team-shared default workflow for tasks that do not pin one. The id names a
+# variant file in `.trellis/workflows/<id>.md` (populate it with
+# `trellis workflow --save <id>` or `trellis workflow create <id>`). This value
+# is committed, so the whole team shares the same default. A per-developer
+# override lives in the gitignored `.developer` file as a `workflow=<id>` line
+# and takes precedence over this.
+#
+# Resolution precedence: per-task (task.json `workflow`) > personal
+# (`.developer` `workflow=`) > this `default_workflow` > global
+# `.trellis/workflow.md`.
+#
+# default_workflow: tdd
+
+#-------------------------------------------------------------------------------
 # Channel worker OOM guard
 #-------------------------------------------------------------------------------
 # Default safeguards for `trellis channel spawn` workers. The guard runs
@@ -164,3 +180,24 @@ channel:
 #
 # prompt_injection:
 #   skip_keyword: "no-trellis"   # "" disables the escape hatch entirely
+
+#-------------------------------------------------------------------------------
+# Update Backup Retention
+#-------------------------------------------------------------------------------
+# Maximum number of `.trellis/.backup-<timestamp>` snapshots kept after
+# `trellis update` completes. Older snapshots are pruned automatically.
+# `0` disables automatic pruning (keep all backups).
+#
+# update:
+#   max_backups: 3
+
+#-------------------------------------------------------------------------------
+# Spec Injection (Soft Cap)
+#-------------------------------------------------------------------------------
+# Recommended per-spec character ceiling audited by `task.py spec-check` and
+# Trellis HUD. Defaults to 9400 (sized below Claude Code's 10,000-character
+# hook injection budget). Set to `0` to disable the soft character warning
+# (the hard `context_injection.max_file_bytes` ceiling still applies).
+#
+# spec_injection:
+#   max_spec_chars: 9400

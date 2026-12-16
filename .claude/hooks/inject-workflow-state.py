@@ -36,6 +36,7 @@ misreporting the session as having no active task.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -98,9 +99,20 @@ def find_trellis_root(start: Path) -> Optional[Path]:
 # Active task discovery
 # ---------------------------------------------------------------------------
 
+def _is_antigravity_payload(input_data: dict) -> bool:
+    return (
+        isinstance(input_data.get("workspacePaths"), list)
+        or isinstance(input_data.get("artifactDirectoryPath"), str)
+        or isinstance(input_data.get("toolCall"), dict)
+        or input_data.get("hookEventName") in ("PreInvocation", "PostInvocation")
+    )
+
+
 def _detect_platform(input_data: dict) -> str | None:
     if isinstance(input_data.get("cursor_version"), str):
         return "cursor"
+    if _is_antigravity_payload(input_data):
+        return "antigravity"
     # CLAUDE_PROJECT_DIR is a compatibility alias that several hosts set
     # alongside their own variable — CodeBuddy, ZCode and Trae all do. It must
     # therefore be checked LAST, or every one of them is detected as claude and
@@ -110,6 +122,7 @@ def _detect_platform(input_data: dict) -> str | None:
     # Observed on CodeBuddy IDE 4.10.4: session file `codebuddy_ae54840e….json`
     # alongside marker `update-check-claude_ae54840e….marker`, same id.
     env_map = {
+        "ANTIGRAVITY_PROJECT_DIR": "antigravity",
         "ZCODE_PROJECT_DIR": "zcode",
         "CURSOR_PROJECT_DIR": "cursor",
         "CODEBUDDY_PROJECT_DIR": "codebuddy",
@@ -126,6 +139,8 @@ def _detect_platform(input_data: dict) -> str | None:
         if os.environ.get(env_name):
             return platform
     script_parts = set(Path(sys.argv[0]).parts)
+    if ".agents" in script_parts or ".agent" in script_parts:
+        return "antigravity"
     if ".claude" in script_parts:
         return "claude"
     if ".cursor" in script_parts:
@@ -206,16 +221,40 @@ _TAG_RE = re.compile(
     re.DOTALL,
 )
 
-def load_breadcrumbs(root: Path) -> dict[str, str]:
-    """Parse workflow.md for [workflow-state:STATUS] blocks.
+def _resolve_workflow_md(root: Path, input_data: dict) -> Path:
+    """Resolve the active task's workflow file, falling back to the global one.
 
-    Returns {status: body_text}. workflow.md is the single source of
+    The per-task resolution rule lives in common.workflow_selection inside
+    .trellis/scripts. Older installed projects may not ship that module, and
+    hooks must never crash the session — ANY failure (import error, old
+    scripts tree, resolver bug) falls back to the global workflow.md.
+    """
+    try:
+        scripts_dir = root / ".trellis" / "scripts"
+        if str(scripts_dir) not in sys.path:
+            sys.path.insert(0, str(scripts_dir))
+        from common.workflow_selection import resolve_workflow_md  # type: ignore[import-not-found]
+
+        return resolve_workflow_md(
+            root, input_data, platform=_detect_platform(input_data)
+        )
+    except Exception:
+        return root / ".trellis" / "workflow.md"
+
+
+def load_breadcrumbs(root: Path, input_data: dict) -> dict[str, str]:
+    """Parse the resolved workflow file for [workflow-state:STATUS] blocks.
+
+    Returns {status: body_text}. The workflow file is the single source of
     truth — there are no fallback dicts in this script. Missing tags
-    (or a missing/unreadable workflow.md) fall back to a generic line
+    (or a missing/unreadable workflow file) fall back to a generic line
     in build_breadcrumb so users see the broken state and fix
     workflow.md, rather than the hook silently masking the issue.
+    The active task's per-task workflow selection (task.json `workflow`
+    field) is honored via _resolve_workflow_md; without a selection this
+    reads the global .trellis/workflow.md exactly as before.
     """
-    workflow = root / ".trellis" / "workflow.md"
+    workflow = _resolve_workflow_md(root, input_data)
     if not workflow.is_file():
         return {}
     try:
@@ -417,25 +456,162 @@ def _load_hook_input() -> dict:
     return data if isinstance(data, dict) else {}
 
 
+def _latest_antigravity_user_step(transcript_path: object) -> int | None:
+    """Return the step_index (or exact byte offset) of the latest USER_INPUT
+    entry in transcript.jsonl.
+
+    Reads backwards in fixed-size chunks with a tail byte cap so huge
+    transcripts stay bounded inside the synchronous PreInvocation hook.
+    """
+    if not isinstance(transcript_path, str) or not transcript_path.strip():
+        return None
+    path = Path(transcript_path.strip())
+    if not path.is_file():
+        return None
+
+    chunk_size = 65536
+    max_scan_bytes = 2 * 1024 * 1024
+    try:
+        with path.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            pos = fh.tell()
+            buf = b""
+            bytes_scanned = 0
+            while pos > 0 and bytes_scanned < max_scan_bytes:
+                read_len = min(chunk_size, pos, max_scan_bytes - bytes_scanned)
+                pos -= read_len
+                bytes_scanned += read_len
+                fh.seek(pos)
+                buf = fh.read(read_len) + buf
+                parts = buf.split(b"\n")
+                at_scan_start = pos == 0 or bytes_scanned >= max_scan_bytes
+                line_offsets: list[tuple[int, bytes]] = []
+                cursor = pos
+                for idx, part in enumerate(parts):
+                    if not at_scan_start and idx == 0:
+                        cursor += len(part) + 1
+                        continue
+                    line_offsets.append((cursor, part))
+                    cursor += len(part) + 1
+                buf = b"" if at_scan_start else parts[0]
+                for line_offset, raw_line in reversed(line_offsets):
+                    if b"USER_INPUT" not in raw_line:
+                        continue
+                    try:
+                        entry = json.loads(
+                            raw_line.decode("utf-8", errors="replace").strip()
+                        )
+                    except (json.JSONDecodeError, ValueError):
+                        continue
+                    if isinstance(entry, dict) and entry.get("type") == "USER_INPUT":
+                        step_idx = entry.get("step_index")
+                        if isinstance(step_idx, int) and not isinstance(step_idx, bool):
+                            return step_idx
+                        return line_offset
+    except OSError:
+        return None
+    return None
+
+
+def _should_skip_antigravity_repeat(
+    root: Path, data: dict, breadcrumb: str
+) -> bool:
+    """Deduplicate PreInvocation within a single user turn while still firing
+    immediately when workflow state changes mid-turn.
+
+    Antigravity fires PreInvocation before each model step inside a tool loop
+    and increments `initialNumSteps` on every model step, so keying on
+    `initialNumSteps` breaks deduplication in real sessions. Instead, key each
+    injection on:
+    - `userTurnStep`: latest `USER_INPUT` step_index from `transcriptPath`
+      (distinguishes consecutive turns even with identical user text), falling
+      back to `lastUserInputHash` when `transcriptPath` is unavailable;
+    - `breadcrumbHash`: hash of the rendered `<workflow-state>` block so
+      mid-turn transitions (`no_task` -> `planning` -> `in_progress`) inject
+      fresh state immediately on the very next model step.
+    """
+    conv_id = data.get("conversationId") or data.get("conversation_id")
+    if not isinstance(conv_id, str) or not conv_id.strip():
+        return False
+
+    transcript_path = (
+        data.get("transcriptPath")
+        or data.get("transcript_path")
+        or data.get("transcript")
+    )
+    user_turn_step = _latest_antigravity_user_step(transcript_path)
+
+    last_input = data.get("lastUserInput")
+    last_input_str = (
+        last_input if isinstance(last_input, str) and last_input.strip() else None
+    )
+    if user_turn_step is None and last_input_str is None:
+        return False
+
+    sig_payload = json.dumps(
+        {
+            "breadcrumbHash": hashlib.sha256(
+                breadcrumb.encode("utf-8")
+            ).hexdigest()[:16],
+            "lastUserInputHash": (
+                hashlib.sha256(last_input_str.encode("utf-8")).hexdigest()[:16]
+                if last_input_str is not None
+                else None
+            ),
+            "userTurnStep": user_turn_step,
+        },
+        sort_keys=True,
+    )
+    safe_conv = hashlib.sha256(conv_id.strip().encode("utf-8")).hexdigest()[:16]
+    marker_path = root / ".trellis" / ".runtime" / f"agy-preinvocation-{safe_conv}.json"
+
+    try:
+        if marker_path.is_file() and marker_path.read_text(encoding="utf-8") == sig_payload:
+            return True
+    except OSError:
+        return False
+
+    tmp_path = marker_path.with_name(f".{marker_path.name}.{os.getpid()}.tmp")
+    try:
+        marker_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path.write_text(sig_payload, encoding="utf-8")
+        os.replace(tmp_path, marker_path)
+    except OSError:
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass  # Best-effort cleanup of temp dedup marker.
+    return False
+
+
 def main() -> int:
     if os.environ.get("TRELLIS_HOOKS") == "0" or os.environ.get("TRELLIS_DISABLE_HOOKS") == "1":
         return 0
 
     data = _load_hook_input()
+    platform = _detect_platform(data)
 
-    cwd_str = data.get("cwd") or os.getcwd()
-    cwd = Path(cwd_str)
+    cwd_str = data.get("cwd")
+    if not cwd_str:
+        ws_paths = data.get("workspacePaths")
+        if isinstance(ws_paths, list) and ws_paths and isinstance(ws_paths[0], str):
+            cwd_str = ws_paths[0]
+    cwd = Path(cwd_str or os.getcwd())
 
     root = find_trellis_root(cwd)
     if root is None:
+        if platform == "antigravity":
+            print("{}")
         return 0  # not a Trellis project
 
     config = _read_trellis_config(root)
-    if prompt_has_skip_keyword(data.get("prompt", ""), _resolve_skip_keyword(config)):
+    prompt_text = data.get("prompt") or data.get("lastUserInput") or ""
+    if prompt_has_skip_keyword(prompt_text, _resolve_skip_keyword(config)):
+        if platform == "antigravity":
+            print("{}")
         return 0  # user opted out of the per-turn breadcrumb for this turn
 
-    templates = load_breadcrumbs(root)
-    platform = _detect_platform(data)
+    templates = load_breadcrumbs(root, data)
     task = get_active_task(root, data)
     if task is None:
         # No active task — still emit a breadcrumb nudging AI toward
@@ -465,6 +641,26 @@ def main() -> int:
     # hookSpecificOutput JSON path below unchanged.
     if platform == "kiro":
         print(breadcrumb)
+        return 0
+
+    if platform == "antigravity":
+        if _should_skip_antigravity_repeat(root, data, breadcrumb):
+            print("{}")
+            return 0
+        print(
+            json.dumps(
+                {
+                    "injectSteps": [
+                        {
+                            "systemMessage": {
+                                "systemMessage": breadcrumb,
+                            }
+                        }
+                    ]
+                },
+                ensure_ascii=False,
+            )
+        )
         return 0
 
     # Gemini CLI 0.40.x rejects "UserPromptSubmit" — its per-turn event is
