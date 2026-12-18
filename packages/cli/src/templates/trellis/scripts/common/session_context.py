@@ -646,6 +646,12 @@ def get_context_text(repo_root: Path | None = None) -> str:
             lines.append(f"Name: {ct.name}")
             lines.append(f"Status: {ct.status}")
             lines.append(f"Created: {ct.raw.get('createdAt', 'unknown')}")
+            wt_path = ct.raw.get("worktree_path")
+            if isinstance(wt_path, str) and wt_path.strip():
+                lines.append(f"Worktree: {wt_path.strip()}")
+                ct_branch = ct.raw.get("branch")
+                if isinstance(ct_branch, str) and ct_branch.strip():
+                    lines.append(f"Branch: {ct_branch.strip()}")
             if ct.description:
                 lines.append(f"Description: {ct.description}")
 
@@ -884,6 +890,12 @@ def get_context_text_record(repo_root: Path | None = None) -> str:
         if ct:
             lines.append(f"Name: {ct.name}")
             lines.append(f"Status: {ct.status}")
+            wt_path = ct.raw.get("worktree_path")
+            if isinstance(wt_path, str) and wt_path.strip():
+                lines.append(f"Worktree: {wt_path.strip()}")
+                ct_branch = ct.raw.get("branch")
+                if isinstance(ct_branch, str) and ct_branch.strip():
+                    lines.append(f"Branch: {ct_branch.strip()}")
     else:
         lines.append("(none)")
     lines.append("")

@@ -385,15 +385,21 @@ def _build_compact_current_state(
     if active.task_path:
         task_dir = _resolve_task_dir(trellis_dir, active.task_path)
         status = "unknown"
+        worktree_suffix = ""
         task_json = task_dir / "task.json"
         if task_json.is_file():
             try:
                 data = json.loads(task_json.read_text(encoding="utf-8"))
                 if isinstance(data, dict):
                     status = str(data.get("status") or "unknown")
+                    wt = data.get("worktree_path")
+                    if isinstance(wt, str) and wt.strip():
+                        worktree_suffix = f"; worktree={wt.strip()}"
             except (json.JSONDecodeError, OSError):
                 pass  # Optional task metadata; fall back to generic status.
-        lines.append(f"Current task: {_repo_relative(repo_root, task_dir)}; status={status}.")
+        lines.append(
+            f"Current task: {_repo_relative(repo_root, task_dir)}; status={status}{worktree_suffix}."
+        )
     else:
         lines.append("Current task: none.")
 
@@ -451,10 +457,36 @@ _CONTINUATION_TAG_RE = re.compile(
 )
 
 
-def _strip_breadcrumb_tag_blocks(content: str) -> str:
+def _filter_platform_blocks(
+    content: str,
+    platform: str | None,
+    repo_root: Path | None,
+) -> str:
+    if not platform or repo_root is None:
+        return content
+    try:
+        scripts_dir = repo_root / ".trellis" / "scripts"
+        if str(scripts_dir) not in sys.path:
+            sys.path.insert(0, str(scripts_dir))
+        from common.trellis_config import read_trellis_config  # type: ignore[import-not-found]
+        from common.workflow_phase import filter_platform, resolve_effective_platform  # type: ignore[import-not-found]
+
+        effective = resolve_effective_platform(platform, read_trellis_config(repo_root))
+        return filter_platform(content, effective)
+    except Exception:
+        return content
+
+
+def _strip_breadcrumb_tag_blocks(
+    content: str,
+    *,
+    platform: str | None = None,
+    repo_root: Path | None = None,
+) -> str:
     stripped = _BREADCRUMB_TAG_RE.sub("", content)
     stripped = _CONTINUATION_TAG_RE.sub("", stripped)
     stripped = re.sub(r"<!--.*?-->", "", stripped, flags=re.DOTALL)
+    stripped = _filter_platform_blocks(stripped, platform, repo_root)
     stripped = re.sub(r"^\[(?!/?workflow-state:)/?[^\]\n]+\]\s*\n?", "", stripped, flags=re.MULTILINE)
     return re.sub(r"\n{3,}", "\n\n", stripped).strip()
 
@@ -493,7 +525,13 @@ def _build_workflow_toc(workflow_path: Path, repo_root: Path | None = None) -> s
 
     phases = _extract_range(content, "Phase Index", "Phase 1: Plan")
     if phases:
-        out_lines.append(_strip_breadcrumb_tag_blocks(phases).rstrip())
+        out_lines.append(
+            _strip_breadcrumb_tag_blocks(
+                phases,
+                platform="copilot",
+                repo_root=repo_root,
+            ).rstrip()
+        )
 
     return "\n".join(out_lines).rstrip()
 

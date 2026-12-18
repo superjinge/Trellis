@@ -80,8 +80,13 @@ def _parse_marker(line: str) -> tuple[bool, list[str]] | None:
     m = _MARKER_RE.match(line)
     if not m:
         return None
+    raw_body = m.group(2).strip()
+    # Never treat runtime control tags (e.g. a mismatched `[workflow-state:foo]`
+    # or `[trellis-continuation]`) as platform markers.
+    if ":" in raw_body or raw_body == "trellis-continuation":
+        return None
     is_closing = m.group(1) == "/"
-    names = [p.strip() for p in m.group(2).split(",") if p.strip()]
+    names = [p.strip() for p in raw_body.split(",") if p.strip()]
     return is_closing, names
 
 

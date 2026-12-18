@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -607,7 +607,8 @@ describe("Antigravity 2.0 & CLI integration", () => {
     expect(createTicket.context_key).toBe(`antigravity_${convId}`);
     expect(createTicket.conversation_id).toBe(convId);
 
-    // 3. Running `task.py create` without TRELLIS_CONTEXT_ID binds the session pointer.
+    // 3. Running `task.py create` without TRELLIS_CONTEXT_ID binds the session pointer
+    // and seeds empty implement.jsonl / check.jsonl because Antigravity is sub-agent-capable.
     const createStdout = execFileSync(
       PYTHON_CMD,
       [taskScript, "create", "Demo task", "--slug", "demo-create", "--description", "Demo desc"],
@@ -615,6 +616,8 @@ describe("Antigravity 2.0 & CLI integration", () => {
     );
     const createdTaskDir = createStdout.trim().split("\n").pop() ?? "";
     expect(createdTaskDir).toContain("demo-create");
+    expect(fs.existsSync(path.join(tmpDir, createdTaskDir, "implement.jsonl"))).toBe(true);
+    expect(fs.existsSync(path.join(tmpDir, createdTaskDir, "check.jsonl"))).toBe(true);
 
     const sessionFile = path.join(
       tmpDir,
@@ -632,6 +635,16 @@ describe("Antigravity 2.0 & CLI integration", () => {
       "(planning)",
     );
     expect(runPreInvocation(4, 21, "继续")).toEqual({});
+
+    // Curate manifests before starting the task (sub-agent readiness gate).
+    fs.writeFileSync(
+      path.join(tmpDir, createdTaskDir, "implement.jsonl"),
+      JSON.stringify({ file: ".trellis/workflow.md", reason: "workflow" }) + "\n",
+    );
+    fs.writeFileSync(
+      path.join(tmpDir, createdTaskDir, "check.jsonl"),
+      JSON.stringify({ file: ".trellis/workflow.md", reason: "workflow" }) + "\n",
+    );
 
     // 5. `task.py start` via shell ticket flips planning -> in_progress;
     // mid-turn PreInvocation immediately injects in_progress without waiting for a new user turn.
@@ -702,5 +715,268 @@ describe("Antigravity 2.0 & CLI integration", () => {
       "(in_progress)",
     );
     expect(runPreInvocation(12, 62, "继续")).toEqual({});
+  });
+
+  it("treats Antigravity as a hook-backed sub-agent platform in phase extraction and SessionStart routing", async () => {
+    await configurePlatform("antigravity", tmpDir);
+    const repoRoot = path.resolve(__dirname, "../../../..");
+    fs.cpSync(
+      path.join(repoRoot, "packages/cli/src/templates/trellis"),
+      path.join(tmpDir, ".trellis"),
+      { recursive: true },
+    );
+    fs.writeFileSync(path.join(tmpDir, ".trellis", ".developer"), "name=tester\n");
+
+    const getContext = path.join(tmpDir, ".trellis", "scripts", "get_context.py");
+    const step13 = execFileSync(
+      PYTHON_CMD,
+      [getContext, "--mode", "phase", "--step", "1.3", "--platform", "antigravity"],
+      { cwd: tmpDir, encoding: "utf-8" },
+    );
+    expect(step13).toContain("Curate `implement.jsonl` and `check.jsonl`");
+    expect(step13).not.toContain("Skip this step. Context is loaded directly");
+
+    const step21 = execFileSync(
+      PYTHON_CMD,
+      [getContext, "--mode", "phase", "--step", "2.1", "--platform", "antigravity"],
+      { cwd: tmpDir, encoding: "utf-8" },
+    );
+    expect(step21).toContain("Spawn the implement sub-agent");
+    expect(step21).toContain("The platform hook/plugin auto-handles:");
+    expect(step21).not.toContain("trellis-before-dev");
+
+    const step22 = execFileSync(
+      PYTHON_CMD,
+      [getContext, "--mode", "phase", "--step", "2.2", "--platform", "antigravity"],
+      { cwd: tmpDir, encoding: "utf-8" },
+    );
+    expect(step22).toContain("Spawn the check sub-agent");
+
+    const ssOut = execFileSync(
+      PYTHON_CMD,
+      [path.join(tmpDir, ".agents", "hooks", "session-start.py")],
+      {
+        cwd: path.join(tmpDir, ".agents"),
+        input: JSON.stringify({
+          conversationId: "agy-routing-filter",
+          workspacePaths: [tmpDir],
+          cwd: tmpDir,
+          hookEventName: "SessionStart",
+        }),
+        encoding: "utf-8",
+      },
+    );
+    const ssJson = JSON.parse(ssOut) as {
+      injectSteps: { systemMessage: { systemMessage: string } }[];
+    };
+    const msg = ssJson.injectSteps[0]?.systemMessage.systemMessage ?? "";
+    expect(msg).toContain("dispatch `trellis-implement` / `trellis-check`");
+    expect(msg).not.toContain("Before editing -> `trellis-before-dev`");
+
+    // Mismatched [workflow-state:A]...[/workflow-state:B] must still survive
+    // platform filtering (never swallowed as an unknown platform marker).
+    const probeOut = execFileSync(
+      PYTHON_CMD,
+      [
+        "-c",
+        [
+          "import importlib.util, pathlib",
+          "spec = importlib.util.spec_from_file_location('ss', pathlib.Path('.agents/hooks/session-start.py'))",
+          "mod = importlib.util.module_from_spec(spec)",
+          "spec.loader.exec_module(mod)",
+          "sample = '[workflow-state:planning]\\nkeep-me\\n[/workflow-state:in_progress]\\n[codex-inline, Kilo]\\ndrop-me\\n[/codex-inline, Kilo]\\n[Antigravity]\\nkeep-agy\\n[/Antigravity]'",
+          "print(mod._strip_breadcrumb_tag_blocks(sample, platform='antigravity', repo_root=pathlib.Path('.')))",
+        ].join("; "),
+      ],
+      { cwd: tmpDir, encoding: "utf-8" },
+    );
+    expect(probeOut).toContain("[workflow-state:planning]");
+    expect(probeOut).toContain("keep-me");
+    expect(probeOut).toContain("keep-agy");
+    expect(probeOut).not.toContain("drop-me");
+  });
+
+  it("supports set-worktree, records worktree branch on start, and injects Target Worktree to sub-agents", async () => {
+    await configurePlatform("antigravity", tmpDir);
+    const repoRoot = path.resolve(__dirname, "../../../..");
+    fs.cpSync(
+      path.join(repoRoot, "packages/cli/src/templates/trellis"),
+      path.join(tmpDir, ".trellis"),
+      { recursive: true },
+    );
+    fs.writeFileSync(path.join(tmpDir, ".trellis", ".developer"), "name=tester\n");
+
+    // Initialize a git repo with a linked worktree on a separate feature branch.
+    const git = (args: string[], cwd = tmpDir): string =>
+      execFileSync("git", args, { cwd, encoding: "utf-8" });
+    git(["init", "-q", "-b", "main"]);
+    git(["config", "user.email", "test@example.com"]);
+    git(["config", "user.name", "Tester"]);
+    fs.writeFileSync(path.join(tmpDir, "README.md"), "hello\n");
+    git(["add", "README.md"]);
+    git(["commit", "-q", "-m", "init"]);
+
+    const wtDir = path.join(tmpDir, "..", `${path.basename(tmpDir)}-wt-feature`);
+    try {
+      git(["worktree", "add", "-q", "-b", "feature/wt-demo", wtDir]);
+
+      const taskScript = path.join(tmpDir, ".trellis", "scripts", "task.py");
+      const env = { ...process.env, TRELLIS_CONTEXT_ID: "antigravity_wt-conv" };
+
+      // 1. Create with --worktree; start should record the worktree's branch instead of main.
+      const createOut = execFileSync(
+        PYTHON_CMD,
+        [
+          taskScript,
+          "create",
+          "WT demo",
+          "--slug",
+          "wt-demo",
+          "--description",
+          "Worktree integration test",
+          "--worktree",
+          wtDir,
+        ],
+        { cwd: tmpDir, env, encoding: "utf-8" },
+      );
+      const taskRel = createOut.trim().split("\n").pop() ?? "";
+      fs.writeFileSync(
+        path.join(tmpDir, taskRel, "implement.jsonl"),
+        JSON.stringify({ file: ".trellis/workflow.md", reason: "wf" }) + "\n",
+      );
+      fs.writeFileSync(
+        path.join(tmpDir, taskRel, "check.jsonl"),
+        JSON.stringify({ file: ".trellis/workflow.md", reason: "wf" }) + "\n",
+      );
+
+      execFileSync(PYTHON_CMD, [taskScript, "start", taskRel], {
+        cwd: tmpDir,
+        env,
+        encoding: "utf-8",
+      });
+
+      const taskJson = JSON.parse(
+        fs.readFileSync(path.join(tmpDir, taskRel, "task.json"), "utf-8"),
+      ) as { branch: string | null; worktree_path: string | null };
+      const resolvedWt = fs.realpathSync(wtDir);
+      expect(taskJson.worktree_path).toBe(resolvedWt);
+      expect(taskJson.branch).toBe("feature/wt-demo");
+
+      // 2. get_context.py prints Worktree + Branch under CURRENT TASK.
+      const ctxOut = execFileSync(
+        PYTHON_CMD,
+        [path.join(tmpDir, ".trellis", "scripts", "get_context.py")],
+        { cwd: tmpDir, env, encoding: "utf-8" },
+      );
+      expect(ctxOut).toContain(`Worktree: ${resolvedWt}`);
+      expect(ctxOut).toContain("Branch: feature/wt-demo");
+
+      // 3. SessionStart includes worktree=... in Current task summary.
+      const ssOut = execFileSync(
+        PYTHON_CMD,
+        [path.join(tmpDir, ".agents", "hooks", "session-start.py")],
+        {
+          cwd: path.join(tmpDir, ".agents"),
+          input: JSON.stringify({
+            conversationId: "wt-conv",
+            workspacePaths: [tmpDir],
+            cwd: tmpDir,
+            hookEventName: "SessionStart",
+          }),
+          encoding: "utf-8",
+        },
+      );
+      const ssJson = JSON.parse(ssOut) as {
+        injectSteps: { systemMessage: { systemMessage: string } }[];
+      };
+      expect(ssJson.injectSteps[0]?.systemMessage.systemMessage).toContain(
+        `worktree=${resolvedWt}`,
+      );
+
+      // 4. inject-subagent-context.py injects === Target Worktree ===.
+      const subOut = execFileSync(
+        PYTHON_CMD,
+        [path.join(tmpDir, ".agents", "hooks", "inject-subagent-context.py")],
+        {
+          cwd: path.join(tmpDir, ".agents"),
+          input: JSON.stringify({
+            conversationId: "wt-conv",
+            workspacePaths: [tmpDir],
+            cwd: tmpDir,
+            hookEventName: "PreToolUse",
+            toolCall: {
+              id: "tc-wt",
+              name: "invoke_subagent",
+              args: {
+                TypeName: "trellis-implement",
+                Role: "Implementer",
+                Prompt: `Active task: ${taskRel}\nImplement feature`,
+              },
+            },
+          }),
+          encoding: "utf-8",
+        },
+      );
+      const subJson = JSON.parse(subOut) as {
+        decision: string;
+        overwrite: { Prompt: string };
+      };
+      expect(subJson.decision).toBe("allow");
+      expect(subJson.overwrite.Prompt).toContain("=== Target Worktree ===");
+      expect(subJson.overwrite.Prompt).toContain(`Worktree path: ${resolvedWt}`);
+      expect(subJson.overwrite.Prompt).toContain(`git -C ${resolvedWt} diff`);
+      expect(subJson.overwrite.Prompt).toContain("Branch: feature/wt-demo");
+
+      // 5. set-worktree --clear clears worktree_path, warns on missing dir,
+      // warns on stale branch mismatch, and aligns branch with --sync-branch.
+      execFileSync(PYTHON_CMD, [taskScript, "set-worktree", taskRel, "--clear"], {
+        cwd: tmpDir,
+        env,
+        encoding: "utf-8",
+      });
+      const cleared = JSON.parse(
+        fs.readFileSync(path.join(tmpDir, taskRel, "task.json"), "utf-8"),
+      ) as { worktree_path: string | null };
+      expect(cleared.worktree_path).toBeNull();
+
+      const missingRes = spawnSync(
+        PYTHON_CMD,
+        [taskScript, "set-worktree", taskRel, path.join(tmpDir, "..", "nonexistent-wt")],
+        { cwd: tmpDir, env, encoding: "utf-8" },
+      );
+      expect(missingRes.status).toBe(0);
+      expect(missingRes.stderr).toContain("does not currently exist on disk");
+
+      execFileSync(PYTHON_CMD, [taskScript, "set-branch", taskRel, "feature/stale-main"], {
+        cwd: tmpDir,
+        env,
+        encoding: "utf-8",
+      });
+      const mismatchRes = spawnSync(
+        PYTHON_CMD,
+        [taskScript, "set-worktree", taskRel, wtDir],
+        { cwd: tmpDir, env, encoding: "utf-8" },
+      );
+      expect(mismatchRes.status).toBe(0);
+      expect(mismatchRes.stderr).toContain("differs from worktree branch");
+      const stillStale = JSON.parse(
+        fs.readFileSync(path.join(tmpDir, taskRel, "task.json"), "utf-8"),
+      ) as { branch: string | null; worktree_path: string | null };
+      expect(stillStale.worktree_path).toBe(resolvedWt);
+      expect(stillStale.branch).toBe("feature/stale-main");
+
+      const syncRes = spawnSync(
+        PYTHON_CMD,
+        [taskScript, "set-worktree", taskRel, wtDir, "--sync-branch"],
+        { cwd: tmpDir, env, encoding: "utf-8" },
+      );
+      expect(syncRes.status).toBe(0);
+      const synced = JSON.parse(
+        fs.readFileSync(path.join(tmpDir, taskRel, "task.json"), "utf-8"),
+      ) as { branch: string | null; worktree_path: string | null };
+      expect(synced.branch).toBe("feature/wt-demo");
+    } finally {
+      fs.rmSync(wtDir, { recursive: true, force: true });
+    }
   });
 });

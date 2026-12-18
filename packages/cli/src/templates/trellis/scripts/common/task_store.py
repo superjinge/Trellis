@@ -9,6 +9,7 @@ Provides:
     cmd_archive        - Archive completed task
     cmd_set_branch     - Set git branch for task
     cmd_set_base_branch - Set PR target branch
+    cmd_set_worktree   - Set linked worktree path for task
     cmd_set_scope      - Set scope for PR title
     cmd_set_meta       - Set/overwrite a task metadata key
     cmd_add_subtask    - Link child task to parent
@@ -35,6 +36,7 @@ from .config import (
 from .git import (
     INDEX_LOCK_RETRY_ATTEMPTS,
     branch_exists_locally,
+    current_branch_name,
     has_git_remote,
     index_lock_path,
     resolve_default_branch,
@@ -277,6 +279,7 @@ _SUBAGENT_CONFIG_DIRS: tuple[str, ...] = (
     ".zcode",     # ZCode
     ".grok",      # Grok Build
     ".kimi-code", # Kimi Code
+    ".agents/agents",  # Antigravity sub-agents
 )
 _CODEX_CONFIG_DIR = ".codex"
 
@@ -571,6 +574,13 @@ def cmd_create(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
 
+    explicit_worktree: str | None = getattr(args, "worktree", None)
+    worktree_path = (
+        normalize_worktree_path(explicit_worktree, repo_root)
+        if isinstance(explicit_worktree, str) and explicit_worktree.strip()
+        else None
+    )
+
     task_data = {
         "id": slug,
         "name": slug,
@@ -587,7 +597,7 @@ def cmd_create(args: argparse.Namespace) -> int:
         "completedAt": None,
         "branch": None,
         "base_branch": base_branch,
-        "worktree_path": None,
+        "worktree_path": worktree_path,
         "commit": None,
         "pr_url": None,
         "subtasks": [],
@@ -630,7 +640,7 @@ def cmd_create(args: argparse.Namespace) -> int:
     # planning — a placeholder row would read as unresolved scaffolding to
     # `task.py validate` and to PR preflight, so the curation instructions go
     # to the console below instead of into the files. Agent-less platforms
-    # (Kilo / Antigravity / Devin) skip this — they load specs via the
+    # (Kilo / Devin) skip this — they load specs via the
     # trellis-before-dev skill instead of JSONL.
     created_jsonl = False
     if _has_subagent_platform(repo_root):
@@ -1941,6 +1951,138 @@ def cmd_set_base_branch(args: argparse.Namespace) -> int:
 
     print(colored(f"✓ Base branch set to: {base_branch}", Colors.GREEN))
     print(f"  PR will target: {base_branch}")
+    return 0
+
+
+# =============================================================================
+# Command: set-worktree
+# =============================================================================
+
+def normalize_worktree_path(raw: str, repo_root: Path) -> str:
+    """Resolve a worktree path to a clean absolute string (relative to repo_root)."""
+    candidate = Path(raw.strip()).expanduser()
+    if not candidate.is_absolute():
+        candidate = repo_root / candidate
+    try:
+        return str(candidate.resolve())
+    except OSError:
+        return str(candidate)
+
+
+def cmd_set_worktree(args: argparse.Namespace) -> int:
+    """Set or clear linked worktree path for task."""
+    repo_root = get_repo_root()
+    target_dir = resolve_task_dir(args.dir, repo_root)
+    if target_dir is None:
+        return 1
+
+    clear_flag = bool(getattr(args, "clear", False))
+    sync_branch = bool(getattr(args, "sync_branch", False))
+    raw_path = getattr(args, "worktree_path", None)
+
+    if clear_flag and (raw_path or sync_branch):
+        print(
+            colored("Error: Pass either <worktree-path> or --clear, not both", Colors.RED),
+            file=sys.stderr,
+        )
+        return 1
+
+    if not clear_flag and (not isinstance(raw_path, str) or not raw_path.strip()):
+        print(colored("Error: Missing arguments", Colors.RED), file=sys.stderr)
+        print(
+            "Usage: python3 task.py set-worktree <task-dir> <worktree-path> [--sync-branch]",
+            file=sys.stderr,
+        )
+        print("       python3 task.py set-worktree <task-dir> --clear", file=sys.stderr)
+        return 1
+
+    task_json = target_dir / FILE_TASK_JSON
+    if not task_json.is_file():
+        print(
+            colored(f"Error: task.json not found at {target_dir}", Colors.RED),
+            file=sys.stderr,
+        )
+        return 1
+
+    data, reason = read_json_checked(task_json)
+    if data is None:
+        _report_read_failure(task_json, reason)
+        return 1
+
+    if clear_flag:
+        data["worktree_path"] = None
+        if not write_json(task_json, data):
+            _report_write_failure(task_json)
+            return 1
+        print(colored("✓ Worktree cleared", Colors.GREEN))
+        return 0
+
+    assert isinstance(raw_path, str)
+    normalized = normalize_worktree_path(raw_path, repo_root)
+    data["worktree_path"] = normalized
+
+    recorded_branch: str | None = None
+    mismatch_warning: str | None = None
+    base_branch_conflict: str | None = None
+    missing_dir_warning = False
+    no_branch_warning = False
+
+    wt_dir = Path(normalized)
+    if not wt_dir.is_dir():
+        missing_dir_warning = True
+    else:
+        wt_branch = current_branch_name(wt_dir)
+        if not wt_branch:
+            no_branch_warning = True
+        else:
+            existing_branch = data.get("branch")
+            if not existing_branch or sync_branch:
+                data["branch"] = wt_branch
+                recorded_branch = wt_branch
+                if wt_branch == data.get("base_branch"):
+                    base_branch_conflict = wt_branch
+            elif existing_branch != wt_branch:
+                mismatch_warning = (
+                    f"Warning: task.json branch '{existing_branch}' differs from "
+                    f"worktree branch '{wt_branch}'. Re-run with --sync-branch or "
+                    f"use `task.py set-branch` to align."
+                )
+
+    if not write_json(task_json, data):
+        _report_write_failure(task_json)
+        return 1
+
+    print(colored(f"✓ Worktree set to: {normalized}", Colors.GREEN))
+    if recorded_branch:
+        print(colored(f"✓ Branch recorded from worktree: {recorded_branch}", Colors.GREEN))
+    if missing_dir_warning:
+        print(
+            colored(
+                f"Warning: worktree path does not currently exist on disk: {normalized}",
+                Colors.YELLOW,
+            ),
+            file=sys.stderr,
+        )
+    elif no_branch_warning:
+        print(
+            colored(
+                "Note: worktree directory has no checked-out branch (detached HEAD "
+                "or not a git repository); task branch not updated.",
+                Colors.YELLOW,
+            ),
+            file=sys.stderr,
+        )
+    if mismatch_warning:
+        print(colored(mismatch_warning, Colors.YELLOW), file=sys.stderr)
+    if base_branch_conflict:
+        print(
+            colored(
+                f"Warning: '{base_branch_conflict}' is also this task's base_branch; "
+                "a PR cannot target its own branch, and archive will refuse it.",
+                Colors.YELLOW,
+            ),
+            file=sys.stderr,
+        )
     return 0
 
 

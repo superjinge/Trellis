@@ -29,6 +29,7 @@ warnings.filterwarnings("ignore")
 import json
 import os
 import queue
+import shlex
 import sys
 import threading
 from pathlib import Path
@@ -560,6 +561,49 @@ def _materialize_artifact(
     return _budgeted_block(budget, header_label, file_path, content, reason, size)
 
 
+def _read_task_worktree_info(
+    repo_root: str, task_dir: str
+) -> tuple[str | None, str | None]:
+    """Read (worktree_path, branch) from task.json when worktree_path is set."""
+    task_json = os.path.join(repo_root, task_dir, FILE_TASK_JSON)
+    try:
+        with open(task_json, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+        if not isinstance(data, dict):
+            return None, None
+        wt = data.get("worktree_path")
+        if not isinstance(wt, str) or not wt.strip():
+            return None, None
+        branch = data.get("branch")
+        branch_str = (
+            branch.strip() if isinstance(branch, str) and branch.strip() else None
+        )
+        return wt.strip(), branch_str
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return None, None
+
+
+def _build_worktree_context_block(
+    worktree_path: str | None,
+    branch: str | None,
+) -> str | None:
+    if not worktree_path:
+        return None
+    quoted_wt = shlex.quote(worktree_path)
+    lines = [
+        "=== Target Worktree ===",
+        f"Worktree path: {worktree_path}",
+    ]
+    if branch:
+        lines.append(f"Branch: {branch}")
+    lines.append(
+        f"Perform code edits, `git -C {quoted_wt} diff`, lint, and tests inside "
+        "this worktree rather than the main checkout (unless the task artifacts list "
+        "additional sibling repositories)."
+    )
+    return "\n".join(lines)
+
+
 def get_implement_context(repo_root: str, task_dir: str) -> str:
     """
     Complete context for Implement Agent
@@ -573,6 +617,12 @@ def get_implement_context(repo_root: str, task_dir: str) -> str:
     limits = _get_limits(repo_root)
     budget = _Budget(limits["max_total_bytes"])
     context_parts = []
+
+    wt_path, wt_branch = _read_task_worktree_info(repo_root, task_dir)
+    wt_block = _build_worktree_context_block(wt_path, wt_branch)
+    if wt_block:
+        budget.add(len(wt_block.encode("utf-8")))
+        context_parts.append(wt_block)
 
     # 1. Read implement.jsonl
     base_context = get_agent_context(repo_root, task_dir, "implement", limits, budget)
@@ -625,6 +675,12 @@ def get_check_context(repo_root: str, task_dir: str) -> str:
     limits = _get_limits(repo_root)
     budget = _Budget(limits["max_total_bytes"])
     context_parts = []
+
+    wt_path, wt_branch = _read_task_worktree_info(repo_root, task_dir)
+    wt_block = _build_worktree_context_block(wt_path, wt_branch)
+    if wt_block:
+        budget.add(len(wt_block.encode("utf-8")))
+        context_parts.append(wt_block)
 
     base_context = get_agent_context(repo_root, task_dir, "check", limits, budget)
     if base_context:

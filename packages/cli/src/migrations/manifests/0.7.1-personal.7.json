@@ -1,0 +1,8 @@
+{
+  "version": "0.7.1-personal.7",
+  "description": "Promote Antigravity to hook-backed sub-agent platform, filter SessionStart Phase Index routing by platform, add task.py set-worktree and sub-agent Target Worktree injection, and align finish-work with session_auto_commit: false",
+  "breaking": false,
+  "recommendMigrate": false,
+  "changelog": "**Fixes & Improvements:**\n- Promote Antigravity from inline-only to hook-backed sub-agent platform in `workflow.md` and `_SUBAGENT_CONFIG_DIRS` (`.agents/agents`), eliminating contradiction between `--platform antigravity` phase guidance and `.agents/hooks.json` sub-agent injection.\n- Filter `[Platform, ...]` blocks inside `## Phase Index` during SessionStart (`shared-hooks/session-start.py`, `codex/hooks/session-start.py`, `copilot/hooks/session-start.py`, `opencode/lib/session-utils.js`) so sessions only see the active platform's routing rules.\n- Add `task.py set-worktree <dir> <path>|--clear` and `task.py create --worktree <path>`, read the worktree's checked-out branch on `task.py start` when `branch` is unset, surface `Worktree:` in `get_context.py` / `session-start.py`, and inject `=== Target Worktree ===` into `trellis-implement` / `trellis-check` sub-agent prompts.\n- Align `finish-work` and `workflow.md` Phase 3.4 notes with `session_auto_commit: false` and linked worktree `git -C <worktree_path> status` checks.",
+  "migrations": []
+}
