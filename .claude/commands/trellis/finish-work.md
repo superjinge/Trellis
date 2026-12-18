@@ -24,6 +24,8 @@ Run:
 git status --porcelain
 ```
 
+If the current task records a `worktree_path`, check that linked worktree with `git -C <worktree_path> status --porcelain` (and any additional repositories touched by the task) rather than inspecting only the main checkout.
+
 Filter out paths under `.trellis/workspace/` and `.trellis/tasks/` — those are managed by `add_session.py` and `task.py archive` auto-commits and will appear dirty as part of this skill's own work.
 
 For each remaining dirty path, decide whether it belongs to **the current task** or to **other parallel work** (e.g., another terminal window editing the same repo). Heuristics:
@@ -48,7 +50,7 @@ Then route:
 python3 ./.trellis/scripts/task.py archive <task-name>
 ```
 
-At minimum: the current active task (if any). Plus any extra tasks the user confirmed in Step 1. Each archive produces a `chore(task): archive ...` commit via the script's auto-commit.
+At minimum: the current active task (if any). Plus any extra tasks the user confirmed in Step 1. When `session_auto_commit: true`, each archive produces a `chore(task): archive ...` commit automatically; when `session_auto_commit: false`, archive only moves files locally without touching git.
 
 If there is no active task and the user did not confirm any cleanup archives, skip this step.
 
@@ -61,6 +63,6 @@ python3 ./.trellis/scripts/add_session.py \
   --summary "Brief summary"
 ```
 
-Use the work-commit hashes produced in Phase 3.4 (visible in Step 1's `Recent commits` list, or via `git log --oneline`) for `--commit`. Do not include the archive commit hashes from Step 3. This produces a `chore: record journal` commit.
+Use the work-commit hashes produced in Phase 3.4 (visible in Step 1's `Recent commits` list, or via `git log --oneline`) for `--commit`. Do not include the archive commit hashes from Step 3.
 
-Final git log order: `<work commits from 3.4>` → `chore(task): archive ...` (one or more) → `chore: record journal`.
+When `session_auto_commit: true`, this produces a `chore: record journal` commit, yielding final git log order: `<work commits from 3.4>` → `chore(task): archive ...` (one or more) → `chore: record journal`. When `session_auto_commit: false`, archive and journal stay local-only without extra git commits.

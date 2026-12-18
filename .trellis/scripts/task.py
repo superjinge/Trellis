@@ -14,6 +14,7 @@ Usage:
     python3 task.py workflow <id>|--clear       # Set/clear per-task workflow selection
     python3 task.py set-branch <dir> <branch>   # Set git branch
     python3 task.py set-base-branch <dir> <branch>  # Set PR target branch
+    python3 task.py set-worktree <dir> <path>   # Set linked worktree path (or --clear)
     python3 task.py set-scope <dir> <scope>     # Set scope for PR title
     python3 task.py set-meta <dir> <key> <value>  # Set a task metadata key
     python3 task.py rename <dir> <new-slug> [--dry-run]  # Rename task + references
@@ -66,10 +67,12 @@ from common.task_store import (
     cmd_archive,
     cmd_set_branch,
     cmd_set_base_branch,
+    cmd_set_worktree,
     cmd_set_scope,
     cmd_set_meta,
     cmd_add_subtask,
     cmd_remove_subtask,
+    normalize_worktree_path,
 )
 from common.task_context import (
     cmd_add_context,
@@ -119,9 +122,19 @@ def _record_start_state(
 
     # Only fill an empty field: an explicit `set-branch` must survive a later
     # `start` (re-starting a task after a checkout is a normal thing to do).
+    # When the task already records a linked `worktree_path`, read its checked-out
+    # branch first so main-checkout tasks working in a worktree record the
+    # worktree's branch instead of the main checkout's branch.
     base_branch_conflict: str | None = None
     if not data.get("branch"):
-        branch = current_branch_name(repo_root)
+        branch: str | None = None
+        wt_raw = data.get("worktree_path")
+        if isinstance(wt_raw, str) and wt_raw.strip():
+            wt_dir = Path(normalize_worktree_path(wt_raw, repo_root))
+            if wt_dir.is_dir():
+                branch = current_branch_name(wt_dir)
+        if not branch:
+            branch = current_branch_name(repo_root)
         if branch:
             data["branch"] = branch
             applied.append(f"✓ Branch recorded: {branch}{label}")
@@ -639,6 +652,7 @@ Usage:
   python3 task.py workflow --clear                   Clear selection (use default resolution)
   python3 task.py set-branch <dir> <branch>          Set git branch
   python3 task.py set-base-branch <dir> <branch>     Set PR target branch
+  python3 task.py set-worktree <dir> <path>          Set linked worktree path (or --clear)
   python3 task.py set-scope <dir> <scope>            Set scope for PR title
   python3 task.py set-meta <dir> <key> <value>       Set/overwrite a task metadata key
   python3 task.py rename <dir> <new-slug>            Rename task, identity fields and references
@@ -752,6 +766,10 @@ def main() -> int:
         help="PR target branch (overrides origin/HEAD detection and the checked-out-branch fallback)",
     )
     p_create.add_argument(
+        "--worktree",
+        help="Linked git worktree path where implementation and checks run",
+    )
+    p_create.add_argument(
         "--meta",
         action="append",
         help="Task metadata key=value (repeatable)",
@@ -828,6 +846,17 @@ def main() -> int:
     p_base = subparsers.add_parser("set-base-branch", help="Set PR target branch")
     p_base.add_argument("dir", help="Task directory")
     p_base.add_argument("base_branch", help="Base branch name (PR target)")
+
+    # set-worktree
+    p_wt = subparsers.add_parser("set-worktree", help="Set linked worktree path")
+    p_wt.add_argument("dir", help="Task directory")
+    p_wt.add_argument("worktree_path", nargs="?", help="Linked worktree path")
+    p_wt.add_argument(
+        "--sync-branch",
+        action="store_true",
+        help="Also overwrite task.json branch with the worktree's checked-out branch",
+    )
+    p_wt.add_argument("--clear", action="store_true", help="Clear recorded worktree path")
 
     # set-scope
     p_scope = subparsers.add_parser("set-scope", help="Set scope")
@@ -916,6 +945,7 @@ def main() -> int:
         "workflow": cmd_workflow,
         "set-branch": cmd_set_branch,
         "set-base-branch": cmd_set_base_branch,
+        "set-worktree": cmd_set_worktree,
         "set-scope": cmd_set_scope,
         "set-meta": cmd_set_meta,
         "rename": cmd_rename,

@@ -410,15 +410,19 @@ function buildCompactCurrentState(ctx, platformInput, specIndexPaths) {
   if (active.taskPath) {
     const taskDir = ctx.resolveTaskDir(active.taskPath)
     let status = "unknown"
+    let worktreeSuffix = ""
     if (taskDir) {
       try {
         const data = JSON.parse(readFileSync(join(taskDir, "task.json"), "utf-8"))
         status = data.status || "unknown"
+        if (typeof data.worktree_path === "string" && data.worktree_path.trim()) {
+          worktreeSuffix = `; worktree=${data.worktree_path.trim()}`
+        }
       } catch {
         // Ignore parse errors
       }
     }
-    lines.push(`Current task: ${active.taskPath}; status=${status}.`)
+    lines.push(`Current task: ${active.taskPath}; status=${status}${worktreeSuffix}.`)
   } else {
     lines.push("Current task: none.")
   }
@@ -457,6 +461,36 @@ function buildCompactCurrentState(ctx, platformInput, specIndexPaths) {
   }
 
   return lines.join("\n")
+}
+
+function filterPlatformBlocks(content, platformName) {
+  const needle = platformName.toLowerCase().replace(/[-_\s]/g, "")
+  const out = []
+  let inBlock = false
+  let keepBlock = false
+  for (const line of content.split("\n")) {
+    const m = line.match(/^\[(\/?)([A-Za-z][^[\]]*)\]\s*$/)
+    if (m) {
+      const rawBody = m[2].trim()
+      if (!rawBody.includes(":") && rawBody !== "trellis-continuation") {
+        if (m[1] !== "/") {
+          inBlock = true
+          const names = rawBody.split(",").map(s => s.trim().toLowerCase().replace(/[-_\s]/g, ""))
+          keepBlock = names.includes(needle)
+        } else {
+          inBlock = false
+          keepBlock = false
+        }
+        continue
+      }
+    }
+    if (inBlock) {
+      if (keepBlock) out.push(line)
+      continue
+    }
+    out.push(line)
+  }
+  return out.join("\n")
 }
 
 export function buildSessionContext(ctx, platformInput = null) {
@@ -510,13 +544,14 @@ Trellis compact SessionStart context. Use it to orient the session; load details
       }
     }
     if (rangeStart !== -1) {
-      const strippedStateBlocks = allLines
+      const strippedRaw = allLines
         .slice(rangeStart, rangeEnd)
         .join("\n")
         .replace(/\[workflow-state:([A-Za-z0-9_-]+)\]\s*\n[\s\S]*?\n\s*\[\/workflow-state:\1\]\n?/g, "")
         // Keep in parity with common/workflow_phase.py and Python session-start hooks.
         .replace(/\[trellis-continuation\]\s*\n(?:[\s\S]*?\n)?\s*\[\/trellis-continuation\]\r?\n?/g, "")
         .replace(/<!--[\s\S]*?-->/g, "")
+      const strippedStateBlocks = filterPlatformBlocks(strippedRaw, "OpenCode")
         .replace(/^\[(?!\/?workflow-state:)\/?[^\]\n]+\]\s*\n?/gm, "")
         .replace(/\n{3,}/g, "\n\n")
       overviewLines.push(strippedStateBlocks.trimEnd())
