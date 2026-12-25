@@ -40,6 +40,7 @@ from .git import (
     current_branch_name,
     has_git_remote,
     index_lock_path,
+    main_worktree_root,
     resolve_default_branch,
     run_git,
     run_git_retry_index_lock,
@@ -57,6 +58,7 @@ from .paths import (
     get_developer,
     get_repo_root,
     get_tasks_dir,
+    resolve_roots,
 )
 from .safe_commit import (
     paths_ignored_by_gitignore,
@@ -292,19 +294,28 @@ _SUBAGENT_CONFIG_DIRS: tuple[str, ...] = (
 _CODEX_CONFIG_DIR = ".codex"
 
 
-def _has_subagent_platform(repo_root: Path) -> bool:
+def _has_subagent_platform(
+    repo_root: Path,
+    *,
+    code_root: Path | None = None,
+) -> bool:
     """Return True if any sub-agent-capable platform is configured.
 
-    Detected by probing well-known config directories at the repo root. Codex
-    counts by default through ``codex.dispatch_mode: auto`` (including the
-    legacy ``sub-agent`` alias); explicit inline mode loads context through
-    skills, not JSONL.
+    Detected by probing well-known config directories at the repo root (and
+    `code_root` when running in a linked worktree). Codex counts by default
+    through ``codex.dispatch_mode: auto`` (including the legacy ``sub-agent``
+    alias); explicit inline mode loads context through skills, not JSONL.
     """
-    for config_dir in _SUBAGENT_CONFIG_DIRS:
-        if (repo_root / config_dir).is_dir():
-            return True
-    if (repo_root / _CODEX_CONFIG_DIR).is_dir():
-        return get_codex_dispatch_mode(repo_root) == "auto"
+    probe_roots = [repo_root]
+    if code_root is not None and code_root != repo_root:
+        probe_roots.insert(0, code_root)
+
+    for probe in probe_roots:
+        for config_dir in _SUBAGENT_CONFIG_DIRS:
+            if (probe / config_dir).is_dir():
+                return True
+        if (probe / _CODEX_CONFIG_DIR).is_dir():
+            return get_codex_dispatch_mode(repo_root) == "auto"
     return False
 
 
@@ -362,13 +373,15 @@ def _resolve_task_base_branch(
     explicit_base_branch: str | None,
     repo_root: Path,
     current_branch: str,
+    *,
+    code_root: Path | None = None,
 ) -> tuple[str, bool]:
     """Resolve the PR target branch for a new task.
 
     Precedence:
         1. Explicit ``--base-branch`` CLI argument
         2. ``default_base_branch`` in ``.trellis/config.yaml``
-        3. ``origin/HEAD`` via ``resolve_default_branch``
+        3. ``origin/HEAD`` via ``resolve_default_branch`` (against ``code_root``)
         4. Checked-out ``current_branch`` fallback (returns ``fell_back=True``)
     """
     if isinstance(explicit_base_branch, str) and explicit_base_branch.strip():
@@ -378,7 +391,8 @@ def _resolve_task_base_branch(
     if configured_base_branch:
         return configured_base_branch, False
 
-    resolved_base_branch = resolve_default_branch(repo_root)
+    git_root = code_root if code_root is not None else repo_root
+    resolved_base_branch = resolve_default_branch(git_root)
     if resolved_base_branch:
         return resolved_base_branch, False
 
@@ -387,7 +401,9 @@ def _resolve_task_base_branch(
 
 def cmd_create(args: argparse.Namespace) -> int:
     """Create a new task."""
-    repo_root = get_repo_root()
+    roots = resolve_roots()
+    repo_root = roots.trellis_root
+    code_root = roots.code_root
 
     # Title and description are checked first, before ensure_tasks_dir and any
     # other write, so a rejected create leaves the tree untouched. Both are
@@ -606,11 +622,14 @@ def cmd_create(args: argparse.Namespace) -> int:
     # back to the checked-out branch when the default can't be resolved
     # (no remote configured, offline, etc.) — the pre-existing behavior.
     # --base-branch lets the caller override both when neither is correct.
-    _, branch_out, _ = run_git(["branch", "--show-current"], cwd=repo_root)
+    _, branch_out, _ = run_git(["branch", "--show-current"], cwd=code_root)
     current_branch = branch_out.strip() or "main"
     explicit_base_branch: str | None = getattr(args, "base_branch", None)
     base_branch, fell_back = _resolve_task_base_branch(
-        explicit_base_branch, repo_root, current_branch
+        explicit_base_branch,
+        repo_root,
+        current_branch,
+        code_root=code_root,
     )
     if fell_back:
         print(
@@ -624,11 +643,14 @@ def cmd_create(args: argparse.Namespace) -> int:
         )
 
     explicit_worktree: str | None = getattr(args, "worktree", None)
-    worktree_path = (
-        normalize_worktree_path(explicit_worktree, repo_root)
-        if isinstance(explicit_worktree, str) and explicit_worktree.strip()
-        else None
-    )
+    if isinstance(explicit_worktree, str) and explicit_worktree.strip():
+        worktree_path: str | None = normalize_worktree_path(
+            explicit_worktree, code_root
+        )
+    elif main_worktree_root(code_root) is not None:
+        worktree_path = str(code_root.resolve())
+    else:
+        worktree_path = None
 
     task_data = {
         "id": slug,
@@ -692,7 +714,7 @@ def cmd_create(args: argparse.Namespace) -> int:
     # (Kilo / Devin) skip this — they load specs via the
     # trellis-before-dev skill instead of JSONL.
     created_jsonl = False
-    if _has_subagent_platform(repo_root):
+    if _has_subagent_platform(repo_root, code_root=code_root):
         for jsonl_name in ("implement.jsonl", "check.jsonl"):
             jsonl_path = task_dir / jsonl_name
             if not jsonl_path.exists():
@@ -772,7 +794,13 @@ def cmd_create(args: argparse.Namespace) -> int:
                         rel_dir = str(task_dir)
                     try:
                         previous_task = active_task_conflict(task_dir, repo_root)
-                        active = None if previous_task else set_active_task(rel_dir, repo_root)
+                        active = (
+                            None
+                            if previous_task
+                            else set_active_task(
+                                rel_dir, repo_root, code_root=code_root
+                            )
+                        )
                     except Exception as exc:
                         print(
                             colored(f"Warning: session activation failed (pointer persistence: {exc})", Colors.YELLOW),
@@ -1300,6 +1328,8 @@ def _validate_branch_metadata(
     task_name: str,
     repo_root: Path,
     skip: bool,
+    *,
+    code_root: Path | None = None,
 ) -> bool:
     """Check branch metadata before the task leaves the active tree.
 
@@ -1316,11 +1346,12 @@ def _validate_branch_metadata(
     merge the feature branch is normally deleted, and refusing to archive then
     would be backwards.
     """
+    git_root = code_root if code_root is not None else repo_root
     branch = _task_branch_field(data, "branch")
     base_branch = _task_branch_field(data, "base_branch")
     task_py = f"python3 {DIR_WORKFLOW}/scripts/task.py"
 
-    if branch and not branch_exists_locally(branch, repo_root):
+    if branch and not branch_exists_locally(branch, git_root):
         print(
             colored(
                 f"Warning: recorded branch '{branch}' no longer exists locally "
@@ -1353,7 +1384,7 @@ def _validate_branch_metadata(
         )
         return False
 
-    if not branch and base_branch and has_git_remote(repo_root):
+    if not branch and base_branch and has_git_remote(git_root):
         print(
             colored(
                 f"Error: refusing to archive '{task_name}': no branch is recorded, "
@@ -1377,7 +1408,9 @@ def _validate_branch_metadata(
 
 def cmd_archive(args: argparse.Namespace) -> int:
     """Archive completed task."""
-    repo_root = get_repo_root()
+    roots = resolve_roots()
+    repo_root = roots.trellis_root
+    code_root = roots.code_root
     task_name = args.name
 
     if not task_name:
@@ -1470,6 +1503,7 @@ def cmd_archive(args: argparse.Namespace) -> int:
                 task_name,
                 repo_root,
                 skip_branch,
+                code_root=code_root,
             ):
                 print(
                     f"Not archived: {_repo_relative_path(task_dir, repo_root)} is unchanged.",
@@ -1592,7 +1626,11 @@ def cmd_archive(args: argparse.Namespace) -> int:
         # Auto-commit unless --no-commit
         if not getattr(args, "no_commit", False):
             if not _auto_commit_archive(
-                dir_name, repo_root, archive_dest, modified_children
+                dir_name,
+                repo_root,
+                archive_dest,
+                modified_children,
+                is_shared_main_trellis=roots.is_shared_main_trellis,
             ):
                 print(
                     colored(
@@ -1641,6 +1679,8 @@ def _auto_commit_archive(
     repo_root: Path,
     archived_task_dir: Path,
     modified_children: list[str] | None = None,
+    *,
+    is_shared_main_trellis: bool = False,
 ) -> bool:
     """Stage Trellis-owned task paths and commit after archive.
 
@@ -1661,6 +1701,22 @@ def _auto_commit_archive(
     if not get_session_auto_commit(repo_root):
         print(
             "[OK] session_auto_commit: false — skipping git stage/commit.",
+            file=sys.stderr,
+        )
+        return True
+
+    if is_shared_main_trellis:
+        shared_paths = safe_archive_paths_to_add(
+            repo_root,
+            task_name=task_name,
+            modified_children=modified_children,
+            archived_task_dir=archived_task_dir,
+        )
+        if shared_paths and paths_ignored_by_gitignore(shared_paths, repo_root):
+            print_gitignore_warning(shared_paths)
+            return True
+        print(
+            "[OK] Shared .trellis/ lives in main worktree; skipping git auto-commit from linked worktree.",
             file=sys.stderr,
         )
         return True
@@ -2080,7 +2136,9 @@ def normalize_worktree_path(raw: str, repo_root: Path) -> str:
 
 def cmd_set_worktree(args: argparse.Namespace) -> int:
     """Set or clear linked worktree path for task."""
-    repo_root = get_repo_root()
+    roots = resolve_roots()
+    repo_root = roots.trellis_root
+    code_root = roots.code_root
     target_dir = resolve_task_dir(args.dir, repo_root)
     if target_dir is None:
         return 1
@@ -2127,7 +2185,7 @@ def cmd_set_worktree(args: argparse.Namespace) -> int:
         return 0
 
     assert isinstance(raw_path, str)
-    normalized = normalize_worktree_path(raw_path, repo_root)
+    normalized = normalize_worktree_path(raw_path, code_root)
     data["worktree_path"] = normalized
 
     recorded_branch: str | None = None

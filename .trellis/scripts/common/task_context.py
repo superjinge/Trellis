@@ -26,10 +26,17 @@ import json
 from pathlib import Path
 
 from .config import get_context_injection_limits
-from .git import branch_exists_locally
+from .git import branch_exists_locally, main_worktree_root
 from .io import read_json
 from .log import Colors, colored
-from .paths import DIR_ARCHIVE, DIR_TASKS, DIR_WORKFLOW, FILE_TASK_JSON, get_repo_root
+from .paths import (
+    DIR_ARCHIVE,
+    DIR_TASKS,
+    DIR_WORKFLOW,
+    FILE_TASK_JSON,
+    get_repo_root,
+    resolve_roots,
+)
 from .task_utils import resolve_task_dir
 
 # Extensions that look like code rather than spec/research docs. Entries with
@@ -60,9 +67,65 @@ _CODE_FILE_EXTENSIONS = {
 # Command: add-context
 # =============================================================================
 
+def _validated_task_worktree_dir(
+    trellis_root: Path,
+    task_dir: Path | None,
+) -> Path | None:
+    """Return `task.json.worktree_path` only when it is a verified linked worktree of `trellis_root`."""
+    if task_dir is None:
+        return None
+    task_data = read_json(task_dir / FILE_TASK_JSON)
+    if not isinstance(task_data, dict):
+        return None
+    wt_raw = task_data.get("worktree_path")
+    if not isinstance(wt_raw, str) or not wt_raw.strip():
+        return None
+    wt_cand = Path(wt_raw.strip()).expanduser()
+    if not wt_cand.is_absolute():
+        wt_cand = trellis_root / wt_cand
+    if not wt_cand.is_dir():
+        return None
+    try:
+        main_root = main_worktree_root(wt_cand)
+        if main_root is not None and main_root.resolve() == trellis_root.resolve():
+            return wt_cand.resolve()
+    except OSError:
+        return None
+    return None
+
+
+def _resolve_product_or_trellis_path(
+    file_path: str,
+    trellis_root: Path,
+    code_root: Path,
+    task_dir: Path | None = None,
+) -> Path:
+    """Resolve `.trellis/...` paths under `trellis_root` and product paths under `code_root`."""
+    norm = file_path.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    if norm == DIR_WORKFLOW or norm.startswith(f"{DIR_WORKFLOW}/"):
+        return trellis_root / file_path
+
+    primary = code_root / file_path
+    if primary.exists():
+        return primary
+
+    if code_root == trellis_root:
+        wt_dir = _validated_task_worktree_dir(trellis_root, task_dir)
+        if wt_dir is not None:
+            wt_cand = wt_dir / file_path
+            if wt_cand.exists():
+                return wt_cand
+
+    return primary
+
+
 def cmd_add_context(args: argparse.Namespace) -> int:
     """Add entry to JSONL context file."""
-    repo_root = get_repo_root()
+    roots = resolve_roots()
+    repo_root = roots.trellis_root
+    code_root = roots.code_root
     target_dir = resolve_task_dir(args.dir, repo_root)
     if target_dir is None:
         return 1
@@ -89,7 +152,9 @@ def cmd_add_context(args: argparse.Namespace) -> int:
         jsonl_name = f"{jsonl_name}.jsonl"
 
     jsonl_file = target_dir / jsonl_name
-    full_path = repo_root / path
+    full_path = _resolve_product_or_trellis_path(
+        path, repo_root, code_root, target_dir
+    )
 
     entry_type = "file"
     if full_path.is_dir():
@@ -156,7 +221,9 @@ def curated_entry_count(jsonl_file: Path) -> int | None:
 
 def cmd_validate(args: argparse.Namespace) -> int:
     """Validate JSONL context files."""
-    repo_root = get_repo_root()
+    roots = resolve_roots()
+    repo_root = roots.trellis_root
+    code_root = roots.code_root
     target_dir = resolve_task_dir(args.dir, repo_root)
 
     if target_dir is None or not target_dir.is_dir():
@@ -173,7 +240,7 @@ def cmd_validate(args: argparse.Namespace) -> int:
     if task_json_path.is_file():
         task_data = read_json(task_json_path)
         stored_branch = task_data.get("branch") if task_data else None
-        if stored_branch and not branch_exists_locally(stored_branch, repo_root):
+        if stored_branch and not branch_exists_locally(stored_branch, code_root):
             print(
                 colored(
                     f"Warning: recorded branch '{stored_branch}' no longer exists locally "
@@ -186,7 +253,9 @@ def cmd_validate(args: argparse.Namespace) -> int:
     total_errors = 0
     for jsonl_name in ["implement.jsonl", "check.jsonl"]:
         jsonl_file = target_dir / jsonl_name
-        errors = _validate_jsonl(jsonl_file, repo_root, target_dir)
+        errors = _validate_jsonl(
+            jsonl_file, repo_root, target_dir, code_root=code_root
+        )
         total_errors += errors
 
     print()
@@ -215,14 +284,21 @@ def _is_exempt_from_code_file_warning(file_path: str, task_rel: str) -> bool:
 
 
 def _resolve_context_entry_path(
-    file_path: str, repo_root: Path, task_dir: Path | None
+    file_path: str,
+    repo_root: Path,
+    task_dir: Path | None,
+    *,
+    code_root: Path | None = None,
 ) -> Path | None:
     """Resolve a JSONL entry, binding archived self-references to the archive copy.
 
     Exact historical self-references are remapped only for archived tasks.
     ``None`` means the remapped path traversed or resolved outside that archive.
     """
-    repo_path = repo_root / file_path
+    effective_code_root = code_root if code_root is not None else repo_root
+    repo_path = _resolve_product_or_trellis_path(
+        file_path, repo_root, effective_code_root, task_dir
+    )
     if task_dir is None:
         return repo_path
 
@@ -267,7 +343,13 @@ def _resolve_context_entry_path(
     return resolved_path
 
 
-def _validate_jsonl(jsonl_file: Path, repo_root: Path, task_dir: Path | None = None) -> int:
+def _validate_jsonl(
+    jsonl_file: Path,
+    repo_root: Path,
+    task_dir: Path | None = None,
+    *,
+    code_root: Path | None = None,
+) -> int:
     """Validate a single JSONL file.
 
     ``{"_example": ...}`` placeholder rows written by older Trellis versions
@@ -346,7 +428,9 @@ def _validate_jsonl(jsonl_file: Path, repo_root: Path, task_dir: Path | None = N
             continue
 
         real_entries += 1
-        full_path = _resolve_context_entry_path(file_path, repo_root, task_dir)
+        full_path = _resolve_context_entry_path(
+            file_path, repo_root, task_dir, code_root=code_root
+        )
         if entry_type == "directory":
             if full_path is None or not full_path.is_dir():
                 print(f"  {colored(f'{file_name}:{line_num}: Directory not found: {file_path}', Colors.RED)}")

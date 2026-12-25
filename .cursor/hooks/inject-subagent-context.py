@@ -29,7 +29,9 @@ warnings.filterwarnings("ignore")
 import json
 import os
 import queue
+import re
 import shlex
+import subprocess
 import sys
 import threading
 from pathlib import Path
@@ -41,7 +43,7 @@ if callable(_stdin_reconfigure):
     try:
         _stdin_reconfigure(encoding="utf-8", errors="replace")
     except (OSError, ValueError):
-        pass
+        pass  # Non-fatal stdio encoding reconfiguration.
 
 # IMPORTANT: Force stdout to use UTF-8 on Windows
 # This fixes UnicodeEncodeError when outputting non-ASCII characters
@@ -75,23 +77,248 @@ AGENTS_REQUIRE_TASK = (AGENT_IMPLEMENT, AGENT_CHECK)
 AGENTS_ALL = (AGENT_IMPLEMENT, AGENT_CHECK, AGENT_RESEARCH)
 
 
+def _is_usable_trellis_dir(cur: Path) -> bool:
+    trellis_dir = cur / DIR_WORKFLOW
+    if not trellis_dir.is_dir():
+        return False
+    if (cur / ".git").is_file():
+        try:
+            return any(trellis_dir.iterdir())
+        except OSError:
+            return False
+    return True
+
+
+def _probe_linked_main_worktree(cur: Path) -> Path | None:
+    try:
+        res_list = subprocess.run(
+            ["git", "-c", "i18n.logOutputEncoding=UTF-8", "worktree", "list", "--porcelain"],
+            cwd=str(cur),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=2,
+        )
+        res_top = subprocess.run(
+            ["git", "-c", "i18n.logOutputEncoding=UTF-8", "rev-parse", "--show-toplevel"],
+            cwd=str(cur),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=2,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if res_list.returncode != 0 or res_top.returncode != 0:
+        return None
+    lines = res_list.stdout.splitlines()
+    if not lines or not lines[0].startswith("worktree "):
+        return None
+    for line in lines[1:]:
+        if not line.strip():
+            break
+        if line.strip() == "bare":
+            return None
+    try:
+        main_root = Path(lines[0][len("worktree ") :].strip()).resolve()
+        current_root = Path(res_top.stdout.strip()).resolve()
+    except (OSError, ValueError):
+        return None
+    if main_root == current_root:
+        return None
+    return main_root
+
+
+def _current_git_branch(repo_dir: Path) -> str | None:
+    try:
+        res = subprocess.run(
+            ["git", "-c", "i18n.logOutputEncoding=UTF-8", "branch", "--show-current"],
+            cwd=str(repo_dir),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=2,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if res.returncode != 0:
+        return None
+    return res.stdout.strip() or None
+
+
+def _decode_file_uri_or_local_path(raw: str, base_dir: Path) -> Path | None:
+    val = raw.strip()
+    if not val:
+        return None
+    if val.startswith("file://"):
+        from urllib.parse import unquote, urlparse
+
+        parsed = urlparse(val)
+        decoded = unquote(parsed.path or "")
+        if sys.platform.startswith("win") and re.match(r"^/[A-Za-z]:/", decoded):
+            decoded = decoded[1:]
+        return Path(decoded) if decoded else None
+    if "://" in val or re.match(r"^[^/\\]+@[^/\\]+:", val):
+        return None
+    p = Path(val)
+    return p if p.is_absolute() else (base_dir / p)
+
+
+def _probe_local_clone_origin(cur: Path) -> Path | None:
+    git_dir = cur / ".git"
+    if not git_dir.is_dir():
+        return None
+    origin_candidates: list[Path] = []
+    alt_file = git_dir / "objects" / "info" / "alternates"
+    if alt_file.is_file():
+        try:
+            for raw_line in alt_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                alt_path = Path(line)
+                if not alt_path.is_absolute():
+                    alt_path = git_dir / "objects" / alt_path
+                try:
+                    alt_resolved = alt_path.resolve()
+                except OSError:
+                    continue
+                if alt_resolved.name == "objects" and alt_resolved.parent.name == ".git":
+                    origin_candidates.append(alt_resolved.parent.parent)
+                elif alt_resolved.is_dir():
+                    origin_candidates.append(alt_resolved)
+        except OSError:
+            pass  # Optional alternates probe; continue to config remote origin.
+
+    cfg_file = git_dir / "config"
+    if cfg_file.is_file():
+        try:
+            in_origin = False
+            for raw_line in cfg_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                stripped = raw_line.strip()
+                if stripped.startswith("[") and stripped.endswith("]"):
+                    in_origin = stripped.lower() == '[remote "origin"]'
+                    continue
+                if in_origin and "=" in stripped:
+                    k, v = stripped.split("=", 1)
+                    if k.strip().lower() == "url":
+                        raw_url = v.strip().strip("\"'")
+                        local_p = _decode_file_uri_or_local_path(raw_url, cur)
+                        if local_p is not None:
+                            if local_p.name == ".git":
+                                local_p = local_p.parent
+                            origin_candidates.append(local_p)
+        except OSError:
+            pass  # Optional git config probe; fail open if unreadable.
+
+    for cand in origin_candidates:
+        try:
+            if not cand.is_dir():
+                continue
+        except OSError:
+            continue
+        walked = _walk_trellis_roots(cand, allow_clone_probe=False)
+        if walked is not None:
+            return walked[1]
+    return None
+
+
+def _walk_trellis_roots(
+    start: Path,
+    *,
+    allow_clone_probe: bool = True,
+) -> tuple[Path, Path, bool] | None:
+    try:
+        cur = start.resolve()
+    except OSError:
+        return None
+    while True:
+        if _is_usable_trellis_dir(cur):
+            return (cur, cur, True)
+        if (cur / ".git").is_file():
+            main_root = _probe_linked_main_worktree(cur)
+            if main_root is not None and (main_root / DIR_WORKFLOW).is_dir():
+                return (cur, main_root, False)
+        if allow_clone_probe and (cur / ".git").is_dir():
+            origin_trellis = _probe_local_clone_origin(cur)
+            if origin_trellis is not None:
+                return (cur, origin_trellis, False)
+        if cur == cur.parent:
+            return None
+        cur = cur.parent
+
+
+def _normalize_code_root(start: Path) -> Path:
+    try:
+        cur = start.resolve()
+    except OSError:
+        return start
+    base = cur
+    while True:
+        if _is_usable_trellis_dir(cur) or (cur / ".git").exists():
+            return cur
+        if cur == cur.parent:
+            return base
+        cur = cur.parent
+
+
+def _installed_hook_repo_candidate(argv0: str | Path | None = None) -> Path | None:
+    raw = Path(argv0 or sys.argv[0])
+    paths: list[Path] = [Path(os.path.abspath(str(raw)))]
+    try:
+        resolved = raw.resolve()
+        if resolved not in paths:
+            paths.append(resolved)
+    except OSError:
+        pass  # Ignore unresolvable argv0; lexical path still checked.
+    for candidate in paths:
+        parents = candidate.parents
+        if len(parents) >= 3 and parents[0].name == "hooks":
+            plat_dir = parents[1].name
+            if plat_dir == "copilot" and len(parents) >= 4 and parents[2].name == ".github":
+                return parents[3]
+            if plat_dir.startswith(".") and plat_dir not in (".", ".."):
+                return parents[2]
+    return None
+
+
 def find_repo_root(start_path: str) -> str | None:
     """
     Find the nearest Trellis workspace from start_path upwards.
 
     Git repositories may be nested inside a workspace with no root .git.
     Match common.paths.get_repo_root by looking for a .trellis directory,
-    including a directory symlink.
+    including a directory symlink or linked git worktree main checkout.
 
     Returns:
         Workspace root path, or None if not found
     """
-    current = Path(start_path).resolve()
-    while current != current.parent:
-        if (current / DIR_WORKFLOW).is_dir():
-            return str(current)
-        current = current.parent
-    return None
+    found = _walk_trellis_roots(Path(start_path))
+    return str(found[1]) if found is not None else None
+
+
+def _has_gemini_config_parts(parts: tuple[str, ...]) -> bool:
+    for idx in range(len(parts) - 1):
+        if parts[idx] == ".gemini" and parts[idx + 1] == "config":
+            return True
+    return False
+
+
+def _is_antigravity_script_path(argv0: str | Path | None = None) -> bool:
+    raw = Path(argv0 or sys.argv[0])
+    candidates = [raw]
+    try:
+        candidates.append(raw.resolve())
+    except OSError:
+        pass  # Unresolvable argv0; inspect lexical path components only.
+    for candidate in candidates:
+        parts = candidate.parts
+        if ".agents" in parts or ".agent" in parts or _has_gemini_config_parts(parts):
+            return True
+    return False
 
 
 def _is_antigravity_payload(input_data: dict) -> bool:
@@ -135,9 +362,9 @@ def _detect_platform(input_data: dict) -> str | None:
     for env_name, platform in env_map.items():
         if os.environ.get(env_name):
             return platform
-    script_parts = set(Path(sys.argv[0]).parts)
-    if ".agents" in script_parts or ".agent" in script_parts:
+    if _is_antigravity_script_path():
         return "antigravity"
+    script_parts = set(Path(sys.argv[0]).parts)
     if ".claude" in script_parts:
         return "claude"
     if ".cursor" in script_parts:
@@ -363,21 +590,47 @@ def _budgeted_block(
     return block
 
 
+def _strip_leading_dot_slash(raw_path: str) -> str:
+    norm = raw_path.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm
+
+
+def _is_trellis_relative_path(raw_path: str) -> bool:
+    norm = _strip_leading_dot_slash(raw_path)
+    return norm == DIR_WORKFLOW or norm.startswith(f"{DIR_WORKFLOW}/")
+
+
+def _format_display_path(
+    raw_path: str,
+    *,
+    trellis_display_root: str | None = None,
+) -> str:
+    if trellis_display_root and _is_trellis_relative_path(raw_path):
+        norm = _strip_leading_dot_slash(raw_path)
+        return f"{trellis_display_root}/{norm}"
+    return raw_path
+
+
 def _materialize_file(
     base_path: str,
     file_path: str,
     reason: str,
     limits: dict[str, int],
     budget: _Budget,
+    *,
+    display_path: str | None = None,
 ) -> str | None:
     """Read a JSONL-referenced file, apply the per-file cap, then budget it."""
     data = _read_file_bytes(base_path, file_path)
     if data is None:
         return None
 
+    shown_path = display_path or file_path
     size = len(data)
     if _is_binary_content(data):
-        notice = _binary_notice(file_path, size, reason)
+        notice = _binary_notice(shown_path, size, reason)
         budget.add(len(notice.encode("utf-8")))
         return notice
 
@@ -385,9 +638,9 @@ def _materialize_file(
     truncated_bytes = truncate_utf8(data, cap)
     content = truncated_bytes.decode("utf-8", errors="replace")
     if len(truncated_bytes) < size:
-        content += _truncate_notice(file_path, cap)
+        content += _truncate_notice(shown_path, cap)
 
-    return _budgeted_block(budget, file_path, file_path, content, reason, size)
+    return _budgeted_block(budget, shown_path, shown_path, content, reason, size)
 
 
 def _materialize_directory(
@@ -397,6 +650,8 @@ def _materialize_directory(
     limits: dict[str, int],
     budget: _Budget,
     max_files: int = 20,
+    *,
+    trellis_display_root: str | None = None,
 ) -> list[str]:
     """Read all .md files in a directory, applying the same per-file and
     total caps as a single-file JSONL entry."""
@@ -413,11 +668,22 @@ def _materialize_directory(
         )
         for filename in md_files[:max_files]:
             relative_path = os.path.join(dir_path, filename)
-            block = _materialize_file(base_path, relative_path, reason, limits, budget)
+            shown = _format_display_path(
+                relative_path,
+                trellis_display_root=trellis_display_root,
+            )
+            block = _materialize_file(
+                base_path,
+                relative_path,
+                reason,
+                limits,
+                budget,
+                display_path=shown,
+            )
             if block:
                 blocks.append(block)
     except Exception:
-        pass
+        pass  # Best-effort directory materialization; skip unreadable entries.
 
     return blocks
 
@@ -475,7 +741,7 @@ def read_jsonl_entries(base_path: str, jsonl_path: str) -> list[dict]:
                 except json.JSONDecodeError:
                     continue
     except Exception:
-        pass
+        pass  # Best-effort JSONL parsing; skip unreadable manifest.
 
     if not saw_real_entry:
         print(
@@ -489,21 +755,53 @@ def read_jsonl_entries(base_path: str, jsonl_path: str) -> list[dict]:
 
 
 def _materialize_jsonl_entries(
-    base_path: str, jsonl_path: str, limits: dict[str, int], budget: _Budget
+    base_path: str,
+    jsonl_path: str,
+    limits: dict[str, int],
+    budget: _Budget,
+    *,
+    code_root: str | None = None,
+    trellis_display_root: str | None = None,
 ) -> list[str]:
     """Materialize every entry in a jsonl context file into context blocks,
-    applying per-file and total budget caps."""
+    applying per-file and total budget caps.
+
+    `.trellis/...` entries resolve from `base_path` (`trellis_root`), while
+    product files resolve from `code_root` when distinct (falling back to
+    `base_path`).
+    """
+    product_base = code_root or base_path
     blocks: list[str] = []
     for entry in read_jsonl_entries(base_path, jsonl_path):
+        raw_file = entry["file"]
+        is_trellis_entry = _is_trellis_relative_path(raw_file)
+        entry_base = base_path
+        if not is_trellis_entry and product_base != base_path:
+            if os.path.exists(os.path.join(product_base, raw_file)):
+                entry_base = product_base
+        shown = _format_display_path(
+            raw_file,
+            trellis_display_root=trellis_display_root,
+        )
         if entry["type"] == "directory":
             blocks.extend(
                 _materialize_directory(
-                    base_path, entry["file"], entry["reason"], limits, budget
+                    entry_base,
+                    raw_file,
+                    entry["reason"],
+                    limits,
+                    budget,
+                    trellis_display_root=trellis_display_root,
                 )
             )
         else:
             block = _materialize_file(
-                base_path, entry["file"], entry["reason"], limits, budget
+                entry_base,
+                raw_file,
+                entry["reason"],
+                limits,
+                budget,
+                display_path=shown,
             )
             if block:
                 blocks.append(block)
@@ -516,22 +814,41 @@ def get_agent_context(
     agent_type: str,
     limits: dict[str, int],
     budget: _Budget,
+    *,
+    code_root: str | None = None,
+    trellis_display_root: str | None = None,
 ) -> str:
     """
     Get context from {agent_type}.jsonl for the specified agent.
     Only reads implement.jsonl or check.jsonl (the two JSONL files the task system creates).
     """
     agent_jsonl = f"{task_dir}/{agent_type}.jsonl"
-    blocks = _materialize_jsonl_entries(repo_root, agent_jsonl, limits, budget)
+    blocks = _materialize_jsonl_entries(
+        repo_root,
+        agent_jsonl,
+        limits,
+        budget,
+        code_root=code_root,
+        trellis_display_root=trellis_display_root,
+    )
     if not blocks:
         # Zero curated context reaches the model silently otherwise — the
         # stderr WARN above never enters any session (#573). Put the fact in
         # the prompt itself so the sub-agent compensates instead of assuming
         # the spec context was complete.
+        shown_jsonl = _format_display_path(
+            agent_jsonl,
+            trellis_display_root=trellis_display_root,
+        )
+        spec_hint = (
+            f"{trellis_display_root}/.trellis/spec/"
+            if trellis_display_root
+            else ".trellis/spec/"
+        )
         return (
-            f"[Trellis] {agent_jsonl} has no curated entries, so no spec/research "
-            "context was injected. Before working, read the guidelines relevant "
-            "to the code you will touch under .trellis/spec/, and treat the task "
+            f"[Trellis] {shown_jsonl} has no curated entries, so no spec/research "
+            f"context was injected. Before working, read the guidelines relevant "
+            f"to the code you will touch under {spec_hint}, and treat the task "
             "artifacts below as the only prepared context."
         )
     return "\n\n".join(blocks)
@@ -544,6 +861,8 @@ def _materialize_artifact(
     reason: str,
     limits: dict[str, int],
     budget: _Budget,
+    *,
+    trellis_display_root: str | None = None,
 ) -> str | None:
     """Read a task artifact (prd/design/implement.md), apply the per-artifact
     cap, then budget it."""
@@ -551,14 +870,23 @@ def _materialize_artifact(
     if data is None:
         return None
 
+    shown_path = _format_display_path(
+        file_path,
+        trellis_display_root=trellis_display_root,
+    )
+    shown_header = (
+        header_label.replace(file_path, shown_path, 1)
+        if shown_path != file_path
+        else header_label
+    )
     size = len(data)
     cap = limits["max_artifact_bytes"]
     truncated_bytes = truncate_utf8(data, cap)
     content = truncated_bytes.decode("utf-8", errors="replace")
     if len(truncated_bytes) < size:
-        content += _truncate_notice(file_path, cap)
+        content += _truncate_notice(shown_path, cap)
 
-    return _budgeted_block(budget, header_label, file_path, content, reason, size)
+    return _budgeted_block(budget, shown_header, shown_path, content, reason, size)
 
 
 def _read_task_worktree_info(
@@ -604,7 +932,156 @@ def _build_worktree_context_block(
     return "\n".join(lines)
 
 
-def get_implement_context(repo_root: str, task_dir: str) -> str:
+def _build_isolated_workspace_context_block(
+    workspace_mode: str,
+    trellis_root_real: str,
+    task_dir: str,
+) -> str:
+    norm_task = _strip_leading_dot_slash(task_dir)
+    return "\n".join(
+        [
+            f"=== Isolated Workspace Mode ({workspace_mode}) ===",
+            f"Active task: {trellis_root_real}/{norm_task}",
+            f"Main Trellis root: {trellis_root_real}/.trellis",
+            "Perform code edits, `git diff`, lint, and tests inside your current isolated workspace (`cwd`).",
+            f"Read any un-inlined `.trellis/` files via `{trellis_root_real}/.trellis/...`.",
+            "Before finishing, create a local `git commit` on your isolated workspace branch and report the branch name + commit SHA (never run `git push`, `git merge`, or `git -C` against the main checkout).",
+        ]
+    )
+
+
+def _resolve_effective_product_root(
+    trellis_root: str,
+    code_root: str | None,
+    wt_path: str | None,
+    *,
+    isolated_workspace: bool = False,
+) -> str:
+    trellis_p = Path(trellis_root)
+    if code_root:
+        code_p = Path(code_root)
+        try:
+            if code_p.resolve() != trellis_p.resolve():
+                return str(code_p)
+        except OSError:
+            pass  # Fall back to trellis_root when code_root cannot be resolved.
+    if not isolated_workspace and wt_path:
+        wt_p = Path(wt_path)
+        try:
+            if wt_p.is_dir() and (wt_p / ".git").is_file():
+                linked_main = _probe_linked_main_worktree(wt_p)
+                if linked_main is not None and linked_main == trellis_p.resolve():
+                    return str(wt_p.resolve())
+        except OSError:
+            pass  # Reject unverified worktree_path values for file materialization.
+    return trellis_root
+
+
+def _resolve_trellis_display_root(
+    repo_root: str,
+    *,
+    has_local_trellis_path: bool = True,
+    workspace_mode: str = "inherit",
+) -> str | None:
+    if workspace_mode in ("share", "branch") or not has_local_trellis_path:
+        return Path(os.path.realpath(repo_root)).as_posix()
+    return None
+
+
+def _build_role_context_blocks(
+    repo_root: str,
+    task_dir: str,
+    role: str,
+    *,
+    code_root: str | None = None,
+    has_local_trellis_path: bool = True,
+    workspace_mode: str = "inherit",
+) -> str:
+    limits = _get_limits(repo_root)
+    budget = _Budget(limits["max_total_bytes"])
+    context_parts: list[str] = []
+
+    is_isolated = workspace_mode in ("share", "branch")
+    trellis_display_root = _resolve_trellis_display_root(
+        repo_root,
+        has_local_trellis_path=has_local_trellis_path,
+        workspace_mode=workspace_mode,
+    )
+    wt_path, wt_branch = _read_task_worktree_info(repo_root, task_dir)
+    if is_isolated:
+        assert trellis_display_root is not None
+        iso_block = _build_isolated_workspace_context_block(
+            workspace_mode,
+            trellis_display_root,
+            task_dir,
+        )
+        budget.add(len(iso_block.encode("utf-8")))
+        context_parts.append(iso_block)
+    else:
+        effective_wt_path = wt_path
+        effective_wt_branch = wt_branch
+        if not effective_wt_path and code_root:
+            try:
+                if Path(code_root).resolve() != Path(repo_root).resolve():
+                    effective_wt_path = str(Path(code_root).resolve())
+                    effective_wt_branch = _current_git_branch(Path(code_root))
+            except OSError:
+                pass  # Keep Target Worktree omitted if code_root fails to resolve.
+        wt_block = _build_worktree_context_block(
+            effective_wt_path, effective_wt_branch
+        )
+        if wt_block:
+            budget.add(len(wt_block.encode("utf-8")))
+            context_parts.append(wt_block)
+
+    effective_product_root = _resolve_effective_product_root(
+        repo_root,
+        code_root,
+        wt_path,
+        isolated_workspace=is_isolated,
+    )
+
+    base_context = get_agent_context(
+        repo_root,
+        task_dir,
+        role,
+        limits,
+        budget,
+        code_root=effective_product_root,
+        trellis_display_root=trellis_display_root,
+    )
+    if base_context:
+        context_parts.append(base_context)
+
+    for filename, label, reason in (
+        ("prd.md", "Requirements", "Requirements document"),
+        ("design.md", "Technical Design", "Technical design document"),
+        ("implement.md", "Execution Plan", "Execution plan document"),
+    ):
+        rel_art = f"{task_dir}/{filename}"
+        art_block = _materialize_artifact(
+            repo_root,
+            rel_art,
+            f"{rel_art} ({label})",
+            reason,
+            limits,
+            budget,
+            trellis_display_root=trellis_display_root,
+        )
+        if art_block:
+            context_parts.append(art_block)
+
+    return "\n\n".join(context_parts)
+
+
+def get_implement_context(
+    repo_root: str,
+    task_dir: str,
+    *,
+    code_root: str | None = None,
+    has_local_trellis_path: bool = True,
+    workspace_mode: str = "inherit",
+) -> str:
     """
     Complete context for Implement Agent
 
@@ -614,125 +1091,77 @@ def get_implement_context(repo_root: str, task_dir: str) -> str:
     3. design.md if present (technical design)
     4. implement.md if present (execution plan)
     """
-    limits = _get_limits(repo_root)
-    budget = _Budget(limits["max_total_bytes"])
-    context_parts = []
-
-    wt_path, wt_branch = _read_task_worktree_info(repo_root, task_dir)
-    wt_block = _build_worktree_context_block(wt_path, wt_branch)
-    if wt_block:
-        budget.add(len(wt_block.encode("utf-8")))
-        context_parts.append(wt_block)
-
-    # 1. Read implement.jsonl
-    base_context = get_agent_context(repo_root, task_dir, "implement", limits, budget)
-    if base_context:
-        context_parts.append(base_context)
-
-    # 2. Requirements document
-    prd_block = _materialize_artifact(
+    return _build_role_context_blocks(
         repo_root,
-        f"{task_dir}/prd.md",
-        f"{task_dir}/prd.md (Requirements)",
-        "Requirements document",
-        limits,
-        budget,
+        task_dir,
+        "implement",
+        code_root=code_root,
+        has_local_trellis_path=has_local_trellis_path,
+        workspace_mode=workspace_mode,
     )
-    if prd_block:
-        context_parts.append(prd_block)
-
-    # 3. Technical design for complex tasks
-    design_block = _materialize_artifact(
-        repo_root,
-        f"{task_dir}/design.md",
-        f"{task_dir}/design.md (Technical Design)",
-        "Technical design document",
-        limits,
-        budget,
-    )
-    if design_block:
-        context_parts.append(design_block)
-
-    # 4. Execution plan for complex tasks
-    implement_plan_block = _materialize_artifact(
-        repo_root,
-        f"{task_dir}/implement.md",
-        f"{task_dir}/implement.md (Execution Plan)",
-        "Execution plan document",
-        limits,
-        budget,
-    )
-    if implement_plan_block:
-        context_parts.append(implement_plan_block)
-
-    return "\n\n".join(context_parts)
 
 
-def get_check_context(repo_root: str, task_dir: str) -> str:
+def get_check_context(
+    repo_root: str,
+    task_dir: str,
+    *,
+    code_root: str | None = None,
+    has_local_trellis_path: bool = True,
+    workspace_mode: str = "inherit",
+) -> str:
     """
     Context for Check Agent: check.jsonl + task artifacts.
     """
-    limits = _get_limits(repo_root)
-    budget = _Budget(limits["max_total_bytes"])
-    context_parts = []
-
-    wt_path, wt_branch = _read_task_worktree_info(repo_root, task_dir)
-    wt_block = _build_worktree_context_block(wt_path, wt_branch)
-    if wt_block:
-        budget.add(len(wt_block.encode("utf-8")))
-        context_parts.append(wt_block)
-
-    base_context = get_agent_context(repo_root, task_dir, "check", limits, budget)
-    if base_context:
-        context_parts.append(base_context)
-
-    prd_block = _materialize_artifact(
+    return _build_role_context_blocks(
         repo_root,
-        f"{task_dir}/prd.md",
-        f"{task_dir}/prd.md (Requirements)",
-        "Requirements document",
-        limits,
-        budget,
+        task_dir,
+        "check",
+        code_root=code_root,
+        has_local_trellis_path=has_local_trellis_path,
+        workspace_mode=workspace_mode,
     )
-    if prd_block:
-        context_parts.append(prd_block)
-
-    design_block = _materialize_artifact(
-        repo_root,
-        f"{task_dir}/design.md",
-        f"{task_dir}/design.md (Technical Design)",
-        "Technical design document",
-        limits,
-        budget,
-    )
-    if design_block:
-        context_parts.append(design_block)
-
-    implement_plan_block = _materialize_artifact(
-        repo_root,
-        f"{task_dir}/implement.md",
-        f"{task_dir}/implement.md (Execution Plan)",
-        "Execution plan document",
-        limits,
-        budget,
-    )
-    if implement_plan_block:
-        context_parts.append(implement_plan_block)
-
-    return "\n\n".join(context_parts)
 
 
-def get_finish_context(repo_root: str, task_dir: str) -> str:
+def get_finish_context(
+    repo_root: str,
+    task_dir: str,
+    *,
+    code_root: str | None = None,
+    has_local_trellis_path: bool = True,
+    workspace_mode: str = "inherit",
+) -> str:
     """
     Context for Finish phase: reuses check.jsonl + prd.md
     (Finish is a final check, same context source.)
     """
-    return get_check_context(repo_root, task_dir)
+    return get_check_context(
+        repo_root,
+        task_dir,
+        code_root=code_root,
+        has_local_trellis_path=has_local_trellis_path,
+        workspace_mode=workspace_mode,
+    )
 
 
 
-def build_implement_prompt(original_prompt: str, context: str) -> str:
+def _git_constraint_line(workspace_mode: str = "inherit") -> str:
+    if workspace_mode in ("share", "branch"):
+        return (
+            f'- Local-branch `git commit` **is allowed** inside this isolated `Workspace: "{workspace_mode}"` '
+            "checkout (commit locally on your isolated branch and report branch + commit SHA before finishing); "
+            "do **not** execute `git push`, `git merge`, `git -C <main-repo> commit`, or `task.py create/start/finish/archive`"
+        )
+    return "- Do **not** execute `git commit`, `git push`, `git merge`, or `task.py create/start/finish/archive`"
+
+
+def build_implement_prompt(
+    original_prompt: str,
+    context: str,
+    *,
+    workspace_mode: str = "inherit",
+) -> str:
     """Build complete prompt for Implement."""
+    git_rule = _git_constraint_line(workspace_mode)
     return f"""<!-- trellis-hook-injected -->
 # Implement Agent Task
 
@@ -761,13 +1190,19 @@ Curated specs and task artifacts (`prd.md`, `design.md`, `implement.md`) are alr
 
 ## Important Constraints
 
-- Do **not** execute `git commit`, `git push`, `git merge`, or `task.py create/start/finish/archive`
+{git_rule}
 - Do **not** re-read hook-injected specs/artifacts or call `get_context.py`
 - Report list of modified/created files and verification results when done"""
 
 
-def build_check_prompt(original_prompt: str, context: str) -> str:
+def build_check_prompt(
+    original_prompt: str,
+    context: str,
+    *,
+    workspace_mode: str = "inherit",
+) -> str:
     """Build complete prompt for Check."""
+    git_rule = _git_constraint_line(workspace_mode)
     return f"""<!-- trellis-hook-injected -->
 # Check Agent Task
 
@@ -808,12 +1243,18 @@ Curated check specs, dev specs, and task artifacts are already injected below. D
 ## Important Constraints
 
 - Do **not** edit `.trellis/spec/` directly during check — report durable spec-update candidates back to the main session instead
-- Do **not** execute `git commit`, `git push`, `git merge`, or `task.py create/start/finish/archive`
+{git_rule}
 - Pay special attention to impact radius analysis across callers and shared contracts"""
 
 
-def build_finish_prompt(original_prompt: str, context: str) -> str:
+def build_finish_prompt(
+    original_prompt: str,
+    context: str,
+    *,
+    workspace_mode: str = "inherit",
+) -> str:
     """Build complete prompt for Finish (final check before PR)."""
+    git_rule = _git_constraint_line(workspace_mode)
     return f"""<!-- trellis-hook-injected -->
 # Finish Agent Task
 
@@ -847,13 +1288,18 @@ Curated finish specs and task artifacts are already injected below. Do **not** r
 ## Important Constraints
 
 - Do **not** edit `.trellis/spec/` directly during check — report durable spec-update candidates back to the main session instead
-- Do **not** execute `git commit`, `git push`, `git merge`, or `task.py create/start/finish/archive`
+{git_rule}
 - Verify all acceptance criteria in `prd.md` and constraints in `design.md`/`implement.md` when present"""
 
 
 
 def get_research_context(
-    repo_root: str, task_dir: str | None, *, platform: str | None = None
+    repo_root: str,
+    task_dir: str | None,
+    *,
+    platform: str | None = None,
+    has_local_trellis_path: bool = True,
+    workspace_mode: str = "inherit",
 ) -> str:
     """
     Context for Research Agent — project structure overview for spec directories.
@@ -863,9 +1309,23 @@ def get_research_context(
     """
     _ = task_dir
     context_parts = []
+    trellis_display_root = _resolve_trellis_display_root(
+        repo_root,
+        has_local_trellis_path=has_local_trellis_path,
+        workspace_mode=workspace_mode,
+    )
 
     # 1. Project structure overview (dynamically discover spec directories)
-    spec_path = f"{DIR_WORKFLOW}/{DIR_SPEC}"
+    spec_path = (
+        f"{trellis_display_root}/{DIR_WORKFLOW}/{DIR_SPEC}"
+        if trellis_display_root
+        else f"{DIR_WORKFLOW}/{DIR_SPEC}"
+    )
+    scripts_prefix = (
+        f"{trellis_display_root}/{DIR_WORKFLOW}/scripts"
+        if trellis_display_root
+        else f"./{DIR_WORKFLOW}/scripts"
+    )
     spec_root = Path(repo_root) / DIR_WORKFLOW / DIR_SPEC
 
     # Build spec tree dynamically
@@ -900,7 +1360,7 @@ def get_research_context(
 {spec_tree}
 ```
 
-To get structured package info, run: `python3 ./{DIR_WORKFLOW}/scripts/get_context.py --mode packages`
+To get structured package info, run: `python3 {scripts_prefix}/get_context.py --mode packages`
 
 ## Search Tips
 
@@ -916,10 +1376,16 @@ def build_research_prompt(
     context: str,
     task_dir: str | None = None,
     platform: str | None = None,
+    *,
+    trellis_display_root: str | None = None,
 ) -> str:
     """Build the research prompt with task-scoped output instructions."""
     if task_dir:
-        research_dir = f"{task_dir}/research"
+        shown_task_dir = _format_display_path(
+            task_dir,
+            trellis_display_root=trellis_display_root,
+        )
+        research_dir = f"{shown_task_dir}/research"
         write_scope = f"""**Allowed writes**: Create `{research_dir}/` if needed and write
 one markdown file per topic under `{research_dir}/*.md`.
 **Forbidden writes**: Any file outside `{research_dir}/`, including code,
@@ -928,7 +1394,12 @@ specs, platform configuration, and other task directories. Do not run git operat
 Reply with only the written paths and a one-line summary per file, plus critical caveats.
 Do not paste the full research content into the reply."""
     else:
-        write_scope = """**No active task directory**: Run `.trellis/scripts/task.py current --source`
+        task_py_cmd = (
+            f"{trellis_display_root}/.trellis/scripts/task.py current --source"
+            if trellis_display_root
+            else ".trellis/scripts/task.py current --source"
+        )
+        write_scope = f"""**No active task directory**: Run `{task_py_cmd}`
 with the platform's Python command to resolve the task. If no task is active, ask the user where to write output.
 Do not guess a destination or write files until the output directory is resolved.
 Once resolved, write only topic markdown under that task's `research/` directory;
@@ -1069,15 +1540,19 @@ def _handle_codex_subagent_start(input_data: dict) -> None:
 
     # Payload cwd first, then our own — some hosts (CodeBuddy IDE 4.10.4)
     # report "/" for every hook event. See inject-workflow-state.py.
-    repo_root = None
+    roots_found = None
     for candidate in (_string_value(input_data.get("cwd")), os.getcwd()):
-        if not candidate:
+        if not candidate or candidate == "/":
             continue
-        repo_root = find_repo_root(candidate)
-        if repo_root:
+        roots_found = _walk_trellis_roots(Path(candidate))
+        if roots_found is not None:
             break
-    if not repo_root:
+    if roots_found is None:
         return
+
+    code_root_p, trellis_root_p, has_local_trellis = roots_found
+    repo_root = str(trellis_root_p)
+    code_root_str = str(code_root_p)
 
     task_dir = get_current_task(
         repo_root,
@@ -1096,11 +1571,25 @@ def _handle_codex_subagent_start(input_data: dict) -> None:
             return
 
     if subagent_type == AGENT_IMPLEMENT:
-        context = get_implement_context(repo_root, task_dir)
+        context = get_implement_context(
+            repo_root,
+            task_dir,
+            code_root=code_root_str,
+            has_local_trellis_path=has_local_trellis,
+        )
     elif subagent_type == AGENT_CHECK:
-        context = get_check_context(repo_root, task_dir)
+        context = get_check_context(
+            repo_root,
+            task_dir,
+            code_root=code_root_str,
+            has_local_trellis_path=has_local_trellis,
+        )
     else:
-        context = get_research_context(repo_root, task_dir)
+        context = get_research_context(
+            repo_root,
+            task_dir,
+            has_local_trellis_path=has_local_trellis,
+        )
 
     planning_warning = ""
     if subagent_type in AGENTS_REQUIRE_TASK:
@@ -1298,8 +1787,224 @@ def _load_hook_input() -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def _is_antigravity_script_path() -> bool:
-    return any(part in (".agents", ".agent") for part in Path(sys.argv[0]).parts)
+def _extract_agy_brain_workspace_candidates(hook_input: dict) -> list[Path]:
+    if not _is_antigravity_payload(hook_input):
+        return []
+    conv_brain_dir: Path | None = None
+    adp = hook_input.get("artifactDirectoryPath")
+    if isinstance(adp, str) and adp.strip():
+        cand = Path(adp.strip())
+        if (cand / ".system_generated").is_dir():
+            conv_brain_dir = cand
+    if conv_brain_dir is None:
+        tp = hook_input.get("transcriptPath") or hook_input.get("transcript_path")
+        if isinstance(tp, str) and tp.strip():
+            tp_path = Path(tp.strip())
+            if (
+                len(tp_path.parents) >= 3
+                and tp_path.parent.name == "logs"
+                and tp_path.parents[1].name == ".system_generated"
+                and tp_path.parents[1].is_dir()
+            ):
+                conv_brain_dir = tp_path.parents[2]
+    if conv_brain_dir is None:
+        return []
+
+    brain_root = conv_brain_dir.parent
+    worktrees_root: Path | None = None
+    try:
+        worktrees_root = (brain_root.parent / "worktrees").resolve()
+    except OSError:
+        worktrees_root = None
+
+    conv_id = hook_input.get("conversationId") or hook_input.get("conversation_id")
+    cur_id = conv_id.strip() if isinstance(conv_id, str) and conv_id.strip() else conv_brain_dir.name
+    visited: set[str] = {cur_id}
+    ancestors: list[str] = []
+    cur_dir = conv_brain_dir
+    for _ in range(8):
+        parent_id: str | None = None
+        for rel_dir in (".system_generated/messages/undelivered", ".system_generated/messages"):
+            msg_dir = cur_dir / rel_dir
+            if not msg_dir.is_dir():
+                continue
+            try:
+                msg_files = sorted(msg_dir.glob("*.json"))[:50]
+            except OSError:
+                continue
+            for mf in msg_files:
+                if mf.name == "read.json":
+                    continue
+                try:
+                    msg_data = json.loads(mf.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+                    continue
+                if not isinstance(msg_data, dict):
+                    continue
+                sender = msg_data.get("sender")
+                if not isinstance(sender, str) or not sender.strip() or "/" in sender or sender == "system":
+                    continue
+                sender = sender.strip()
+                if (brain_root / sender / ".system_generated" / "subagents" / f"{cur_id}.json").is_file():
+                    parent_id = sender
+                    break
+            if parent_id:
+                break
+        if not parent_id or parent_id in visited:
+            break
+        visited.add(parent_id)
+        ancestors.append(parent_id)
+        cur_dir = brain_root / parent_id
+
+    out: list[Path] = []
+    for anc_id in reversed(ancestors):
+        sub_dir = brain_root / anc_id / ".system_generated" / "subagents"
+        if not sub_dir.is_dir():
+            continue
+        try:
+            sub_files = sorted(sub_dir.glob("*.json"))[:50]
+        except OSError:
+            continue
+        for sf in sub_files:
+            try:
+                sdata = json.loads(sf.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+                continue
+            if not isinstance(sdata, dict):
+                continue
+            uris = sdata.get("workspaceUris")
+            if not isinstance(uris, list):
+                continue
+            for u in uris:
+                if not isinstance(u, str):
+                    continue
+                decoded = _decode_file_uri_or_local_path(u, brain_root)
+                if decoded is None:
+                    continue
+                try:
+                    resolved = decoded.resolve()
+                except OSError:
+                    continue
+                if worktrees_root is not None:
+                    try:
+                        resolved.relative_to(worktrees_root)
+                        continue
+                    except ValueError:
+                        pass  # Path is outside ephemeral worktrees root; keep candidate.
+                if resolved not in out:
+                    out.append(resolved)
+    return out
+
+
+def _bootstrap_trellis_roots(
+    input_data: dict,
+) -> tuple[Path, Path, bool] | None:
+    candidates: list[Path] = []
+    raw_cwd = input_data.get("cwd")
+    if isinstance(raw_cwd, str) and raw_cwd.strip() and raw_cwd.strip() != "/":
+        candidates.append(Path(raw_cwd.strip()))
+    ws_paths = input_data.get("workspacePaths")
+    if isinstance(ws_paths, list):
+        for ws in ws_paths:
+            if isinstance(ws, str) and ws.strip() and ws.strip() != "/":
+                candidates.append(Path(ws.strip()))
+    try:
+        candidates.append(Path(os.getcwd()))
+    except OSError:
+        pass  # Process cwd unavailable; continue with remaining candidates.
+
+    for cand in candidates:
+        found = _walk_trellis_roots(cand)
+        if found is not None:
+            return found
+
+    fallback_code_root = (
+        _normalize_code_root(candidates[0]) if candidates else Path.cwd().resolve()
+    )
+    extra: list[Path] = list(_extract_agy_brain_workspace_candidates(input_data))
+    hook_repo = _installed_hook_repo_candidate()
+    if hook_repo is not None:
+        extra.append(hook_repo)
+    for tcand in extra:
+        found = _walk_trellis_roots(tcand)
+        if found is not None:
+            return (
+                fallback_code_root,
+                found[1],
+                _is_usable_trellis_dir(fallback_code_root),
+            )
+    return None
+
+
+def _ensure_scripts_on_path(trellis_root: Path | None) -> None:
+    if trellis_root is not None:
+        scripts_dir = trellis_root / DIR_WORKFLOW / "scripts"
+        if str(scripts_dir) not in sys.path:
+            sys.path.insert(0, str(scripts_dir))
+    try:
+        template_scripts = Path(__file__).resolve().parents[1] / "trellis" / "scripts"
+        if (template_scripts / "common").is_dir() and str(template_scripts) not in sys.path:
+            sys.path.append(str(template_scripts))
+    except OSError:
+        pass  # Ignore template sibling fallback errors.
+
+
+def _should_defer_global_antigravity_hook_fallback(
+    argv0: str | Path,
+    code_root: Path | None,
+    hook_name: str,
+) -> bool:
+    if code_root is None or not hook_name:
+        return False
+    expanded = Path(os.path.abspath(os.path.expanduser(str(argv0))))
+    for ws_dir_name in (".agents", ".agent"):
+        ws_dir = Path(os.path.abspath(str(code_root / ws_dir_name)))
+        if expanded == ws_dir or ws_dir in expanded.parents:
+            return False
+    candidates = [expanded]
+    try:
+        resolved_argv = expanded.resolve()
+        if resolved_argv != expanded:
+            candidates.append(resolved_argv)
+    except OSError:
+        pass  # Ignore unresolvable argv0; lexical check still runs.
+    if not any(_has_gemini_config_parts(c.parts) for c in candidates):
+        return False
+    for dir_name in (".agents", ".agent"):
+        hooks_json = code_root / dir_name / "hooks.json"
+        if not hooks_json.is_file():
+            continue
+        try:
+            parsed = json.loads(hooks_json.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+            continue
+        if isinstance(parsed, dict):
+            entry = parsed.get(hook_name)
+            if not isinstance(entry, dict):
+                nested = parsed.get("hooks")
+                if isinstance(nested, dict):
+                    entry = nested.get(hook_name)
+            if isinstance(entry, dict) and entry.get("enabled") is not False:
+                return True
+    return False
+
+
+def _should_defer_global_hook(
+    trellis_root: Path,
+    code_root: Path,
+    hook_name: str,
+) -> bool:
+    _ensure_scripts_on_path(trellis_root)
+    try:
+        from common.antigravity import should_defer_global_antigravity_hook  # type: ignore[import-not-found]
+
+        return bool(
+            should_defer_global_antigravity_hook(sys.argv[0], code_root, hook_name)
+        )
+    except Exception:
+        return _should_defer_global_antigravity_hook_fallback(
+            sys.argv[0], code_root, hook_name
+        )
 
 
 def _has_explicit_context_identity(repo_root: str, input_data: dict) -> bool:
@@ -1414,6 +2119,78 @@ def _emit_rewritten_prompt(platform: str | None, tool_input: dict, new_prompt: s
     sys.exit(0)
 
 
+def _extract_invoke_workspace_mode(input_data: dict) -> str:
+    tool_call = input_data.get("toolCall")
+    if not isinstance(tool_call, dict):
+        return "inherit"
+    if _string_value(tool_call.get("name")) != "invoke_subagent":
+        return "inherit"
+    tc_args = tool_call.get("args")
+    if not isinstance(tc_args, dict):
+        return "inherit"
+    raw = (_string_value(tc_args.get("Workspace") or tc_args.get("workspace")) or "inherit").lower()
+    return raw if raw in ("share", "branch") else "inherit"
+
+
+def _handle_antigravity_swarm(
+    input_data: dict,
+    tc_args: dict,
+    *,
+    code_root: Path,
+    trellis_root: Path,
+    task_lookup_input: dict,
+) -> str | None:
+    if _string_value(tc_args.get("action")) != "add":
+        return None
+    brief = tc_args.get("brief")
+    if not isinstance(brief, str) or not brief.strip():
+        return None
+    if "<!-- trellis-swarm-injected -->" in brief:
+        return None
+    name = _string_value(tc_args.get("name"))
+    if name and re.match(r"^(monitor|narrator)(-\d+)?$", name, re.IGNORECASE):
+        return None
+
+    _ensure_scripts_on_path(trellis_root)
+    repo_root = str(trellis_root)
+    raw_task_dir = get_current_task(
+        repo_root,
+        task_lookup_input,
+        allow_single_session_fallback=True,
+        fallback_requires_missing_identity=True,
+    )
+    validated_task_dir: str | None = None
+    task_status: str | None = None
+    if raw_task_dir:
+        try:
+            tasks_real = os.path.realpath(os.path.join(repo_root, DIR_WORKFLOW, "tasks"))
+            task_dir_full = os.path.realpath(os.path.join(repo_root, raw_task_dir))
+            if (
+                _real_path_contained(tasks_real, task_dir_full)
+                and task_dir_full != tasks_real
+            ):
+                validated_task_dir = raw_task_dir
+                if os.path.isdir(task_dir_full):
+                    task_status = _read_task_status(repo_root, raw_task_dir)
+                else:
+                    task_status = "stale"
+        except OSError:
+            validated_task_dir = None
+
+    try:
+        from common.antigravity import build_antigravity_swarm_brief  # type: ignore[import-not-found]
+
+        return build_antigravity_swarm_brief(
+            tc_args,
+            trellis_root=trellis_root,
+            code_root=code_root,
+            task_dir=validated_task_dir,
+            task_status=task_status,
+        )
+    except Exception:
+        return None
+
+
 def main():
     """Rewrite the spawned sub-agent prompt with Trellis task context."""
     if os.environ.get("TRELLIS_HOOKS") == "0" or os.environ.get("TRELLIS_DISABLE_HOOKS") == "1":
@@ -1431,34 +2208,136 @@ def main():
         except Exception:
             # A native context hook must never prevent Codex from spawning the
             # requested child when its runtime state is unavailable or stale.
-            pass
+            pass  # Fail-open on Codex native SubagentStart.
         sys.exit(0)
 
+    platform = _detect_platform(input_data)
+    is_agy = platform == "antigravity" or _is_antigravity_script_path()
+
     def _exit_noop() -> NoReturn:
-        if _detect_platform(input_data) == "antigravity":
+        if is_agy:
             # Antigravity 1.4.1+ / 2.0 treats `{}` on PreToolUse as a
             # fail-closed deny; `"ask"` defers to the host's normal policy.
             print('{"decision": "ask"}')
         sys.exit(0)
 
-    subagent_type, original_prompt, tool_input = _parse_hook_input(input_data)
-    cwd = input_data.get("cwd")
-    if not cwd:
-        ws_paths = input_data.get("workspacePaths")
-        if isinstance(ws_paths, list) and ws_paths and isinstance(ws_paths[0], str):
-            cwd = ws_paths[0]
-    cwd = cwd or os.getcwd()
+    tool_call = input_data.get("toolCall")
+    is_agy_swarm = (
+        isinstance(tool_call, dict)
+        and _string_value(tool_call.get("name")) == "swarm"
+    )
+    if is_agy_swarm:
+        tc_args = tool_call.get("args") if isinstance(tool_call, dict) else None
+        if not isinstance(tc_args, dict) or _string_value(tc_args.get("action")) != "add":
+            _exit_noop()
+        brief_val = tc_args.get("brief")
+        if (
+            not isinstance(brief_val, str)
+            or not brief_val.strip()
+            or "<!-- trellis-swarm-injected -->" in brief_val
+        ):
+            _exit_noop()
+        worker_name = _string_value(tc_args.get("name"))
+        if worker_name and re.match(
+            r"^(monitor|narrator)(-\d+)?$", worker_name, re.IGNORECASE
+        ):
+            _exit_noop()
+        subagent_type, original_prompt, tool_input = "", "", tc_args
+    else:
+        subagent_type, original_prompt, tool_input = _parse_hook_input(input_data)
+        # Only handle subagent types we care about
+        if subagent_type not in AGENTS_ALL:
+            _exit_noop()
 
-    # Only handle subagent types we care about
-    if subagent_type not in AGENTS_ALL:
+    # Bootstrap Dual-Root (code_root, trellis_root, has_local_trellis_path)
+    bootstrapped = _bootstrap_trellis_roots(input_data)
+    caller_child: Any = None
+    if is_agy:
+        _ensure_scripts_on_path(bootstrapped[1] if bootstrapped is not None else None)
+        try:
+            from common.antigravity import (  # type: ignore[import-not-found]
+                detect_antigravity_child,
+                find_ancestor_trellis_roots,
+            )
+
+            caller_child = detect_antigravity_child(input_data)
+            if bootstrapped is None and caller_child is not None:
+                anc_roots = find_ancestor_trellis_roots(caller_child)
+                if anc_roots is not None:
+                    raw_cwd = input_data.get("cwd")
+                    eff_code = (
+                        _normalize_code_root(Path(raw_cwd.strip()))
+                        if isinstance(raw_cwd, str) and raw_cwd.strip() and raw_cwd.strip() != "/"
+                        else anc_roots[0]
+                    )
+                    bootstrapped = (
+                        eff_code,
+                        anc_roots[1],
+                        _is_usable_trellis_dir(eff_code),
+                    )
+        except Exception:
+            caller_child = None
+
+    if bootstrapped is None:
         _exit_noop()
 
-    # Find repo root
-    repo_root = find_repo_root(cwd)
-    if not repo_root:
+    code_root_p, trellis_root_p, has_local_trellis_path = bootstrapped
+    _ensure_scripts_on_path(trellis_root_p)
+    try:
+        from common.paths import find_trellis_roots  # type: ignore[import-not-found]
+
+        resolved_roots = find_trellis_roots(code_root_p)
+        if resolved_roots is not None:
+            code_root_p = resolved_roots.code_root
+            trellis_root_p = resolved_roots.trellis_root
+            has_local_trellis_path = resolved_roots.has_local_trellis_path
+    except Exception:
+        pass  # Keep bootstrapped dual-root tuple when common.paths lacks find_trellis_roots.
+
+    if is_agy and _should_defer_global_hook(
+        trellis_root_p, code_root_p, "trellis-subagent-context"
+    ):
         _exit_noop()
 
-    platform = _detect_platform(input_data)
+    task_lookup_input = input_data
+    if is_agy and caller_child is not None:
+        coord_id = getattr(caller_child, "root_conv_id", None) or getattr(
+            caller_child, "parent_conv_id", None
+        )
+        if isinstance(coord_id, str) and coord_id.strip():
+            task_lookup_input = {**input_data, "conversationId": coord_id.strip()}
+
+    if is_agy_swarm:
+        new_brief = _handle_antigravity_swarm(
+            input_data,
+            tool_input,
+            code_root=code_root_p,
+            trellis_root=trellis_root_p,
+            task_lookup_input=task_lookup_input,
+        )
+        if new_brief is None:
+            _exit_noop()
+        print(
+            json.dumps(
+                {
+                    "decision": "allow",
+                    "overwrite": {
+                        "brief": new_brief,
+                    },
+                },
+                ensure_ascii=False,
+            )
+        )
+        sys.exit(0)
+
+    repo_root = str(trellis_root_p)
+    code_root_str = str(code_root_p)
+    workspace_mode = _extract_invoke_workspace_mode(input_data) if is_agy else "inherit"
+    trellis_display_root = _resolve_trellis_display_root(
+        repo_root,
+        has_local_trellis_path=has_local_trellis_path,
+        workspace_mode=workspace_mode,
+    )
 
     # Get current task directory (research doesn't require it).
     # Disable cross-window single-session fallback whenever the parent carries
@@ -1466,7 +2345,7 @@ def main():
     # another window's active task pointer.
     task_dir = get_current_task(
         repo_root,
-        input_data,
+        task_lookup_input,
         allow_single_session_fallback=True,
         fallback_requires_missing_identity=True,
     )
@@ -1475,7 +2354,7 @@ def main():
     # session identity but no bound active task, emit a soft-guard warning
     # instead of silently letting the sub-agent run `task.py start` itself.
     if subagent_type in AGENTS_REQUIRE_TASK and not task_dir:
-        if _has_explicit_context_identity(repo_root, input_data):
+        if _has_explicit_context_identity(repo_root, task_lookup_input):
             warning = _build_task_not_started_warning(subagent_type)
             guarded_prompt = f"{warning}\n\n{original_prompt}" if original_prompt else warning
             _emit_rewritten_prompt(platform, tool_input, guarded_prompt)
@@ -1504,7 +2383,7 @@ def main():
                 # explicit so the sub-agent does not hijack `task.py start`.
                 if (
                     subagent_type in AGENTS_REQUIRE_TASK
-                    and _has_explicit_context_identity(repo_root, input_data)
+                    and _has_explicit_context_identity(repo_root, task_lookup_input)
                 ):
                     warning = _build_task_not_started_warning(
                         subagent_type,
@@ -1527,23 +2406,63 @@ def main():
     # Get context and build prompt based on subagent type
     if subagent_type == AGENT_IMPLEMENT:
         assert task_dir is not None  # validated above
-        context = get_implement_context(repo_root, task_dir)
-        new_prompt = build_implement_prompt(original_prompt, context)
+        context = get_implement_context(
+            repo_root,
+            task_dir,
+            code_root=code_root_str,
+            has_local_trellis_path=has_local_trellis_path,
+            workspace_mode=workspace_mode,
+        )
+        new_prompt = build_implement_prompt(
+            original_prompt,
+            context,
+            workspace_mode=workspace_mode,
+        )
     elif subagent_type == AGENT_CHECK:
         assert task_dir is not None  # validated above
         if is_finish_phase:
             # Finish phase: use finish context (lighter, focused on final verification)
-            context = get_finish_context(repo_root, task_dir)
-            new_prompt = build_finish_prompt(original_prompt, context)
+            context = get_finish_context(
+                repo_root,
+                task_dir,
+                code_root=code_root_str,
+                has_local_trellis_path=has_local_trellis_path,
+                workspace_mode=workspace_mode,
+            )
+            new_prompt = build_finish_prompt(
+                original_prompt,
+                context,
+                workspace_mode=workspace_mode,
+            )
         else:
             # Regular check phase: use check context (full specs for self-fix loop)
-            context = get_check_context(repo_root, task_dir)
-            new_prompt = build_check_prompt(original_prompt, context)
+            context = get_check_context(
+                repo_root,
+                task_dir,
+                code_root=code_root_str,
+                has_local_trellis_path=has_local_trellis_path,
+                workspace_mode=workspace_mode,
+            )
+            new_prompt = build_check_prompt(
+                original_prompt,
+                context,
+                workspace_mode=workspace_mode,
+            )
     elif subagent_type == AGENT_RESEARCH:
         # Research can work without task directory
-        context = get_research_context(repo_root, task_dir, platform=platform)
+        context = get_research_context(
+            repo_root,
+            task_dir,
+            platform=platform,
+            has_local_trellis_path=has_local_trellis_path,
+            workspace_mode=workspace_mode,
+        )
         new_prompt = build_research_prompt(
-            original_prompt, context, task_dir, platform=platform
+            original_prompt,
+            context,
+            task_dir,
+            platform=platform,
+            trellis_display_root=trellis_display_root,
         )
     else:
         _exit_noop()

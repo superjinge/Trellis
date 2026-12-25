@@ -19,6 +19,13 @@ from pathlib import Path
 from typing import Any
 
 from .io import read_json as _io_read_json, write_json as _io_write_json
+from .paths import (
+    FILE_TASK_JSON,
+    TrellisRoots,
+    _is_usable_trellis_dir,
+    find_trellis_roots,
+    normalize_code_root,
+)
 
 DIR_WORKFLOW = ".trellis"
 DIR_TASKS = "tasks"
@@ -377,14 +384,13 @@ def _lookup_env_context_key(platform_name: str | None) -> str | None:
     return None
 
 
+def _find_roots_from_cwd() -> TrellisRoots | None:
+    return find_trellis_roots()
+
+
 def _find_repo_root_from_cwd() -> Path | None:
-    current = Path.cwd().resolve()
-    while True:
-        if (current / DIR_WORKFLOW).is_dir():
-            return current
-        if current == current.parent:
-            return None
-        current = current.parent
+    roots = _find_roots_from_cwd()
+    return roots.trellis_root if roots is not None else None
 
 
 def _shell_ticket_dirs(repo_root: Path) -> tuple[Path, ...]:
@@ -470,21 +476,43 @@ def _ticket_is_fresh(ticket: dict[str, Any], ticket_path: Path, now: float) -> b
     return True
 
 
-def _ticket_cwd_matches_repo(ticket: dict[str, Any], repo_root: Path) -> bool:
+def _has_repo_marker(directory: Path) -> bool:
+    return _is_usable_trellis_dir(directory) or (directory / ".git").exists()
+
+
+def _ticket_cwd_matches_repo(ticket: dict[str, Any], code_root: Path) -> bool:
     cwd = _string_value(ticket.get("cwd"))
     if not cwd:
         return True
     try:
-        Path(cwd).resolve().relative_to(repo_root)
+        ticket_dir = Path(cwd).resolve()
+        target_dir = code_root.resolve()
+    except OSError:
+        return False
+
+    norm_ticket = normalize_code_root(ticket_dir)
+    norm_target = normalize_code_root(target_dir)
+    if _has_repo_marker(norm_ticket) or _has_repo_marker(norm_target):
+        return norm_ticket == norm_target
+
+    try:
+        ticket_dir.relative_to(target_dir)
+        return True
+    except ValueError:
+        pass
+    try:
+        target_dir.relative_to(ticket_dir)
+        return True
     except ValueError:
         return False
-    return True
 
 
 def _matching_ticket_context_key(
     ticket_path: Path,
     repo_root: Path,
     now: float,
+    *,
+    code_root: Path | None = None,
 ) -> str | None:
     """Accept a ticket on its merits, never on which platform wrote it.
 
@@ -496,7 +524,8 @@ def _matching_ticket_context_key(
         return None
     if not _ticket_is_fresh(ticket, ticket_path, now):
         return None
-    if not _ticket_cwd_matches_repo(ticket, repo_root):
+    effective_code_root = code_root if code_root is not None else repo_root
+    if not _ticket_cwd_matches_repo(ticket, effective_code_root):
         return None
     if not _pending_ticket_matches_args(ticket, repo_root):
         return None
@@ -509,22 +538,27 @@ def _lookup_shell_ticket_context_key() -> str | None:
     No researched platform exports its session id into a shell child, but every
     hook-capable one hands that id to a hook. So the hook that runs just before
     a shell command writes a ticket, and this reads it back. A ticket counts
-    only when it is fresh, was written for this repo, and matches the `task.py`
-    subcommand now running — and only when exactly one fresh context key
-    matches. Two concurrent windows therefore both degrade rather than one
-    inheriting the other's pointer.
+    only when it is fresh, was written for this checkout (`code_root`), and
+    matches the `task.py` subcommand now running — and only when exactly one
+    fresh context key matches. Two concurrent windows therefore both degrade
+    rather than one inheriting the other's pointer.
     """
-    repo_root = _find_repo_root_from_cwd()
-    if repo_root is None:
+    roots = _find_roots_from_cwd()
+    if roots is None:
         return None
 
     now = time.time()
     candidates: set[str] = set()
-    for ticket_dir in _shell_ticket_dirs(repo_root):
+    for ticket_dir in _shell_ticket_dirs(roots.trellis_root):
         if not ticket_dir.is_dir():
             continue
         for ticket_path in ticket_dir.glob("*.json"):
-            context_key = _matching_ticket_context_key(ticket_path, repo_root, now)
+            context_key = _matching_ticket_context_key(
+                ticket_path,
+                roots.trellis_root,
+                now,
+                code_root=roots.code_root,
+            )
             if context_key:
                 candidates.add(context_key)
 
@@ -665,6 +699,56 @@ def _context_path(repo_root: Path, context_key: str) -> Path:
     return _runtime_sessions_dir(repo_root) / f"{context_key}.json"
 
 
+def _resolve_effective_code_root(
+    repo_root: Path,
+    platform_input: dict[str, Any] | None = None,
+    code_root: Path | None = None,
+) -> Path:
+    if code_root is not None:
+        return normalize_code_root(code_root)
+
+    data = _as_dict(platform_input)
+    if data:
+        payload_cwd = _lookup_string(data, ("cwd",))
+        if payload_cwd and payload_cwd != "/":
+            cand = Path(payload_cwd)
+            if cand.exists():
+                return normalize_code_root(cand)
+
+    cwd_roots = _find_roots_from_cwd()
+    if cwd_roots is not None:
+        try:
+            if cwd_roots.trellis_root.resolve() == repo_root.resolve():
+                return cwd_roots.code_root.resolve()
+        except OSError:
+            pass
+
+    try:
+        return repo_root.resolve()
+    except OSError:
+        return repo_root
+
+
+def _task_worktree_matches_code_root(
+    task_ref: str,
+    repo_root: Path,
+    caller_code_root: Path,
+) -> bool:
+    task_dir = resolve_task_ref(task_ref, repo_root)
+    if task_dir is None or not task_dir.is_dir():
+        return False
+    task_data = _read_json(task_dir / FILE_TASK_JSON)
+    if not task_data:
+        return False
+    wt_raw = _string_value(task_data.get("worktree_path"))
+    if not wt_raw:
+        return False
+    wt_cand = Path(wt_raw).expanduser()
+    if not wt_cand.is_absolute():
+        wt_cand = repo_root / wt_cand
+    return normalize_code_root(wt_cand) == caller_code_root
+
+
 def resolve_active_task(
     repo_root: Path,
     platform_input: dict[str, Any] | None = None,
@@ -672,13 +756,14 @@ def resolve_active_task(
     *,
     allow_single_session_fallback: bool = False,
     allow_environment_context: bool = True,
+    code_root: Path | None = None,
 ) -> ActiveTask:
     """Resolve the active task from session runtime state only.
 
-    A stale session task is returned as stale. Missing context identity or a
-    Missing or unmatched session identity does not infer ownership from the
-    number of session files. Pull-based child-agent callers that cannot inherit
-    a parent identity must opt into the compatibility fallback explicitly.
+    A stale session task is returned as stale. Missing or unmatched session
+    identity does not infer ownership from the number of session files.
+    Pull-based child-agent callers that cannot inherit a parent identity must
+    opt into the compatibility fallback explicitly.
     """
     context_key = resolve_context_key(
         platform_input,
@@ -693,19 +778,31 @@ def resolve_active_task(
             return active
 
     if allow_single_session_fallback:
-        fallback = _resolve_single_session_fallback(repo_root)
+        caller_code_root = _resolve_effective_code_root(
+            repo_root, platform_input, code_root
+        )
+        fallback = _resolve_single_session_fallback(
+            repo_root, code_root=caller_code_root
+        )
         if fallback is not None:
             return fallback
 
     return ActiveTask(None, "none", context_key)
 
 
-def _resolve_single_session_fallback(repo_root: Path) -> ActiveTask | None:
+def _resolve_single_session_fallback(
+    repo_root: Path,
+    *,
+    code_root: Path | None = None,
+) -> ActiveTask | None:
     """Return the task pointed at by the sole session file, if exactly one exists.
 
     Used when context-key resolution fails (typical for class-2 platform
     sub-agents). Returns None if 0 or ≥2 session files are present — refuses
     to pick across windows so 04-21's multi-session isolation contract holds.
+    Also guards against cross-worktree hijacking when `code_root` differs from
+    the session's recorded `code_root` unless the task explicitly binds
+    `worktree_path` to the caller's `code_root`.
     """
     sessions_dir = _runtime_sessions_dir(repo_root)
     if not sessions_dir.is_dir():
@@ -719,6 +816,25 @@ def _resolve_single_session_fallback(repo_root: Path) -> ActiveTask | None:
     context = _read_json(session_file) or {}
     task_ref = _string_value(context.get("current_task"))
     if not task_ref:
+        return None
+
+    caller_code_root = (
+        normalize_code_root(code_root)
+        if code_root is not None
+        else _resolve_effective_code_root(repo_root)
+    )
+    saved_code_root_raw = _string_value(context.get("code_root"))
+    if saved_code_root_raw:
+        saved_code_root = normalize_code_root(Path(saved_code_root_raw))
+    else:
+        try:
+            saved_code_root = repo_root.resolve()
+        except OSError:
+            saved_code_root = repo_root
+
+    if saved_code_root != caller_code_root and not _task_worktree_matches_code_root(
+        task_ref, repo_root, caller_code_root
+    ):
         return None
 
     fallback_key = session_file.stem
@@ -756,6 +872,8 @@ def set_active_task(
     repo_root: Path,
     platform_input: dict[str, Any] | None = None,
     platform: str | None = None,
+    *,
+    code_root: Path | None = None,
 ) -> ActiveTask | None:
     """Set the active task in session scope.
 
@@ -770,9 +888,14 @@ def set_active_task(
     if not context_key:
         return None
 
+    effective_code_root = _resolve_effective_code_root(
+        repo_root, platform_input, code_root
+    )
+
     context_path = _context_path(repo_root, context_key)
     context = _read_json(context_path) or {}
     context.update(_context_metadata(platform_input, platform, context_key))
+    context["code_root"] = str(effective_code_root)
     context["current_task"] = canonical
     context.setdefault("current_run", None)
     if not _write_json(context_path, context):

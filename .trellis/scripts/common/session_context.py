@@ -41,8 +41,8 @@ from .paths import (
     get_current_task,
     get_current_task_source,
     get_developer,
-    get_repo_root,
     get_tasks_dir,
+    resolve_roots,
 )
 
 
@@ -236,6 +236,8 @@ def _discover_child_git_repos(repo_root: Path) -> list[tuple[str, str]]:
 def _collect_package_git_info(
     repo_root: Path,
     discover_unconfigured: bool = False,
+    *,
+    code_root: Path | None = None,
 ) -> list[dict]:
     """Collect Git status for independent package repositories.
 
@@ -248,10 +250,11 @@ def _collect_package_git_info(
         uncommittedChanges, recentCommits.
         Empty list if no git-repo packages are configured.
     """
+    effective_code_root = code_root if code_root is not None else repo_root
     git_pkgs = get_git_packages(repo_root)
     result = []
     for pkg_name, pkg_path in git_pkgs.items():
-        pkg_dir = repo_root / pkg_path
+        pkg_dir = effective_code_root / pkg_path
         info = _collect_git_repo_info(pkg_name, pkg_path, pkg_dir)
         if info is not None:
             result.append(info)
@@ -260,8 +263,10 @@ def _collect_package_git_info(
         return result
 
     discovered = []
-    for pkg_name, pkg_path in _discover_child_git_repos(repo_root):
-        info = _collect_git_repo_info(pkg_name, pkg_path, repo_root / pkg_path)
+    for pkg_name, pkg_path in _discover_child_git_repos(effective_code_root):
+        info = _collect_git_repo_info(
+            pkg_name, pkg_path, effective_code_root / pkg_path
+        )
         if info is not None:
             discovered.append(info)
     return discovered
@@ -575,24 +580,49 @@ def _workflow_health_lines(
     return config_line, contract_line
 
 
+def _resolve_session_roots(
+    repo_root: Path | None,
+    code_root: Path | None,
+) -> tuple[Path, Path]:
+    if repo_root is None and code_root is None:
+        roots = resolve_roots()
+        return roots.code_root, roots.trellis_root
+    if repo_root is None and code_root is not None:
+        roots = resolve_roots(code_root)
+        return code_root, roots.trellis_root
+    assert repo_root is not None
+    resolved_code = code_root if code_root is not None else repo_root
+    return resolved_code, repo_root
+
+
+def _roots_differ(code_root: Path, trellis_root: Path) -> bool:
+    try:
+        return code_root.resolve() != trellis_root.resolve()
+    except OSError:
+        return code_root != trellis_root
+
+
 def get_context_json(
     repo_root: Path | None = None,
     workflow_path: Path | None = None,
+    *,
+    code_root: Path | None = None,
 ) -> dict:
     """Get context as a dictionary.
 
     Args:
-        repo_root: Repository root path. Defaults to auto-detected.
+        repo_root: Repository root path holding `.trellis/`. Defaults to auto-detected.
+        workflow_path: Optional explicit workflow preview path.
+        code_root: Active code checkout / worktree root. Defaults to auto-detected.
 
     Returns:
         Context dictionary.
     """
-    if repo_root is None:
-        repo_root = get_repo_root()
+    resolved_code, resolved_trellis = _resolve_session_roots(repo_root, code_root)
 
-    developer = get_developer(repo_root)
-    tasks_dir = get_tasks_dir(repo_root)
-    journal_file = get_active_journal_file(repo_root)
+    developer = get_developer(resolved_trellis)
+    tasks_dir = get_tasks_dir(resolved_trellis)
+    journal_file = get_active_journal_file(resolved_trellis)
 
     journal_lines = 0
     journal_relative = ""
@@ -602,7 +632,7 @@ def get_context_json(
             f"{DIR_WORKFLOW}/{DIR_WORKSPACE}/{developer}/{journal_file.name}"
         )
 
-    root_git_info = _collect_root_git_info(repo_root)
+    root_git_info = _collect_root_git_info(resolved_code)
 
     # Tasks
     tasks = [
@@ -618,13 +648,14 @@ def get_context_json(
 
     # Package git repos (independent sub-repositories)
     pkg_git_info = _collect_package_git_info(
-        repo_root,
+        resolved_trellis,
         discover_unconfigured=not root_git_info["isRepo"],
+        code_root=resolved_code,
     )
 
-    result = {
+    result: dict = {
         "developer": developer or "",
-        "workflow": _resolve_workflow_relative(repo_root, workflow_path),
+        "workflow": _resolve_workflow_relative(resolved_trellis, workflow_path),
         "git": {
             "isRepo": root_git_info["isRepo"],
             "branch": root_git_info["branch"],
@@ -643,10 +674,16 @@ def get_context_json(
         },
     }
 
+    if _roots_differ(resolved_code, resolved_trellis):
+        result["codeRoot"] = str(resolved_code.resolve())
+        result["trellisRoot"] = str(resolved_trellis.resolve())
+
     if pkg_git_info:
         result["packageGit"] = pkg_git_info
 
-    wf_config_err, wf_contract_err = _workflow_health_lines(repo_root, workflow_path)
+    wf_config_err, wf_contract_err = _workflow_health_lines(
+        resolved_trellis, workflow_path
+    )
     if wf_config_err:
         result["workflowConfigError"] = wf_config_err
     if wf_contract_err:
@@ -658,13 +695,21 @@ def get_context_json(
 def output_json(
     repo_root: Path | None = None,
     workflow_path: Path | None = None,
+    *,
+    code_root: Path | None = None,
 ) -> None:
     """Output context in JSON format.
 
     Args:
         repo_root: Repository root path. Defaults to auto-detected.
+        workflow_path: Optional explicit workflow preview path.
+        code_root: Active code checkout / worktree root. Defaults to auto-detected.
     """
-    context = get_context_json(repo_root, workflow_path=workflow_path)
+    context = get_context_json(
+        repo_root,
+        workflow_path=workflow_path,
+        code_root=code_root,
+    )
     print(json.dumps(context, indent=2, ensure_ascii=False))
 
 
@@ -675,17 +720,21 @@ def output_json(
 def get_context_text(
     repo_root: Path | None = None,
     workflow_path: Path | None = None,
+    *,
+    code_root: Path | None = None,
 ) -> str:
     """Get context as formatted text.
 
     Args:
         repo_root: Repository root path. Defaults to auto-detected.
+        workflow_path: Optional explicit workflow preview path.
+        code_root: Active code checkout / worktree root. Defaults to auto-detected.
 
     Returns:
         Formatted text output.
     """
-    if repo_root is None:
-        repo_root = get_repo_root()
+    resolved_code, resolved_trellis = _resolve_session_roots(repo_root, code_root)
+    repo_root = resolved_trellis
 
     lines = []
     lines.append("========================================")
@@ -706,7 +755,7 @@ def get_context_text(
     lines.append(f"Name: {developer}")
     lines.append("")
 
-    root_git_info = _collect_root_git_info(repo_root)
+    root_git_info = _collect_root_git_info(resolved_code)
     _append_root_git_context(lines, root_git_info)
 
     # Package git repos — independent sub-repositories
@@ -715,6 +764,7 @@ def get_context_text(
         _collect_package_git_info(
             repo_root,
             discover_unconfigured=not root_git_info["isRepo"],
+            code_root=resolved_code,
         ),
     )
 
@@ -817,6 +867,9 @@ def get_context_text(
 
     # Paths
     lines.append("## PATHS")
+    if _roots_differ(resolved_code, repo_root):
+        lines.append(f"Worktree Checkout: {resolved_code.resolve()}")
+        lines.append(f"Shared Trellis: {repo_root.resolve()}/{DIR_WORKFLOW}")
     lines.append(f"Workspace: {DIR_WORKFLOW}/{DIR_WORKSPACE}/{developer}/")
     lines.append(f"Tasks: {DIR_WORKFLOW}/{DIR_TASKS}/")
     lines.append(f"Spec: {DIR_WORKFLOW}/{DIR_SPEC}/")
@@ -840,18 +893,22 @@ def get_context_text(
 # Record Mode
 # =============================================================================
 
-def get_context_record_json(repo_root: Path | None = None) -> dict:
+def get_context_record_json(
+    repo_root: Path | None = None,
+    *,
+    code_root: Path | None = None,
+) -> dict:
     """Get record-mode context as a dictionary.
 
     Focused on: my active tasks, git status, current task.
     """
-    if repo_root is None:
-        repo_root = get_repo_root()
+    resolved_code, resolved_trellis = _resolve_session_roots(repo_root, code_root)
+    repo_root = resolved_trellis
 
     developer = get_developer(repo_root)
     tasks_dir = get_tasks_dir(repo_root)
 
-    root_git_info = _collect_root_git_info(repo_root)
+    root_git_info = _collect_root_git_info(resolved_code)
 
     # My tasks (single pass — collect statuses and filter by assignee)
     all_tasks_list = list(iter_active_tasks(tasks_dir))
@@ -894,9 +951,10 @@ def get_context_record_json(repo_root: Path | None = None) -> dict:
     pkg_git_info = _collect_package_git_info(
         repo_root,
         discover_unconfigured=not root_git_info["isRepo"],
+        code_root=resolved_code,
     )
 
-    result = {
+    result: dict = {
         "developer": developer or "",
         "git": {
             "isRepo": root_git_info["isRepo"],
@@ -909,20 +967,28 @@ def get_context_record_json(repo_root: Path | None = None) -> dict:
         "currentTask": current_task_info,
     }
 
+    if _roots_differ(resolved_code, repo_root):
+        result["codeRoot"] = str(resolved_code.resolve())
+        result["trellisRoot"] = str(repo_root.resolve())
+
     if pkg_git_info:
         result["packageGit"] = pkg_git_info
 
     return result
 
 
-def get_context_text_record(repo_root: Path | None = None) -> str:
+def get_context_text_record(
+    repo_root: Path | None = None,
+    *,
+    code_root: Path | None = None,
+) -> str:
     """Get context as formatted text for record-session mode.
 
     Focused output: MY ACTIVE TASKS first (with [!!!] emphasis),
     then GIT STATUS, RECENT COMMITS, CURRENT TASK.
     """
-    if repo_root is None:
-        repo_root = get_repo_root()
+    resolved_code, resolved_trellis = _resolve_session_roots(repo_root, code_root)
+    repo_root = resolved_trellis
 
     lines: list[str] = []
     lines.append("========================================")
@@ -958,7 +1024,7 @@ def get_context_text_record(repo_root: Path | None = None) -> str:
         lines.append("(no active tasks assigned to you)")
     lines.append("")
 
-    root_git_info = _collect_root_git_info(repo_root)
+    root_git_info = _collect_root_git_info(resolved_code)
     _append_root_git_context(lines, root_git_info)
 
     # Package git repos — independent sub-repositories
@@ -967,6 +1033,7 @@ def get_context_text_record(repo_root: Path | None = None) -> str:
         _collect_package_git_info(
             repo_root,
             discover_unconfigured=not root_git_info["isRepo"],
+            code_root=resolved_code,
         ),
     )
 
@@ -1006,17 +1073,25 @@ def get_context_text_record(repo_root: Path | None = None) -> str:
 def output_text(
     repo_root: Path | None = None,
     workflow_path: Path | None = None,
+    *,
+    code_root: Path | None = None,
 ) -> None:
     """Output context in text format.
 
     Args:
         repo_root: Repository root path. Defaults to auto-detected.
         workflow_path: Optional explicit workflow preview path.
+        code_root: Active code checkout / worktree root. Defaults to auto-detected.
     """
-    if repo_root is None:
-        repo_root = get_repo_root()
-    update_hint = get_update_hint(repo_root)
+    resolved_code, resolved_trellis = _resolve_session_roots(repo_root, code_root)
+    update_hint = get_update_hint(resolved_trellis)
     if update_hint:
         print(update_hint)
         print("")
-    print(get_context_text(repo_root, workflow_path=workflow_path))
+    print(
+        get_context_text(
+            resolved_trellis,
+            workflow_path=workflow_path,
+            code_root=resolved_code,
+        )
+    )

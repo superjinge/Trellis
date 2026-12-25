@@ -360,12 +360,114 @@ def _collect_spec_index_paths(trellis_dir: Path) -> list[str]:
     return paths
 
 
+def _is_usable_trellis_dir(cur: Path) -> bool:
+    trellis_dir = cur / ".trellis"
+    if not trellis_dir.is_dir():
+        return False
+    if (cur / ".git").is_file():
+        try:
+            return any(trellis_dir.iterdir())
+        except OSError:
+            return False
+    return True
+
+
+def _probe_linked_main_worktree(cur: Path) -> Path | None:
+    try:
+        res_list = subprocess.run(
+            ["git", "-c", "i18n.logOutputEncoding=UTF-8", "worktree", "list", "--porcelain"],
+            cwd=str(cur),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=2,
+        )
+        res_top = subprocess.run(
+            ["git", "-c", "i18n.logOutputEncoding=UTF-8", "rev-parse", "--show-toplevel"],
+            cwd=str(cur),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=2,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if res_list.returncode != 0 or res_top.returncode != 0:
+        return None
+    lines = res_list.stdout.splitlines()
+    if not lines or not lines[0].startswith("worktree "):
+        return None
+    for line in lines[1:]:
+        if not line.strip():
+            break
+        if line.strip() == "bare":
+            return None
+    try:
+        main_root = Path(lines[0][len("worktree ") :].strip()).resolve()
+        current_root = Path(res_top.stdout.strip()).resolve()
+    except (OSError, ValueError):
+        return None
+    if main_root == current_root:
+        return None
+    return main_root
+
+
+def _find_trellis_roots(start: Path) -> tuple[Path, Path, bool]:
+    try:
+        resolved_start = start.resolve()
+    except OSError:
+        return (start, start, False)
+    cur = resolved_start
+    while True:
+        if _is_usable_trellis_dir(cur):
+            return (cur, cur, True)
+        if (cur / ".git").is_file():
+            main_root = _probe_linked_main_worktree(cur)
+            if main_root is not None and (main_root / ".trellis").is_dir():
+                return (cur, main_root, False)
+        if cur == cur.parent:
+            return (resolved_start, resolved_start, False)
+        cur = cur.parent
+
+
+def _rewrite_shared_trellis_paths(context_text: str, trellis_root: Path) -> str:
+    prefix = trellis_root.as_posix()
+    rewritten = context_text.replace("./.trellis/", f"{prefix}/.trellis/")
+    rewritten = re.sub(
+        r"(?m)^(- )\.trellis/spec/",
+        rf"\1{prefix}/.trellis/spec/",
+        rewritten,
+    )
+    rewritten = re.sub(
+        r"(?m)^(Full guide: )\.trellis/",
+        rf"\1{prefix}/.trellis/",
+        rewritten,
+    )
+    rewritten = re.sub(
+        r"(?m)^(Current task: )\.trellis/",
+        rf"\1{prefix}/.trellis/",
+        rewritten,
+    )
+    rewritten = re.sub(
+        r"(?m)^(Journal: )\.trellis/",
+        rf"\1{prefix}/.trellis/",
+        rewritten,
+    )
+    return rewritten
+
+
 def _build_compact_current_state(
     trellis_dir: Path,
     hook_input: dict,
     spec_index_paths: list[str],
+    *,
+    code_root: Path | None = None,
+    has_local_trellis_path: bool = True,
 ) -> str:
     repo_root = trellis_dir.parent
+    effective_code_root = code_root or repo_root
     lines: list[str] = []
 
     try:
@@ -379,8 +481,15 @@ def _build_compact_current_state(
         iter_active_tasks = None  # type: ignore[assignment]
 
     developer = get_developer(repo_root) if get_developer else None
+    if not developer and get_developer and effective_code_root != repo_root:
+        developer = get_developer(effective_code_root)
     lines.append(f"Developer: {developer or '(not initialized)'}")
-    lines.append(_format_git_state(repo_root))
+    lines.append(_format_git_state(effective_code_root))
+    if not has_local_trellis_path and trellis_dir.is_dir():
+        lines.append(
+            f"Worktree checkout: {effective_code_root.as_posix()} | "
+            f"Shared Trellis root: {trellis_dir.as_posix()}"
+        )
 
     active = _resolve_active_task(trellis_dir, hook_input)
     if active.task_path:
@@ -602,15 +711,21 @@ def main() -> None:
         hook_input = json.loads(sys.stdin.read())
         if not isinstance(hook_input, dict):
             hook_input = {}
-        project_dir = Path(_normalize_windows_shell_path(hook_input.get("cwd", "."))).resolve()
+        raw_cwd = hook_input.get("cwd")
+        start_dir = Path(
+            _normalize_windows_shell_path(
+                raw_cwd if isinstance(raw_cwd, str) and raw_cwd.strip() and raw_cwd.strip() != "/" else "."
+            )
+        ).resolve()
     except (json.JSONDecodeError, KeyError):
         hook_input = {}
-        project_dir = Path(".").resolve()
+        start_dir = Path(".").resolve()
 
     if _is_trellis_subagent_turn(hook_input):
         print(json.dumps({"suppressOutput": True}), flush=True)
         return
 
+    code_root, project_dir, has_local_trellis_path = _find_trellis_roots(start_dir)
     configure_project_encoding(project_dir)
 
     trellis_dir = project_dir / ".trellis"
@@ -627,7 +742,15 @@ Trellis compact SessionStart context. Use it to orient the session; load details
     output.write("\n\n")
 
     output.write("<current-state>\n")
-    output.write(_build_compact_current_state(trellis_dir, hook_input, spec_index_paths))
+    output.write(
+        _build_compact_current_state(
+            trellis_dir,
+            hook_input,
+            spec_index_paths,
+            code_root=code_root,
+            has_local_trellis_path=has_local_trellis_path,
+        )
+    )
     output.write("\n</current-state>\n\n")
 
     output.write("<trellis-workflow>\n")
@@ -661,6 +784,8 @@ Context loaded. Follow <task-status>. Load workflow/spec/task details only when 
 </ready>""")
 
     context = output.getvalue()
+    if not has_local_trellis_path and trellis_dir.is_dir():
+        context = _rewrite_shared_trellis_paths(context, project_dir)
     result = {
         "suppressOutput": True,
         "systemMessage": f"Trellis context injected ({len(context)} chars)",

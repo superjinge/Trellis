@@ -1,13 +1,35 @@
 /* global console, process */
-import { existsSync, readFileSync, readdirSync, statSync } from "fs"
+import { existsSync, lstatSync, readFileSync, readdirSync, statSync } from "fs"
 import { join, relative } from "path"
 import { execFileSync } from "child_process"
 import { platform } from "os"
-import { debugLog } from "./trellis-context.js"
+import { debugLog, findTrellisRoots, probeMainWorktreeRoot } from "./trellis-context.js"
 
 const PYTHON_CMD = platform() === "win32" ? "python" : "python3"
 const WORKFLOW_ID_RE = /^[A-Za-z0-9_-]+$/
 const DEFAULT_WORKFLOW_RE = /^default_workflow:\s*(['"]?)([A-Za-z0-9_-]+)\1\s*(?:#.*)?$/m
+
+function isGitFile(dir) {
+  try {
+    return lstatSync(join(dir, ".git")).isFile()
+  } catch {
+    return false
+  }
+}
+
+function resolveSessionRoots(ctx, directory = null) {
+  if (ctx && typeof ctx.trellisRoot === "string" && typeof ctx.codeRoot === "string") {
+    return {
+      codeRoot: ctx.codeRoot,
+      trellisRoot: ctx.trellisRoot,
+      hasLocalTrellisPath: ctx.hasLocalTrellisPath !== false,
+    }
+  }
+  const baseDir = directory || ctx?.directory || ""
+  const found = findTrellisRoots(baseDir)
+  if (found) return found
+  return { codeRoot: baseDir, trellisRoot: baseDir, hasLocalTrellisPath: true }
+}
 
 function libraryVariant(directory, workflowId) {
   if (!workflowId || !WORKFLOW_ID_RE.test(workflowId)) return ""
@@ -20,16 +42,34 @@ function libraryVariant(directory, workflowId) {
   return ""
 }
 
-// Personal override id from the gitignored .developer file (`workflow=<id>`
-// line). "" when absent/unreadable. Never throws.
-function developerWorkflowId(directory) {
+function readDeveloperField(devFile, prefix) {
   try {
-    const text = readFileSync(join(directory, ".trellis", ".developer"), "utf-8")
+    const text = readFileSync(devFile, "utf-8")
     for (const line of text.split(/\r?\n/)) {
-      if (line.startsWith("workflow=")) return line.slice("workflow=".length).trim()
+      if (line.startsWith(prefix)) return line.slice(prefix.length).trim()
     }
   } catch {
-    // No .developer / unreadable — no personal override.
+    // Missing/unreadable .developer file.
+  }
+  return ""
+}
+
+// Personal override id from the gitignored .developer file (`workflow=<id>`
+// line), falling back to main_worktree_root in linked worktrees. Never throws.
+function developerWorkflowId(trellisRoot, codeRoot = null) {
+  if (codeRoot && codeRoot !== trellisRoot) {
+    const localWf = readDeveloperField(join(codeRoot, ".trellis", ".developer"), "workflow=")
+    if (localWf) return localWf
+  }
+  const trellisWf = readDeveloperField(join(trellisRoot, ".trellis", ".developer"), "workflow=")
+  if (trellisWf) return trellisWf
+  const wtBase = codeRoot || trellisRoot
+  if (wtBase && isGitFile(wtBase)) {
+    const mainRoot = probeMainWorktreeRoot(wtBase)
+    if (mainRoot) {
+      const mainWf = readDeveloperField(join(mainRoot, ".trellis", ".developer"), "workflow=")
+      if (mainWf) return mainWf
+    }
   }
   return ""
 }
@@ -63,7 +103,8 @@ function configDefaultWorkflowId(directory) {
  * Never throws.
  */
 export function resolveWorkflowMd(ctx, directory, platformInput = null) {
-  const globalPath = join(directory, ".trellis", "workflow.md")
+  const { codeRoot, trellisRoot } = resolveSessionRoots(ctx, directory)
+  const globalPath = join(trellisRoot, ".trellis", "workflow.md")
 
   // 1. Per-task pin (session-bound explicit choice).
   let workflowId = ""
@@ -81,7 +122,7 @@ export function resolveWorkflowMd(ctx, directory, platformInput = null) {
     workflowId = ""
   }
   if (workflowId) {
-    const pinned = libraryVariant(directory, workflowId)
+    const pinned = libraryVariant(trellisRoot, workflowId)
     if (pinned) return pinned
     console.error(
       `Warning: active task selects workflow ${JSON.stringify(workflowId)} but .trellis/workflows/ has no matching file; using default workflow resolution`,
@@ -90,9 +131,9 @@ export function resolveWorkflowMd(ctx, directory, platformInput = null) {
 
   // 2. Personal override, then 3. team default — silent on miss (defaults,
   // not an explicit per-task choice). 4. Global fallback.
-  const personal = libraryVariant(directory, developerWorkflowId(directory))
+  const personal = libraryVariant(trellisRoot, developerWorkflowId(trellisRoot, codeRoot))
   if (personal) return personal
-  const team = libraryVariant(directory, configDefaultWorkflowId(directory))
+  const team = libraryVariant(trellisRoot, configDefaultWorkflowId(trellisRoot))
   if (team) return team
   return globalPath
 }
@@ -213,14 +254,14 @@ function getTaskStatus(ctx, platformInput = null) {
   )
 }
 
-function loadTrellisConfig(directory, contextKey = null) {
-  const scriptPath = join(directory, ".trellis", "scripts", "get_context.py")
+function loadTrellisConfig(trellisRoot, contextKey = null, codeRoot = null) {
+  const scriptPath = join(trellisRoot, ".trellis", "scripts", "get_context.py")
   if (!existsSync(scriptPath)) {
     return { isMonorepo: false, packages: {}, specScope: null, activeTaskPackage: null, defaultPackage: null }
   }
   try {
     const output = execFileSync(PYTHON_CMD, [scriptPath, "--mode", "packages", "--json"], {
-      cwd: directory,
+      cwd: codeRoot || trellisRoot,
       timeout: 5000,
       encoding: "utf-8",
       stdio: ["pipe", "pipe", "pipe"],
@@ -370,14 +411,24 @@ function collectSpecIndexPaths(directory, allowedPkgs) {
   return paths
 }
 
-function readDeveloper(directory) {
-  try {
-    const content = readFileSync(join(directory, ".trellis", ".developer"), "utf-8")
-    for (const line of content.split(/\r?\n/)) {
-      if (line.startsWith("name=")) return line.slice("name=".length).trim()
+function readDeveloper(trellisRoot, codeRoot = null) {
+  const envDev = typeof process.env.TRELLIS_DEVELOPER === "string"
+    ? process.env.TRELLIS_DEVELOPER.trim()
+    : ""
+  if (envDev) return envDev
+  if (codeRoot && codeRoot !== trellisRoot) {
+    const localName = readDeveloperField(join(codeRoot, ".trellis", ".developer"), "name=")
+    if (localName) return localName
+  }
+  const trellisName = readDeveloperField(join(trellisRoot, ".trellis", ".developer"), "name=")
+  if (trellisName) return trellisName
+  const wtBase = codeRoot || trellisRoot
+  if (wtBase && isGitFile(wtBase)) {
+    const mainRoot = probeMainWorktreeRoot(wtBase)
+    if (mainRoot) {
+      const mainName = readDeveloperField(join(mainRoot, ".trellis", ".developer"), "name=")
+      if (mainName) return mainName
     }
-  } catch {
-    // Ignore missing developer file
   }
   return "(not initialized)"
 }
@@ -395,16 +446,32 @@ function runGit(directory, args) {
   }
 }
 
-function buildCompactCurrentState(ctx, platformInput, specIndexPaths) {
-  const directory = ctx.directory
-  const lines = []
-  lines.push(`Developer: ${readDeveloper(directory)}`)
+function rewriteSharedTrellisPaths(text, trellisRoot) {
+  const prefix = trellisRoot.replace(/\\/g, "/")
+  return text
+    .replaceAll("./.trellis/", `${prefix}/.trellis/`)
+    .replace(/^(- )\.trellis\/spec\//gm, `$1${prefix}/.trellis/spec/`)
+    .replace(/^(Full guide: )\.trellis\//gm, `$1${prefix}/.trellis/`)
+    .replace(/^(Current task: )\.trellis\//gm, `$1${prefix}/.trellis/`)
+    .replace(/^(Journal: )\.trellis\//gm, `$1${prefix}/.trellis/`)
+}
 
-  const branch = runGit(directory, ["branch", "--show-current"]) || "(detached)"
-  const dirtyCount = runGit(directory, ["status", "--porcelain"])
+function buildCompactCurrentState(ctx, platformInput, specIndexPaths) {
+  const { codeRoot, trellisRoot, hasLocalTrellisPath } = resolveSessionRoots(ctx)
+  const lines = []
+  const developer = readDeveloper(trellisRoot, codeRoot)
+  lines.push(`Developer: ${developer}`)
+
+  const branch = runGit(codeRoot, ["branch", "--show-current"]) || "(detached)"
+  const dirtyCount = runGit(codeRoot, ["status", "--porcelain"])
     .split(/\r?\n/)
     .filter(line => line.trim()).length
   lines.push(`Git: branch ${branch}; ${dirtyCount === 0 ? "clean" : `dirty ${dirtyCount} paths`}.`)
+  if (!hasLocalTrellisPath && existsSync(join(trellisRoot, ".trellis"))) {
+    lines.push(
+      `Worktree checkout: ${codeRoot.replace(/\\/g, "/")} | Shared Trellis root: ${trellisRoot.replace(/\\/g, "/")}/.trellis`,
+    )
+  }
 
   const active = ctx.getActiveTask(platformInput)
   if (active.taskPath) {
@@ -427,7 +494,7 @@ function buildCompactCurrentState(ctx, platformInput, specIndexPaths) {
     lines.push("Current task: none.")
   }
 
-  const tasksDir = join(directory, ".trellis", "tasks")
+  const tasksDir = join(trellisRoot, ".trellis", "tasks")
   if (existsSync(tasksDir)) {
     try {
       const activeTasks = readdirSync(tasksDir, { withFileTypes: true })
@@ -438,8 +505,7 @@ function buildCompactCurrentState(ctx, platformInput, specIndexPaths) {
     }
   }
 
-  const developer = readDeveloper(directory)
-  const workspaceDir = join(directory, ".trellis", "workspace", developer)
+  const workspaceDir = join(trellisRoot, ".trellis", "workspace", developer)
   if (developer !== "(not initialized)" && existsSync(workspaceDir)) {
     try {
       const journals = readdirSync(workspaceDir)
@@ -494,12 +560,13 @@ function filterPlatformBlocks(content, platformName) {
 }
 
 export function buildSessionContext(ctx, platformInput = null) {
-  const directory = ctx.directory
+  const { codeRoot, trellisRoot, hasLocalTrellisPath } = resolveSessionRoots(ctx)
+  const directory = trellisRoot
   const contextKey = typeof ctx.getContextKey === "function"
     ? ctx.getContextKey(platformInput)
     : null
 
-  const config = loadTrellisConfig(directory, contextKey)
+  const config = loadTrellisConfig(trellisRoot, contextKey, codeRoot)
   const allowedPkgs = resolveSpecScope(config)
   const paths = collectSpecIndexPaths(directory, allowedPkgs)
 
@@ -623,7 +690,11 @@ Trellis compact SessionStart context. Use it to orient the session; load details
 Context loaded. Follow <task-status>. Load workflow/spec/task details only when needed.
 </ready>`)
 
-  return parts.join("\n\n")
+  const joined = parts.join("\n\n")
+  if (!hasLocalTrellisPath && existsSync(join(trellisRoot, ".trellis"))) {
+    return rewriteSharedTrellisPaths(joined, trellisRoot)
+  }
+  return joined
 }
 
 function getTrellisMetadata(metadata) {
