@@ -25,6 +25,8 @@ DIR_TASKS = "tasks"
 DIR_RUNTIME = ".runtime"
 DIR_SESSIONS = "sessions"
 DIR_SHELL_TICKETS = "shell-tickets"
+DIR_ARCHIVED_BRANCH_HINTS = "archived-branch-hints"
+ARCHIVED_BRANCH_HINT_TTL_SECONDS = 900
 # Pre-0.6.13 name, when the bridge was Cursor-only. Still read so a session that
 # was mid-command across an upgrade does not silently degrade; never written.
 # Tickets are 30-second ephemera, so the old directory ages out by itself —
@@ -33,7 +35,7 @@ DIR_SHELL_TICKETS = "shell-tickets"
 # platform that works today.
 DIR_LEGACY_CURSOR_SHELL_TICKETS = "cursor-shell"
 SHELL_TICKET_TTL_SECONDS = 30
-TASK_SESSION_COMMANDS = {"create", "start", "current", "finish"}
+TASK_SESSION_COMMANDS = {"create", "start", "current", "finish", "workflow"}
 
 _SESSION_KEYS = ("session_id", "sessionId", "sessionID")
 _CONVERSATION_KEYS = ("conversation_id", "conversationId", "conversationID")
@@ -868,3 +870,119 @@ def get_current_task_source(
     """Return (`source_type`, `context_key`, `task_path`) for compatibility."""
     active = resolve_active_task(repo_root, platform_input, platform)
     return active.source_type, active.context_key, active.task_path
+
+
+# =============================================================================
+# Archived Linked-Worktree Branch Hints (scoped per context_key, consume-once)
+# =============================================================================
+
+
+def _archived_branch_hints_dir(repo_root: Path) -> Path:
+    return repo_root / DIR_WORKFLOW / DIR_RUNTIME / DIR_ARCHIVED_BRANCH_HINTS
+
+
+def _archived_branch_hint_path(repo_root: Path, context_key: str | None) -> Path:
+    name = f"{_hash_value(context_key)}.json" if context_key else "_default.json"
+    return _archived_branch_hints_dir(repo_root) / name
+
+
+def _prune_expired_archived_branch_hints(
+    hints_dir: Path,
+    now: float,
+    ttl_seconds: int = ARCHIVED_BRANCH_HINT_TTL_SECONDS,
+) -> None:
+    """Opportunistically delete expired hint files (best-effort)."""
+    if not hints_dir.is_dir():
+        return
+    try:
+        for idx, path in enumerate(hints_dir.glob("*.json")):
+            if idx >= 50:
+                break
+            data = _read_json(path)
+            if data is None:
+                _remove_file(path)
+                continue
+            archived_at = data.get("archived_at_epoch")
+            if not isinstance(archived_at, (int, float)) or (
+                now - archived_at > ttl_seconds
+            ):
+                _remove_file(path)
+    except OSError:
+        pass
+
+
+def record_archived_worktree_branch_hint(
+    repo_root: Path,
+    *,
+    task_name: str,
+    branch: str,
+    worktree_path: str,
+    context_key: str | None = None,
+) -> bool:
+    """Persist a short-lived, context-scoped linked-worktree branch hint."""
+    resolved_ctx = (
+        _string_value(context_key)
+        if context_key is not None
+        else resolve_context_key()
+    )
+    now = time.time()
+    hints_dir = _archived_branch_hints_dir(repo_root)
+    _prune_expired_archived_branch_hints(hints_dir, now)
+    hint_path = _archived_branch_hint_path(repo_root, resolved_ctx)
+    return _write_json(
+        hint_path,
+        {
+            "task": task_name,
+            "branch": branch,
+            "worktree_path": worktree_path,
+            "context_key": resolved_ctx,
+            "archived_at_epoch": now,
+        },
+    )
+
+
+def consume_archived_worktree_branch_hint(
+    repo_root: Path,
+    *,
+    context_key: str | None = None,
+    ttl_seconds: int = ARCHIVED_BRANCH_HINT_TTL_SECONDS,
+) -> str | None:
+    """Read and atomically consume the archived linked-worktree branch hint.
+
+    Scoped by ``context_key`` hash so concurrent sessions cannot overwrite or
+    bleed into one another. When ``saved_ctx`` is non-empty, ``current_ctx``
+    must strictly equal ``saved_ctx``. Always deletes the matched hint file on
+    read so subsequent unrelated sessions cannot reuse it.
+    """
+    current_ctx = (
+        _string_value(context_key)
+        if context_key is not None
+        else resolve_context_key()
+    )
+    hint_path = _archived_branch_hint_path(repo_root, current_ctx)
+    if not hint_path.is_file():
+        return None
+
+    data = _read_json(hint_path)
+    if data is None:
+        _remove_file(hint_path)
+        return None
+
+    saved_ctx = _string_value(data.get("context_key"))
+    if saved_ctx and saved_ctx != current_ctx:
+        return None
+
+    # Consume-once: remove atomically before returning.
+    _remove_file(hint_path)
+
+    archived_at = data.get("archived_at_epoch")
+    if not isinstance(archived_at, (int, float)) or (
+        time.time() - archived_at > ttl_seconds
+    ):
+        return None
+
+    wt = _string_value(data.get("worktree_path"))
+    br = _string_value(data.get("branch"))
+    if not wt or not br:
+        return None
+    return br

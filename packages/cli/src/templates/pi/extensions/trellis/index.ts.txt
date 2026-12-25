@@ -1285,15 +1285,32 @@ function workflowBreadcrumb(root: string, key: string | null): string {
   let header = "Status: no_task",
     lookup = "no_task";
   if (dir) {
+    const dirName = dir.split(/[\\/]/).pop() ?? dir;
+    let resolvedStatus = "";
+    let resolvedId = dirName;
     try {
-      const d = JSON.parse(readText(join(dir, "task.json"))) as JsonObject;
-      const status = str(d.status) ?? "";
-      const id = str(d.id) ?? dir.split(/[\\/]/).pop() ?? "";
-      if (status) {
-        header = `Task: ${id} (${status})`;
-        lookup = status;
+      const rawText = readText(join(dir, "task.json"));
+      if (rawText) {
+        const parsed: unknown = JSON.parse(rawText);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          const d = parsed as JsonObject;
+          const status = (str(d.status) ?? "").trim();
+          if (status) {
+            resolvedStatus = status;
+            resolvedId = str(d.id) ?? dirName;
+          }
+        }
       }
-    } catch {}
+    } catch {
+      // Malformed task.json falls through to task_error below.
+    }
+    if (resolvedStatus) {
+      header = `Task: ${resolvedId} (${resolvedStatus})`;
+      lookup = resolvedStatus;
+    } else {
+      header = `Task: ${dirName} (task_error)`;
+      lookup = "task_error";
+    }
   }
   const body = templates[lookup] ?? "Refer to workflow.md for current step.";
   return `<workflow-state>\n${header}\n${body}\n</workflow-state>`;

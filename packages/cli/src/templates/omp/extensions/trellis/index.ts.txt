@@ -251,19 +251,29 @@ function resolveActiveTaskStatus(
    const taskDir = resolveProjectFile(projectRoot, currentTask, resolveTrustedRoots(projectRoot));
    if (!taskDir) return { status: "no_task", taskDir: null, taskTitle: null };
    const taskJsonPath = join(taskDir, "task.json");
-   if (!existsSync(taskJsonPath)) return { status: "no_task", taskDir: null, taskTitle: null };
+   if (!existsSync(taskJsonPath)) return { status: "task_error", taskDir, taskTitle: null };
 
-   let taskData: Record<string, unknown>;
+   let parsed: unknown;
    try {
-      taskData = JSON.parse(readFileSync(taskJsonPath, "utf-8"));
+      parsed = JSON.parse(readFileSync(taskJsonPath, "utf-8"));
    } catch {
-      return { status: "no_task", taskDir: null, taskTitle: null };
+      return { status: "task_error", taskDir, taskTitle: null };
+   }
+   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { status: "task_error", taskDir, taskTitle: null };
+   }
+
+   const taskData = parsed as Record<string, unknown>;
+   const rawStatus = typeof taskData.status === "string" ? taskData.status.trim() : "";
+   const taskTitle = typeof taskData.title === "string" ? taskData.title : null;
+   if (!rawStatus) {
+      return { status: "task_error", taskDir, taskTitle };
    }
 
    return {
-      status: typeof taskData.status === "string" ? taskData.status : "planning",
+      status: rawStatus,
       taskDir,
-      taskTitle: typeof taskData.title === "string" ? taskData.title : null,
+      taskTitle,
    };
 }
 
@@ -818,9 +828,9 @@ class TurnContextCache {
          return { workflowMsg: this.workflowMsg };
       }
 
-      const { status } = resolveActiveTaskStatus(projectRoot, contextKey);
+      const { status, taskDir } = resolveActiveTaskStatus(projectRoot, contextKey);
 
-      const workflowPath = join(projectRoot, ".trellis", "workflow.md");
+      const workflowPath = resolveWorkflowMdPath(projectRoot, taskDir);
       let workflowMd = "";
       try { workflowMd = readFileSync(workflowPath, "utf-8"); } catch { }
 
@@ -845,6 +855,74 @@ class TurnContextCache {
       this.timestamp = now;
       return { workflowMsg: this.workflowMsg };
    }
+}
+
+// ---------------------------------------------------------------------------
+// Multi-workflow resolution (mirrors common/workflow_selection.py)
+// ---------------------------------------------------------------------------
+
+const WORKFLOW_ID_RE = /^[A-Za-z0-9_-]+$/;
+const DEFAULT_WORKFLOW_RE = /^default_workflow:\s*(['"]?)([A-Za-z0-9_-]+)\1\s*(?:#.*)?$/m;
+
+function workflowVariantPath(projectRoot: string, workflowId: string): string | null {
+   if (!workflowId || !WORKFLOW_ID_RE.test(workflowId)) return null;
+   const candidate = join(projectRoot, ".trellis", "workflows", `${workflowId}.md`);
+   try {
+      return statSync(candidate).isFile() ? candidate : null;
+   } catch {
+      return null;
+   }
+}
+
+function readDeveloperWorkflowId(projectRoot: string): string {
+   try {
+      const text = readFileSync(join(projectRoot, ".trellis", ".developer"), "utf-8");
+      for (const line of text.split(/\r?\n/)) {
+         if (line.startsWith("workflow=")) return line.slice("workflow=".length).trim();
+      }
+   } catch {
+      // No .developer file
+   }
+   return "";
+}
+
+function readConfigDefaultWorkflowId(projectRoot: string): string {
+   try {
+      const text = readFileSync(join(projectRoot, ".trellis", "config.yaml"), "utf-8");
+      const m = text.match(DEFAULT_WORKFLOW_RE);
+      if (m?.[2]) return m[2];
+   } catch {
+      // No config.yaml
+   }
+   return "";
+}
+
+/**
+ * Resolve active workflow markdown path using Trellis 4-level precedence:
+ *   1. Active task `task.json` `workflow` -> `.trellis/workflows/<id>.md`
+ *   2. Personal `.trellis/.developer` `workflow=<id>`
+ *   3. Team `.trellis/config.yaml` `default_workflow`
+ *   4. Global `.trellis/workflow.md`
+ */
+function resolveWorkflowMdPath(projectRoot: string, taskDir: string | null): string {
+   if (taskDir) {
+      let workflowId = "";
+      try {
+         const taskData = JSON.parse(readFileSync(join(taskDir, "task.json"), "utf-8")) as Record<string, unknown>;
+         if (typeof taskData.workflow === "string") workflowId = taskData.workflow.trim();
+      } catch {
+         workflowId = "";
+      }
+      if (workflowId) {
+         const pinned = workflowVariantPath(projectRoot, workflowId);
+         if (pinned) return pinned;
+      }
+   }
+   const personal = workflowVariantPath(projectRoot, readDeveloperWorkflowId(projectRoot));
+   if (personal) return personal;
+   const team = workflowVariantPath(projectRoot, readConfigDefaultWorkflowId(projectRoot));
+   if (team) return team;
+   return join(projectRoot, ".trellis", "workflow.md");
 }
 
 // ---------------------------------------------------------------------------

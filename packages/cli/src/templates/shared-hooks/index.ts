@@ -28,7 +28,8 @@ export type SharedHookName =
   | "session-start.py"
   | "inject-shell-session-context.py"
   | "inject-workflow-state.py"
-  | "inject-subagent-context.py";
+  | "inject-subagent-context.py"
+  | "guard-workflow-write.py";
 
 export type SharedHookPlatform =
   | "antigravity"
@@ -102,11 +103,13 @@ export const SHARED_HOOKS_BY_PLATFORM: Record<
     "inject-shell-session-context.py",
     "inject-workflow-state.py",
     "inject-subagent-context.py",
+    "guard-workflow-write.py",
   ],
   claude: [
     "session-start.py",
     "inject-workflow-state.py",
     "inject-subagent-context.py",
+    "guard-workflow-write.py",
   ],
   cursor: [
     "session-start.py",

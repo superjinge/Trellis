@@ -62,11 +62,13 @@ from common.paths import (
     get_developer,
     get_workspace_dir,
 )
+from common.active_task import consume_archived_worktree_branch_hint
 from common.developer import ensure_developer, ensure_workspace_scaffold
 from common.git import branch_exists_locally, run_git
 from common.io import write_text_atomic
 from common.log import Colors, colored
 from common.safe_commit import (
+    paths_ignored_by_gitignore,
     print_gitignore_warning,
     safe_git_add,
     safe_trellis_paths_to_add,
@@ -217,6 +219,11 @@ def branch_ref_exists(repo_root: Path, branch: str) -> bool:
         if rc == 0:
             return True
     return False
+
+
+def _consume_archived_worktree_branch_hint(repo_root: Path) -> str | None:
+    """Return and consume a recently archived linked-worktree branch hint."""
+    return consume_archived_worktree_branch_hint(repo_root)
 
 
 def resolve_session_branch(
@@ -1127,6 +1134,12 @@ def _auto_commit_workspace(repo_root: Path) -> str:
         print("[OK] No workspace changes to commit.", file=sys.stderr)
         return COMMIT_SKIPPED
 
+    # If any concrete target path is excluded by `.gitignore`, skip `git add`
+    # cleanly without retrying `-f` or returning COMMIT_FAILED.
+    if paths_ignored_by_gitignore(paths, repo_root):
+        print_gitignore_warning(paths)
+        return COMMIT_BLOCKED
+
     success, _, err = safe_git_add(paths, repo_root)
     if not success:
         if err and "ignored by" in err.lower():
@@ -1532,6 +1545,10 @@ def main() -> int:
         package = resolve_package(task_package, repo_root)
 
     branch = resolve_session_branch(repo_root, args.branch, task_data)
+    if not args.branch and task_data is None:
+        hinted_branch = _consume_archived_worktree_branch_hint(repo_root)
+        if hinted_branch and branch_ref_exists(repo_root, hinted_branch):
+            branch = hinted_branch
 
     return add_session(
         args.title, args.commit, args.summary,

@@ -23,7 +23,8 @@ Usage:
     python3 task.py list-archive [month]        # List archived tasks
     python3 task.py add-subtask <parent-dir> <child-dir>     # Link child to parent
     python3 task.py remove-subtask <parent-dir> <child-dir>  # Unlink child from parent
-    python3 task.py spec-check [--json] [--strict]           # Check .trellis/spec/ health
+    python3 task.py spec-check [--json] [--strict] [--drift] # Check .trellis/spec/ health & drift
+    python3 task.py workflow-check [<id>|--all] [--file <p>] [--strict] [--json]  # Validate workflow contracts
 """
 
 from __future__ import annotations
@@ -58,7 +59,18 @@ from common.io import (
 )
 from common.task_utils import active_task_conflict, resolve_task_dir, run_task_hooks
 from common.tasks import iter_active_tasks, children_progress
-from common.workflow_selection import WORKFLOW_ID_RE, workflow_md_for_task
+from common.workflow_check import (
+    check_workflow_file,
+    cmd_workflow_check,
+    format_workflow_issues,
+)
+from common.workflow_selection import (
+    DIR_WORKFLOWS,
+    WORKFLOW_ID_RE,
+    get_active_workflow_capabilities,
+    workflow_md_for_task,
+    workflow_relative_path,
+)
 
 # Import command handlers from split modules (also re-exports for plan.py compatibility)
 from common.task_store import (
@@ -208,12 +220,96 @@ def cmd_start(args: argparse.Namespace) -> int:
         print("Hint: Use task name (e.g., 'my-task') or full path (e.g., '.trellis/tasks/01-31-my-task')")
         return 1
 
+    # Fail-closed workflow contract gate: refuse to start a task whose resolved
+    # workflow file violates runtime parser contracts (W01-W06/W08).
+    # 1. If task.json explicitly pins `workflow`, it MUST be a valid id whose
+    #    `.trellis/workflows/<id>.md` exists and passes validation (never fall
+    #    back silently to `.trellis/workflow.md`).
+    # 2. Library variants (`.trellis/workflows/<id>.md`) are ALWAYS strictly gated.
+    # 3. For the global `.trellis/workflow.md`, preserve compatibility ONLY for
+    #    non-empty 1-2 line test fixtures in uninitialized repos (no `.trellis/.version`)
+    #    that contain no Trellis workflow markers; never allow an emptied workflow.md.
+    task_json_precheck = full_path / FILE_TASK_JSON
+    explicit_task_wf: str | None = None
+    if task_json_precheck.is_file():
+        precheck_data, _ = read_json_checked(task_json_precheck)
+        if isinstance(precheck_data, dict):
+            raw_wf_field = precheck_data.get("workflow")
+            if raw_wf_field is not None and raw_wf_field != "":
+                if not isinstance(raw_wf_field, str) or not WORKFLOW_ID_RE.match(raw_wf_field):
+                    print(
+                        colored(
+                            f"Error: cannot start task because task.json has invalid workflow id {raw_wf_field!r} "
+                            "(allowed: [A-Za-z0-9_-]+).",
+                            Colors.RED,
+                        ),
+                        file=sys.stderr,
+                    )
+                    return 1
+                explicit_task_wf = raw_wf_field
+                pinned_path = repo_root / DIR_WORKFLOW / DIR_WORKFLOWS / f"{explicit_task_wf}.md"
+                if not pinned_path.is_file():
+                    print(
+                        colored(
+                            f"Error: cannot start task because pinned workflow '{explicit_task_wf}' "
+                            f"({DIR_WORKFLOW}/{DIR_WORKFLOWS}/{explicit_task_wf}.md) does not exist.",
+                            Colors.RED,
+                        ),
+                        file=sys.stderr,
+                    )
+                    return 1
+
+    workflow_path = workflow_md_for_task(repo_root, full_path)
+    if workflow_path.is_file():
+        is_library_variant = workflow_path.parent.name == DIR_WORKFLOWS
+        should_validate = is_library_variant or explicit_task_wf is not None
+        if not should_validate:
+            try:
+                raw_wf = workflow_path.read_text(encoding="utf-8")
+            except OSError:
+                raw_wf = ""
+            non_empty = [ln for ln in raw_wf.splitlines() if ln.strip()]
+            has_trellis_marker = any(
+                token in raw_wf
+                for token in ("## ", "[workflow-state:", "[trellis-continuation]", "#### ")
+            )
+            has_version_marker = (repo_root / DIR_WORKFLOW / ".version").is_file()
+            is_minimal_test_stub = (
+                not has_version_marker
+                and 1 <= len(non_empty) <= 2
+                and not has_trellis_marker
+            )
+            should_validate = not is_minimal_test_stub
+        if should_validate:
+            wf_report = check_workflow_file(workflow_path, repo_root=repo_root)
+            if not wf_report["ok"]:
+                wf_label = workflow_relative_path(repo_root, workflow_path)
+                print(
+                    colored(
+                        f"Error: cannot start task because workflow '{wf_label}' failed contract validation.",
+                        Colors.RED,
+                    ),
+                    file=sys.stderr,
+                )
+                print(format_workflow_issues(wf_report, wf_label), file=sys.stderr)
+                print(
+                    f"Fix the workflow and re-verify with: python3 ./{DIR_WORKFLOW}/scripts/task.py workflow-check",
+                    file=sys.stderr,
+                )
+                return 1
+
     # Context-manifest gate (#573): a seeded-but-uncurated implement/check
     # manifest means every sub-agent dispatched for this task runs with zero
     # spec context, and nothing downstream surfaces that to the main session.
     # An absent manifest is not gated — create seeds the files only on
     # sub-agent-capable platforms, so absence means no sub-agent reads them.
-    if not getattr(args, "allow_empty_context", False):
+    # Workflows declaring `require_context_manifests: false` in frontmatter
+    # exempt this gate automatically (e.g. verify-only workflows).
+    capabilities = get_active_workflow_capabilities(repo_root, full_path)
+    if (
+        not getattr(args, "allow_empty_context", False)
+        and capabilities.require_context_manifests
+    ):
         empty_manifests = [
             name
             for name in ("implement.jsonl", "check.jsonl")
@@ -437,6 +533,24 @@ def cmd_workflow(args: argparse.Namespace) -> int:
                 Colors.RED,
             ))
             return 1
+        variant_path = repo_root / DIR_WORKFLOW / DIR_WORKFLOWS / f"{workflow_id}.md"
+        if variant_path.is_file():
+            wf_report = check_workflow_file(variant_path, repo_root=repo_root)
+            if not wf_report["ok"]:
+                wf_label = workflow_relative_path(repo_root, variant_path)
+                print(
+                    colored(
+                        f"Error: cannot bind workflow '{workflow_id}' because '{wf_label}' failed contract validation.",
+                        Colors.RED,
+                    ),
+                    file=sys.stderr,
+                )
+                print(format_workflow_issues(wf_report, wf_label), file=sys.stderr)
+                print(
+                    f"Fix the workflow and re-verify with: python3 ./{DIR_WORKFLOW}/scripts/task.py workflow-check {workflow_id}",
+                    file=sys.stderr,
+                )
+                return 1
         data["workflow"] = workflow_id
         if not write_json(task_json_path, data):
             print(colored("Error: failed to update task.json", Colors.RED))
@@ -661,7 +775,8 @@ Usage:
   python3 task.py remove-subtask <parent> <child>    Unlink child from parent
   python3 task.py list [--mine] [--status <status>] [--json]  List tasks
   python3 task.py list-archive [YYYY-MM]             List archived tasks
-  python3 task.py spec-check [--json] [--strict]     Audit .trellis/spec/ health & budgets
+  python3 task.py spec-check [--json] [--strict] [--drift]  Audit .trellis/spec/ health, budgets & drift
+  python3 task.py workflow-check [<id>|--all] [--file <p>] [--strict] [--json]  Validate workflow contracts
 
 Monorepo options:
   --package <pkg>      Package name (validated against config.yaml packages)
@@ -733,7 +848,7 @@ def main() -> int:
         )
         print("See .trellis/workflow.md planning artifact guidance or run:", file=sys.stderr)
         print(
-            "  python3 ./.trellis/scripts/get_context.py --mode phase --step 1",
+            "  python3 ./.trellis/scripts/get_context.py --mode phase --step 1.1",
             file=sys.stderr,
         )
         print(
@@ -915,7 +1030,7 @@ def main() -> int:
     # spec-check
     p_speccheck = subparsers.add_parser(
         "spec-check",
-        help="Audit .trellis/spec/ size budgets, links, orphans, and paths globs",
+        help="Audit .trellis/spec/ size budgets, links, orphans, paths globs, and drift",
     )
     p_speccheck.add_argument(
         "--json",
@@ -927,12 +1042,60 @@ def main() -> int:
         action="store_true",
         help="Exit non-zero when hard spec issues (oversized, broken links, orphans, dead globs) exist",
     )
+    p_speccheck.add_argument(
+        "--drift",
+        action="store_true",
+        help="Check spec-to-code drift (stale specs, dead code refs, overlapping globs, placeholders)",
+    )
+
+    # workflow-check
+    p_wfcheck = subparsers.add_parser(
+        "workflow-check",
+        help="Validate workflow markdown files against runtime contracts (W01-W06, W08)",
+    )
+    p_wfcheck.add_argument(
+        "id",
+        nargs="?",
+        help="Optional workflow id (.trellis/workflows/<id>.md or 'native'); omit to check active workflow",
+    )
+    p_wfcheck.add_argument(
+        "--all",
+        action="store_true",
+        help="Validate .trellis/workflow.md and every .md file under .trellis/workflows/",
+    )
+    p_wfcheck.add_argument(
+        "--file",
+        help="Validate a specific workflow markdown file path",
+    )
+    p_wfcheck.add_argument(
+        "--strict",
+        action="store_true",
+        help="Treat warnings (e.g. W08 >1000 chars) as failures",
+    )
+    p_wfcheck.add_argument(
+        "--json",
+        action="store_true",
+        help="Output machine-readable JSON",
+    )
 
     args = parser.parse_args()
 
     if not args.command:
         show_usage()
         return 1
+
+    def _run_spec_check(parsed_args: argparse.Namespace) -> int:
+        import inspect
+
+        params = inspect.signature(cmd_spec_check).parameters
+        if "check_drift" in params or "as_json" in params:
+            return cmd_spec_check(  # type: ignore[call-arg]
+                get_repo_root(),
+                as_json=bool(getattr(parsed_args, "json", False)),
+                strict=bool(getattr(parsed_args, "strict", False)),
+                check_drift=bool(getattr(parsed_args, "drift", False)),
+            )
+        return cmd_spec_check(parsed_args)
 
     commands = {
         "create": cmd_create,
@@ -954,7 +1117,8 @@ def main() -> int:
         "remove-subtask": cmd_remove_subtask,
         "list": cmd_list,
         "list-archive": cmd_list_archive,
-        "spec-check": cmd_spec_check,
+        "spec-check": _run_spec_check,
+        "workflow-check": cmd_workflow_check,
     }
 
     if args.command in commands:

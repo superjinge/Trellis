@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic health checker for `.trellis/spec/` guidelines.
+"""Deterministic health and drift checker for `.trellis/spec/` guidelines.
 
 Checks (zero external dependencies, Python 3.9+):
 - Per-file size budgets against `context_injection.max_file_bytes` (hard cap, default 32768)
@@ -8,6 +8,11 @@ Checks (zero external dependencies, Python 3.9+):
 - Broken relative Markdown links inside spec files
 - Dead frontmatter `paths:` globs that match zero repository files
 - Clutter: `.DS_Store` files under `.trellis/` and excess `.trellis/.backup-*` directories
+- Optional drift signals (`check_drift=True` / `--drift`):
+  - `staleSpecs`: code evolved after a spec's baseline timestamp (git commit or mtime fallback)
+  - `deadCodeRefs`: backtick-quoted repo-relative source/config paths that no longer exist
+  - `overlappingGlobs`: non-index specs whose `paths:` globs match the same repo files
+  - `placeholders`: residual template placeholders outside fenced code blocks
 
 Provides:
     analyze_spec_health           - Pure report builder returning SpecHealthReport
@@ -22,9 +27,12 @@ import argparse
 import json
 import os
 import re
+import time
+from collections.abc import Iterator
 from dataclasses import dataclass
-from pathlib import Path
-from typing import Literal
+from datetime import datetime, timezone
+from pathlib import Path, PurePosixPath
+from typing import Literal, overload
 from urllib.parse import unquote
 
 from .config import (
@@ -37,14 +45,28 @@ from .log import Colors, colored
 from .paths import DIR_SPEC, DIR_WORKFLOW, get_repo_root
 
 SpecSizeStatus = Literal["ok", "soft_oversized", "oversized"]
+TimestampSource = Literal["git", "mtime"]
+
+DEFAULT_STALE_COMMITS_THRESHOLD = 5
+DEFAULT_STALE_DAYS_THRESHOLD = 14
+DEFAULT_MAX_OVERLAPPING_PAIRS = 20
+_GIT_PATHSPEC_CHUNK = 200
+_OVERLAP_SAMPLE_LIMIT = 5
 
 _BACKUP_DIR_RE = re.compile(r"^\.backup-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}$")
 _MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 _INLINE_CODE_RE = re.compile(r"`[^`]*`")
+_INLINE_CODE_SPAN_RE = re.compile(r"(?<!`)`([^`\n]+)`(?!`)")
 _FENCE_OPEN_RE = re.compile(r"^(`{3,}|~{3,})")
 _INDEX_MD_REF_RE = re.compile(
     r"(?:^|[\s`(\[])(?:\./)?([A-Za-z0-9_./%+-]+\.md)(?=$|[\s`)\]#?,;:])"
 )
+_LINE_ANCHOR_SUFFIX_RE = re.compile(r"(?::\d+(?:-\d+)?|#L\d+(?:-L?\d+)?)$")
+_PLACEHOLDER_RE = re.compile(
+    r"(?:to\s+be\s+filled|todo:\s*fill|<!--\s*placeholder\b|\[placeholder\])",
+    re.IGNORECASE,
+)
+
 _SKIP_WALK_DIRS = frozenset(
     {
         ".git",
@@ -59,6 +81,83 @@ _SKIP_WALK_DIRS = frozenset(
         "vendor",
         "DerivedData",
     }
+)
+
+_CODE_REF_EXTENSIONS = frozenset(
+    {
+        ".ts",
+        ".tsx",
+        ".mts",
+        ".cts",
+        ".js",
+        ".jsx",
+        ".mjs",
+        ".cjs",
+        ".py",
+        ".pyi",
+        ".java",
+        ".kt",
+        ".kts",
+        ".scala",
+        ".groovy",
+        ".go",
+        ".rs",
+        ".c",
+        ".cc",
+        ".cpp",
+        ".cxx",
+        ".h",
+        ".hpp",
+        ".cs",
+        ".swift",
+        ".m",
+        ".mm",
+        ".rb",
+        ".php",
+        ".ex",
+        ".exs",
+        ".dart",
+        ".lua",
+        ".zig",
+        ".vue",
+        ".svelte",
+        ".astro",
+        ".html",
+        ".htm",
+        ".css",
+        ".scss",
+        ".sass",
+        ".less",
+        ".sql",
+        ".graphql",
+        ".gql",
+        ".proto",
+        ".sh",
+        ".bash",
+        ".zsh",
+        ".ps1",
+        ".json",
+        ".jsonc",
+        ".yaml",
+        ".yml",
+        ".toml",
+        ".xml",
+        ".ini",
+        ".properties",
+        ".gradle",
+        ".cmake",
+        ".prisma",
+    }
+)
+
+_CODE_REF_INVALID_CHARS = frozenset("<>\"'{}*?[]()|;,=\\$")
+_EXAMPLE_PATH_PREFIXES = (
+    "path/to/",
+    "example/",
+    "examples/",
+    f"{DIR_WORKFLOW}/tasks/",
+    f"{DIR_WORKFLOW}/workspace/",
+    f"{DIR_WORKFLOW}/.runtime/",
 )
 
 
@@ -86,6 +185,38 @@ class DeadGlob:
 
 
 @dataclass(frozen=True)
+class StaleSpec:
+    path: str
+    commits_behind: int
+    days_stale: int
+    spec_updated_at: str
+    latest_code_commit_at: str
+    timestamp_source: TimestampSource
+    matched_file_count: int
+
+
+@dataclass(frozen=True)
+class DeadCodeRef:
+    source: str
+    target: str
+
+
+@dataclass(frozen=True)
+class OverlappingGlob:
+    spec_a: str
+    spec_b: str
+    overlap_count: int
+    sample_files: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class PlaceholderHit:
+    source: str
+    line: int
+    match: str
+
+
+@dataclass(frozen=True)
 class SpecHealthReport:
     hard_max_bytes: int
     soft_max_chars: int
@@ -96,6 +227,11 @@ class SpecHealthReport:
     dead_globs: tuple[DeadGlob, ...]
     ds_store_files: tuple[str, ...]
     backup_count: int
+    drift_checked: bool = False
+    stale_specs: tuple[StaleSpec, ...] = ()
+    dead_code_refs: tuple[DeadCodeRef, ...] = ()
+    overlapping_globs: tuple[OverlappingGlob, ...] = ()
+    placeholders: tuple[PlaceholderHit, ...] = ()
 
     @property
     def oversized_files(self) -> list[SpecFileReport]:
@@ -121,12 +257,22 @@ class SpecHealthReport:
         )
 
     @property
+    def drift_issue_count(self) -> int:
+        return (
+            len(self.stale_specs)
+            + len(self.dead_code_refs)
+            + len(self.overlapping_globs)
+            + len(self.placeholders)
+        )
+
+    @property
     def total_issue_count(self) -> int:
         return (
             self.hard_issue_count
             + len(self.soft_oversized_files)
             + len(self.ds_store_files)
             + (1 if self.excess_backups > 0 else 0)
+            + self.drift_issue_count
         )
 
     def to_dict(self) -> dict[str, object]:
@@ -149,6 +295,12 @@ class SpecHealthReport:
                 "dsStoreCount": len(self.ds_store_files),
                 "backupCount": self.backup_count,
                 "excessBackups": self.excess_backups,
+                "driftChecked": self.drift_checked,
+                "staleSpecCount": len(self.stale_specs),
+                "deadCodeRefCount": len(self.dead_code_refs),
+                "overlappingGlobCount": len(self.overlapping_globs),
+                "placeholderCount": len(self.placeholders),
+                "driftIssues": self.drift_issue_count,
                 "totalIssues": self.total_issue_count,
             },
             "oversized": [
@@ -177,17 +329,47 @@ class SpecHealthReport:
                 {"source": d.source, "pattern": d.pattern} for d in self.dead_globs
             ],
             "dsStoreFiles": list(self.ds_store_files),
+            "staleSpecs": [
+                {
+                    "path": s.path,
+                    "commitsBehind": s.commits_behind,
+                    "daysStale": s.days_stale,
+                    "specUpdatedAt": s.spec_updated_at,
+                    "latestCodeCommitAt": s.latest_code_commit_at,
+                    "timestampSource": s.timestamp_source,
+                    "matchedFileCount": s.matched_file_count,
+                }
+                for s in self.stale_specs
+            ],
+            "deadCodeRefs": [
+                {"source": r.source, "target": r.target} for r in self.dead_code_refs
+            ],
+            "overlappingGlobs": [
+                {
+                    "specA": o.spec_a,
+                    "specB": o.spec_b,
+                    "overlapCount": o.overlap_count,
+                    "sampleFiles": list(o.sample_files),
+                }
+                for o in self.overlapping_globs
+            ],
+            "placeholders": [
+                {"source": p.source, "line": p.line, "match": p.match}
+                for p in self.placeholders
+            ],
         }
 
 
 # =============================================================================
-# Frontmatter, Links & Glob Matching
+# Frontmatter, Markdown Body & Glob Matching
 # =============================================================================
 
 
 def _strip_quotes(raw: str) -> str:
     s = raw.strip()
-    if len(s) >= 2 and ((s[0] == '"' and s[-1] == '"') or (s[0] == "'" and s[-1] == "'")):
+    if len(s) >= 2 and (
+        (s[0] == '"' and s[-1] == '"') or (s[0] == "'" and s[-1] == "'")
+    ):
         return s[1:-1].strip()
     return s
 
@@ -289,23 +471,23 @@ def extract_frontmatter_paths(markdown: str) -> tuple[str, ...]:
     return tuple(paths)
 
 
-def _extract_relative_md_links(markdown: str) -> list[str]:
-    """Extract relative `.md` targets outside frontmatter and code blocks."""
+def _iter_body_lines(markdown: str) -> Iterator[tuple[int, str]]:
+    """Yield `(1_based_line_no, line)` outside leading frontmatter and fenced code blocks."""
     lines = markdown.splitlines()
     idx = 0
     if lines and lines[0].strip() == "---":
-        idx = 1
-        while idx < len(lines) and lines[idx].strip() not in ("---", "..."):
-            idx += 1
-        if idx < len(lines):
-            idx += 1
+        end_idx = 1
+        while end_idx < len(lines) and lines[end_idx].strip() not in ("---", "..."):
+            end_idx += 1
+        if end_idx < len(lines):
+            idx = end_idx + 1
 
-    targets: list[str] = []
     in_fence = False
     fence_char = ""
     fence_len = 0
 
-    for line in lines[idx:]:
+    for line_no in range(idx + 1, len(lines) + 1):
+        line = lines[line_no - 1]
         stripped = line.lstrip()
         if not in_fence:
             fence_match = _FENCE_OPEN_RE.match(stripped)
@@ -321,7 +503,13 @@ def _extract_relative_md_links(markdown: str) -> list[str]:
             ):
                 in_fence = False
             continue
+        yield line_no, line
 
+
+def _extract_relative_md_links(markdown: str) -> list[str]:
+    """Extract relative `.md` targets outside frontmatter and code blocks."""
+    targets: list[str] = []
+    for _, line in _iter_body_lines(markdown):
         cleaned = _INLINE_CODE_RE.sub("", line)
         for match in _MD_LINK_RE.finditer(cleaned):
             raw_target = match.group(1).strip()
@@ -336,8 +524,61 @@ def _extract_relative_md_links(markdown: str) -> list[str]:
             if any(ch in target_no_frag for ch in ("<", ">", "{", "}", "*")):
                 continue
             targets.append(target_no_frag)
-
     return targets
+
+
+def _extract_code_path_refs(
+    markdown: str,
+    top_dirs: frozenset[str],
+) -> list[str]:
+    """Extract plausible repo-relative code/config file paths from inline backticks."""
+    if not top_dirs:
+        return []
+
+    refs: list[str] = []
+    for _, line in _iter_body_lines(markdown):
+        for match in _INLINE_CODE_SPAN_RE.finditer(line):
+            raw = match.group(1).strip()
+            if not raw or any(ch.isspace() for ch in raw):
+                continue
+            candidate = _LINE_ANCHOR_SUFFIX_RE.sub("", raw)
+            while candidate.startswith("./"):
+                candidate = candidate[2:]
+            if not candidate or "/" not in candidate:
+                continue
+            if candidate[0] in ("/", "~", "-", "@", ":", "."):
+                # Allow hidden top-level repo dirs like `.github/` or `.trellis/`,
+                # but reject `../` and single `.`
+                if candidate[0] != "." or candidate.startswith("../"):
+                    continue
+            if "://" in candidate or "..." in candidate:
+                continue
+            if any(ch in _CODE_REF_INVALID_CHARS for ch in candidate):
+                continue
+            parts = candidate.split("/")
+            if any(p in ("", ".", "..") for p in parts):
+                continue
+            lower = candidate.lower()
+            if lower.startswith(_EXAMPLE_PATH_PREFIXES):
+                continue
+            if parts[0] not in top_dirs:
+                continue
+            suffix = PurePosixPath(candidate).suffix.lower()
+            if suffix not in _CODE_REF_EXTENSIONS:
+                continue
+            refs.append(candidate)
+    return refs
+
+
+def _extract_placeholders(markdown: str) -> list[tuple[int, str]]:
+    """Extract `(line_no, matched_text)` for residual template placeholders outside code."""
+    hits: list[tuple[int, str]] = []
+    for line_no, line in _iter_body_lines(markdown):
+        cleaned = _INLINE_CODE_RE.sub("", line)
+        match = _PLACEHOLDER_RE.search(cleaned)
+        if match:
+            hits.append((line_no, match.group(0)))
+    return hits
 
 
 def _resolve_link_within_root(
@@ -423,7 +664,9 @@ def _glob_segment_to_regex(pattern: str) -> str:
             close_idx = _find_matching_brace(pattern, i)
             if close_idx is not None:
                 alts = _split_brace_alternatives(pattern[i + 1 : close_idx])
-                out.append("(?:" + "|".join(_glob_segment_to_regex(a) for a in alts) + ")")
+                out.append(
+                    "(?:" + "|".join(_glob_segment_to_regex(a) for a in alts) + ")"
+                )
                 i = close_idx + 1
             else:
                 out.append(r"\{")
@@ -477,7 +720,9 @@ def _list_repo_files(repo_root: Path) -> list[str]:
 
     files: list[str] = []
     for root, dirs, filenames in os.walk(repo_root):
-        dirs[:] = [d for d in dirs if d not in _SKIP_WALK_DIRS and not d.startswith(".backup-")]
+        dirs[:] = [
+            d for d in dirs if d not in _SKIP_WALK_DIRS and not d.startswith(".backup-")
+        ]
         root_path = Path(root)
         for name in filenames:
             if name == ".DS_Store":
@@ -485,6 +730,245 @@ def _list_repo_files(repo_root: Path) -> list[str]:
             rel = _normalize_rel_path(str((root_path / name).relative_to(repo_root)))
             files.append(rel)
     return files
+
+
+def _list_top_level_dirs(repo_root: Path) -> frozenset[str]:
+    """Return non-hidden immediate subdirectory names under `repo_root`."""
+    dirs: set[str] = set()
+    try:
+        for entry in repo_root.iterdir():
+            if entry.name.startswith("."):
+                continue
+            if entry.is_dir():
+                dirs.add(entry.name)
+    except OSError:
+        return frozenset()
+    return frozenset(dirs)
+
+
+# =============================================================================
+# Drift Analysis Helpers (invoked only when `check_drift=True`)
+# =============================================================================
+
+
+def _format_utc_date(timestamp: int) -> str:
+    return datetime.fromtimestamp(timestamp, tz=timezone.utc).strftime("%Y-%m-%d")
+
+
+def _resolve_spec_baseline_timestamp(
+    repo_root: Path,
+    spec_path: str,
+    tracked_specs: frozenset[str],
+) -> tuple[int, TimestampSource] | None:
+    """Return `(unix_ts, "git" | "mtime")` for a spec file."""
+    if spec_path in tracked_specs:
+        rc, out, _ = run_git(
+            ["-c", "core.quotepath=false", "log", "-1", "--format=%ct", "--", spec_path],
+            cwd=repo_root,
+            timeout=3.0,
+        )
+        if rc == 0 and out.strip():
+            try:
+                ts = int(out.strip().splitlines()[0])
+                if ts > 0:
+                    return ts, "git"
+            except ValueError:
+                pass
+
+    try:
+        mtime = int((repo_root / spec_path).stat().st_mtime)
+    except OSError:
+        return None
+    if mtime <= 0:
+        return None
+    return mtime, "mtime"
+
+
+def _collect_stale_specs(
+    repo_root: Path,
+    spec_matched_files: dict[str, list[str]],
+    *,
+    commits_threshold: int,
+    days_threshold: int,
+    now_ts: int | None = None,
+) -> tuple[StaleSpec, ...]:
+    """Detect specs whose matched source files accumulated commits after the spec baseline."""
+    if not spec_matched_files:
+        return ()
+
+    rc_wt, out_wt, _ = run_git(
+        ["rev-parse", "--is-inside-work-tree"], cwd=repo_root, timeout=3.0
+    )
+    if rc_wt != 0 or out_wt.strip().lower() != "true":
+        return ()
+
+    rc_head, _, _ = run_git(["rev-parse", "--verify", "HEAD"], cwd=repo_root, timeout=3.0)
+    if rc_head != 0:
+        return ()
+
+    rc_ls, out_ls, _ = run_git(
+        [
+            "-c",
+            "core.quotepath=false",
+            "ls-files",
+            "--",
+            f"{DIR_WORKFLOW}/{DIR_SPEC}",
+        ],
+        cwd=repo_root,
+        timeout=3.0,
+    )
+    tracked_specs: frozenset[str] = (
+        frozenset(_normalize_rel_path(line) for line in out_ls.splitlines() if line.strip())
+        if rc_ls == 0 and out_ls.strip()
+        else frozenset()
+    )
+
+    effective_now = int(time.time()) if now_ts is None else now_ts
+    stale: list[StaleSpec] = []
+
+    for spec_path in sorted(spec_matched_files):
+        matched_files = spec_matched_files[spec_path]
+        if not matched_files:
+            continue
+
+        baseline = _resolve_spec_baseline_timestamp(repo_root, spec_path, tracked_specs)
+        if baseline is None:
+            continue
+        spec_ts, ts_source = baseline
+
+        commit_hashes: set[str] = set()
+        latest_code_ts = 0
+
+        for start in range(0, len(matched_files), _GIT_PATHSPEC_CHUNK):
+            chunk = matched_files[start : start + _GIT_PATHSPEC_CHUNK]
+            rc_log, out_log, _ = run_git(
+                [
+                    "-c",
+                    "core.quotepath=false",
+                    "log",
+                    f"--since=@{spec_ts + 1}",
+                    "--format=%H %ct",
+                    "--",
+                    *chunk,
+                ],
+                cwd=repo_root,
+                timeout=5.0,
+            )
+            if rc_log != 0 or not out_log.strip():
+                continue
+            for line in out_log.splitlines():
+                parts = line.strip().split()
+                if len(parts) < 2:
+                    continue
+                commit_hash = parts[0]
+                try:
+                    ct = int(parts[1])
+                except ValueError:
+                    continue
+                if ct > spec_ts:
+                    commit_hashes.add(commit_hash)
+                    if ct > latest_code_ts:
+                        latest_code_ts = ct
+
+        commits_behind = len(commit_hashes)
+        if commits_behind < commits_threshold or latest_code_ts <= spec_ts:
+            continue
+
+        days_stale = max(0, (max(effective_now, latest_code_ts) - spec_ts) // 86400)
+        if days_stale < days_threshold:
+            continue
+
+        stale.append(
+            StaleSpec(
+                path=spec_path,
+                commits_behind=commits_behind,
+                days_stale=days_stale,
+                spec_updated_at=_format_utc_date(spec_ts),
+                latest_code_commit_at=_format_utc_date(latest_code_ts),
+                timestamp_source=ts_source,
+                matched_file_count=len(matched_files),
+            )
+        )
+
+    stale.sort(key=lambda s: (-s.commits_behind, -s.days_stale, s.path))
+    return tuple(stale)
+
+
+def _collect_dead_code_refs(
+    root_resolved: Path,
+    spec_texts: list[tuple[str, str]],
+    top_dirs: frozenset[str],
+) -> tuple[DeadCodeRef, ...]:
+    """Find backtick-quoted repo-relative source/config paths that do not exist on disk."""
+    if not top_dirs or not spec_texts:
+        return ()
+
+    dead: list[DeadCodeRef] = []
+    seen: set[tuple[str, str]] = set()
+    for spec_path, text in spec_texts:
+        for ref in _extract_code_path_refs(text, top_dirs):
+            key = (spec_path, ref)
+            if key in seen:
+                continue
+            candidate = (root_resolved / ref).resolve()
+            try:
+                candidate.relative_to(root_resolved)
+            except ValueError:
+                continue
+            if not candidate.exists():
+                seen.add(key)
+                dead.append(DeadCodeRef(source=spec_path, target=ref))
+    return tuple(dead)
+
+
+def _collect_overlapping_globs(
+    spec_matched_files: dict[str, list[str]],
+    index_paths: set[str],
+    *,
+    max_pairs: int = DEFAULT_MAX_OVERLAPPING_PAIRS,
+) -> tuple[OverlappingGlob, ...]:
+    """Aggregate pairs of non-index specs whose `paths:` globs match the same repo files."""
+    file_to_specs: dict[str, set[str]] = {}
+    for spec_path, matched_files in spec_matched_files.items():
+        if spec_path in index_paths:
+            continue
+        for repo_file in matched_files:
+            file_to_specs.setdefault(repo_file, set()).add(spec_path)
+
+    pair_files: dict[tuple[str, str], list[str]] = {}
+    for repo_file, specs in file_to_specs.items():
+        if len(specs) <= 1:
+            continue
+        ordered = sorted(specs)
+        for i in range(len(ordered)):
+            for j in range(i + 1, len(ordered)):
+                pair_files.setdefault((ordered[i], ordered[j]), []).append(repo_file)
+
+    overlaps: list[OverlappingGlob] = []
+    for (spec_a, spec_b), files in pair_files.items():
+        sorted_files = sorted(files)
+        overlaps.append(
+            OverlappingGlob(
+                spec_a=spec_a,
+                spec_b=spec_b,
+                overlap_count=len(sorted_files),
+                sample_files=tuple(sorted_files[:_OVERLAP_SAMPLE_LIMIT]),
+            )
+        )
+
+    overlaps.sort(key=lambda o: (-o.overlap_count, o.spec_a, o.spec_b))
+    return tuple(overlaps[:max_pairs])
+
+
+def _collect_placeholders(
+    spec_texts: list[tuple[str, str]],
+) -> tuple[PlaceholderHit, ...]:
+    """Find residual template placeholders across spec bodies (outside code blocks)."""
+    hits: list[PlaceholderHit] = []
+    for spec_path, text in spec_texts:
+        for line_no, matched in _extract_placeholders(text):
+            hits.append(PlaceholderHit(source=spec_path, line=line_no, match=matched))
+    return tuple(hits)
 
 
 # =============================================================================
@@ -496,8 +980,11 @@ def analyze_spec_health(
     repo_root: Path | None = None,
     *,
     check_dead_globs: bool = True,
+    check_drift: bool = False,
+    stale_commits_threshold: int = DEFAULT_STALE_COMMITS_THRESHOLD,
+    stale_days_threshold: int = DEFAULT_STALE_DAYS_THRESHOLD,
 ) -> SpecHealthReport:
-    """Analyze `.trellis/spec/` health and return a structured report."""
+    """Analyze `.trellis/spec/` health and optional drift signals."""
     root = repo_root or get_repo_root()
     workflow_dir = root / DIR_WORKFLOW
     spec_root = workflow_dir / DIR_SPEC
@@ -534,10 +1021,13 @@ def analyze_spec_health(
             dead_globs=(),
             ds_store_files=tuple(ds_store_files),
             backup_count=backup_count,
+            drift_checked=check_drift,
         )
 
     root_resolved = root.resolve()
     file_reports: list[SpecFileReport] = []
+    spec_texts: list[tuple[str, str]] = []
+    index_paths: set[str] = set()
     has_any_index = False
     indexed_targets: set[str] = set()
     broken_links: list[BrokenLink] = []
@@ -585,11 +1075,14 @@ def analyze_spec_health(
                     status=status,
                 )
             )
+            if check_drift:
+                spec_texts.append((rel_posix, text))
 
             extracted_links = _extract_relative_md_links(text)
 
             if is_index:
                 has_any_index = True
+                index_paths.add(rel_posix)
                 for target in extracted_links:
                     resolved = _resolve_link_within_root(
                         root_resolved, full_path.parent, target
@@ -629,15 +1122,47 @@ def analyze_spec_health(
             if item.path not in indexed_targets:
                 orphans.append(item.path)
 
-    # Dead glob detection
+    # Dead glob detection + matched file index (reused by drift checks)
     dead_globs: list[DeadGlob] = []
-    if check_dead_globs and globs_to_check:
+    spec_matched_sets: dict[str, set[str]] = {}
+    if (check_dead_globs or check_drift) and globs_to_check:
         repo_files = _list_repo_files(root)
         if repo_files:
+            compiled_cache: dict[str, re.Pattern[str] | None] = {}
             for source_path, pattern in globs_to_check:
-                compiled = compile_glob(pattern)
-                if compiled is None or not any(compiled.match(f) for f in repo_files):
+                if pattern not in compiled_cache:
+                    compiled_cache[pattern] = compile_glob(pattern)
+                compiled = compiled_cache[pattern]
+                matched = (
+                    [f for f in repo_files if compiled.match(f)]
+                    if compiled is not None
+                    else []
+                )
+                if check_dead_globs and not matched:
                     dead_globs.append(DeadGlob(source=source_path, pattern=pattern))
+                if check_drift and matched:
+                    spec_matched_sets.setdefault(source_path, set()).update(matched)
+
+    # Optional drift signals (advisory/warning; skipped on hot path)
+    stale_specs: tuple[StaleSpec, ...] = ()
+    dead_code_refs: tuple[DeadCodeRef, ...] = ()
+    overlapping_globs: tuple[OverlappingGlob, ...] = ()
+    placeholders: tuple[PlaceholderHit, ...] = ()
+
+    if check_drift:
+        spec_matched_files = {
+            spec_path: sorted(files) for spec_path, files in spec_matched_sets.items()
+        }
+        top_dirs = _list_top_level_dirs(root)
+        stale_specs = _collect_stale_specs(
+            root,
+            spec_matched_files,
+            commits_threshold=stale_commits_threshold,
+            days_threshold=stale_days_threshold,
+        )
+        dead_code_refs = _collect_dead_code_refs(root_resolved, spec_texts, top_dirs)
+        overlapping_globs = _collect_overlapping_globs(spec_matched_files, index_paths)
+        placeholders = _collect_placeholders(spec_texts)
 
     return SpecHealthReport(
         hard_max_bytes=hard_max_bytes,
@@ -649,6 +1174,11 @@ def analyze_spec_health(
         dead_globs=tuple(dead_globs),
         ds_store_files=tuple(sorted(set(ds_store_files))),
         backup_count=backup_count,
+        drift_checked=check_drift,
+        stale_specs=stale_specs,
+        dead_code_refs=dead_code_refs,
+        overlapping_globs=overlapping_globs,
+        placeholders=placeholders,
     )
 
 
@@ -678,6 +1208,14 @@ def format_spec_health_one_liner(report: SpecHealthReport) -> str | None:
         parts.append(
             f"{report.backup_count} backups (limit {report.max_update_backups})"
         )
+    if report.stale_specs:
+        parts.append(f"{len(report.stale_specs)} stale spec(s)")
+    if report.dead_code_refs:
+        parts.append(f"{len(report.dead_code_refs)} dead code ref(s)")
+    if report.overlapping_globs:
+        parts.append(f"{len(report.overlapping_globs)} glob overlap(s)")
+    if report.placeholders:
+        parts.append(f"{len(report.placeholders)} placeholder(s)")
 
     return (
         "Spec health: "
@@ -688,7 +1226,9 @@ def format_spec_health_one_liner(report: SpecHealthReport) -> str | None:
 
 def get_spec_health_summary(repo_root: Path | None = None) -> str | None:
     """Fast no-subprocess health summary for session context output."""
-    report = analyze_spec_health(repo_root, check_dead_globs=False)
+    report = analyze_spec_health(
+        repo_root, check_dead_globs=False, check_drift=False
+    )
     return format_spec_health_one_liner(report)
 
 
@@ -697,14 +1237,52 @@ def get_spec_health_summary(repo_root: Path | None = None) -> str | None:
 # =============================================================================
 
 
-def cmd_spec_check(args: argparse.Namespace) -> int:
-    """Run deterministic health checks across `.trellis/spec/`."""
-    repo_root = get_repo_root()
-    report = analyze_spec_health(repo_root, check_dead_globs=True)
+@overload
+def cmd_spec_check(args: argparse.Namespace, /) -> int: ...
 
-    if getattr(args, "json", False):
+
+@overload
+def cmd_spec_check(
+    repo_root: Path | None = None,
+    *,
+    as_json: bool = False,
+    strict: bool = False,
+    check_drift: bool = False,
+) -> int: ...
+
+
+def cmd_spec_check(
+    repo_root: argparse.Namespace | Path | None = None,
+    *,
+    as_json: bool = False,
+    strict: bool = False,
+    check_drift: bool = False,
+) -> int:
+    """Run deterministic health (and optional drift) checks across `.trellis/spec/`."""
+    if isinstance(repo_root, argparse.Namespace):
+        resolved_root = get_repo_root()
+        use_json = bool(getattr(repo_root, "json", as_json))
+        use_strict = bool(getattr(repo_root, "strict", strict))
+        use_drift = bool(getattr(repo_root, "drift", check_drift))
+    else:
+        resolved_root = repo_root or get_repo_root()
+        use_json = as_json
+        use_strict = strict
+        use_drift = check_drift
+
+    report = analyze_spec_health(
+        resolved_root,
+        check_dead_globs=True,
+        check_drift=use_drift,
+    )
+    strict_failed = use_strict and (
+        report.hard_issue_count > 0
+        or (report.drift_checked and report.drift_issue_count > 0)
+    )
+
+    if use_json:
         print(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
-        return 1 if getattr(args, "strict", False) and report.hard_issue_count > 0 else 0
+        return 1 if strict_failed else 0
 
     total_bytes = sum(f.bytes for f in report.files)
     total_lines = sum(f.lines for f in report.files)
@@ -720,7 +1298,12 @@ def cmd_spec_check(args: argparse.Namespace) -> int:
     print()
 
     if report.total_issue_count == 0:
-        print(colored("✓ All spec health checks passed", Colors.GREEN))
+        msg = (
+            "✓ All spec health and drift checks passed"
+            if report.drift_checked
+            else "✓ All spec health checks passed"
+        )
+        print(colored(msg, Colors.GREEN))
         return 0
 
     if report.oversized_files:
@@ -760,7 +1343,11 @@ def cmd_spec_check(args: argparse.Namespace) -> int:
         print()
 
     if report.dead_globs:
-        print(colored("[WARN] Dead frontmatter `paths:` globs (0 repo matches):", Colors.YELLOW))
+        print(
+            colored(
+                "[WARN] Dead frontmatter `paths:` globs (0 repo matches):", Colors.YELLOW
+            )
+        )
         for dead in report.dead_globs:
             print(f"  - {dead.source}: {dead.pattern}")
         print()
@@ -781,10 +1368,68 @@ def cmd_spec_check(args: argparse.Namespace) -> int:
         )
         print()
 
-    print(
-        f"Found {report.total_issue_count} issue(s) "
-        f"({report.hard_issue_count} hard)."
-    )
-    if getattr(args, "strict", False) and report.hard_issue_count > 0:
-        return 1
-    return 0
+    if report.stale_specs:
+        print(
+            colored(
+                "[WARN] Stale specs (matched source files evolved after spec update):",
+                Colors.YELLOW,
+            )
+        )
+        for stale in report.stale_specs:
+            print(
+                f"  - {stale.path} ({stale.commits_behind} commits behind, "
+                f"{stale.days_stale}d stale, spec={stale.spec_updated_at} "
+                f"[{stale.timestamp_source}], code={stale.latest_code_commit_at}, "
+                f"{stale.matched_file_count} matched files)"
+            )
+        print()
+
+    if report.dead_code_refs:
+        print(
+            colored(
+                "[WARN] Dead code path references (missing repo files):",
+                Colors.YELLOW,
+            )
+        )
+        for ref in report.dead_code_refs:
+            print(f"  - {ref.source} -> {ref.target}")
+        print()
+
+    if report.overlapping_globs:
+        print(
+            colored(
+                "[WARN] Overlapping `paths:` globs (same repo files matched by multiple specs):",
+                Colors.YELLOW,
+            )
+        )
+        for overlap in report.overlapping_globs:
+            samples = ", ".join(overlap.sample_files[:3])
+            suffix = f", e.g. {samples}" if samples else ""
+            print(
+                f"  - {overlap.spec_a} <-> {overlap.spec_b} "
+                f"({overlap.overlap_count} file(s){suffix})"
+            )
+        print()
+
+    if report.placeholders:
+        print(
+            colored(
+                "[WARN] Template placeholder residue:",
+                Colors.YELLOW,
+            )
+        )
+        for hit in report.placeholders:
+            print(f"  - {hit.source}:{hit.line} — {hit.match}")
+        print()
+
+    if report.drift_checked:
+        print(
+            f"Found {report.total_issue_count} issue(s) "
+            f"({report.hard_issue_count} hard, {report.drift_issue_count} drift)."
+        )
+    else:
+        print(
+            f"Found {report.total_issue_count} issue(s) "
+            f"({report.hard_issue_count} hard)."
+        )
+    return 1 if strict_failed else 0

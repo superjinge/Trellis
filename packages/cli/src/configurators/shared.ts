@@ -465,18 +465,21 @@ export function resolveSkillsNeutral(ctx: TemplateContext): ResolvedTemplate[] {
 
 /**
  * Same as {@link resolveAllAsSkills} but uses
- * {@link resolvePlaceholdersNeutral} for the shared common skills. The 2 command
- * templates (continue, finish-work) folded into the skill set still resolve
- * `{{CLI_FLAG}}` / `{{PYTHON_CMD}}` per platform — only Codex writes those
- * files into `.agents/skills/`, so byte-identity isn't required there.
+ * {@link resolvePlaceholdersNeutral} for the shared common skills. Command
+ * templates (start, continue, finish-work) written into the shared
+ * `.agents/skills/` directory also omit hardcoded `--platform {{CLI_FLAG}}`
+ * flags so multi-platform workspaces (e.g. Codex + Antigravity/Gemini/Pi)
+ * never feed another host a stale `--platform codex` flag — `get_context.py`
+ * auto-detects the active platform when `--platform` is omitted.
  */
 export function resolveAllAsSkillsNeutral(
   ctx: TemplateContext,
 ): ResolvedTemplate[] {
-  const templates = [
-    ...filterCommands(getCommandTemplates(), ctx),
-    ...getSkillTemplates(),
-  ];
+  const commands = filterCommands(getCommandTemplates(), ctx).map((tmpl) => ({
+    ...tmpl,
+    content: tmpl.content.replace(/\s+--platform\s+\{\{CLI_FLAG\}\}/g, ""),
+  }));
+  const templates = [...commands, ...getSkillTemplates()];
   return templates.map((tmpl) => ({
     name: `trellis-${tmpl.name}`,
     content: wrapWithSkillFrontmatter(

@@ -28,19 +28,16 @@ Provides:
 from __future__ import annotations
 
 import json
-import re
 import sys
 from pathlib import Path
 
 from .paths import DIR_WORKFLOW, FILE_TASK_JSON
-
-# Workflow variant library directory under .trellis/ (plural on purpose:
-# `.trellis/workflow/` is reserved by the YAML-manifest migration).
-DIR_WORKFLOWS = "workflows"
-
-# Workflow ids must be plain slugs; anything else (path separators, dots)
-# is rejected so a task.json value can never escape .trellis/workflows/.
-WORKFLOW_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+from .workflow_syntax import (
+    DIR_WORKFLOWS,
+    WORKFLOW_ID_RE,
+    WorkflowCapabilities,
+    parse_workflow_capabilities,
+)
 
 
 def _global_workflow_md(repo_root: Path) -> Path:
@@ -82,19 +79,109 @@ def _config_default_id(repo_root: Path) -> str | None:
         return None
 
 
+def _diagnose_layer_id(
+    repo_root: Path,
+    source_label: str,
+    workflow_id: str | None,
+) -> tuple[Path | None, str | None]:
+    """Resolve one workflow layer id to a variant path or a diagnostic warning."""
+    if not isinstance(workflow_id, str) or not workflow_id:
+        return None, None
+    if not WORKFLOW_ID_RE.match(workflow_id):
+        return (
+            None,
+            f"{source_label} has invalid workflow id {workflow_id!r} "
+            "(allowed: [A-Za-z0-9_-]+); falling back to next workflow layer",
+        )
+    variant = _library_variant(repo_root, workflow_id)
+    if variant is not None:
+        return variant, None
+    return (
+        None,
+        f"{source_label} selects workflow '{workflow_id}' but "
+        f"{DIR_WORKFLOW}/{DIR_WORKFLOWS}/{workflow_id}.md is missing; "
+        "falling back to next workflow layer",
+    )
+
+
+def _read_task_workflow_id(task_dir: Path | None) -> str | None:
+    if task_dir is None:
+        return None
+    try:
+        raw = json.loads((task_dir / FILE_TASK_JSON).read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return None
+        workflow_id = raw.get("workflow")
+        if isinstance(workflow_id, str) and workflow_id:
+            return workflow_id
+    except Exception:
+        return None
+    return None
+
+
+def get_workflow_selection_warning(
+    repo_root: Path,
+    task_dir: Path | None = None,
+    *,
+    input_data: dict | None = None,
+    platform: str | None = None,
+) -> str | None:
+    """Return a loud diagnostic if any explicitly configured workflow layer is broken.
+
+    Checks per-task pin, `.developer` (`workflow=`), and `config.yaml`
+    (`default_workflow`). Reports every broken explicit configuration rather
+    than masking a broken default behind a valid higher-precedence override.
+    Returns ``None`` when no configured layer is broken.
+    """
+    resolved_task_dir = task_dir
+    if resolved_task_dir is None:
+        try:
+            from .active_task import resolve_active_task, resolve_task_ref
+
+            active = resolve_active_task(repo_root, input_data, platform)
+            if active.task_path:
+                resolved_task_dir = resolve_task_ref(active.task_path, repo_root)
+        except Exception:
+            resolved_task_dir = None
+
+    warnings: list[str] = []
+
+    if resolved_task_dir is not None:
+        task_wf_id = _read_task_workflow_id(resolved_task_dir)
+        _, warn = _diagnose_layer_id(
+            repo_root, f"task '{resolved_task_dir.name}'", task_wf_id
+        )
+        if warn:
+            warnings.append(warn)
+
+    for source_label, get_id in (
+        (f"{DIR_WORKFLOW}/.developer (workflow=)", _developer_workflow_id),
+        (f"{DIR_WORKFLOW}/config.yaml (default_workflow)", _config_default_id),
+    ):
+        _, warn = _diagnose_layer_id(repo_root, source_label, get_id(repo_root))
+        if warn:
+            warnings.append(warn)
+
+    return "; ".join(warnings) if warnings else None
+
+
 def _default_workflow_md(repo_root: Path) -> Path:
     """Resolve the non-per-task default: personal -> team -> global.
 
     Personal (`.developer` `workflow=`) outranks the team-shared
     (config.yaml `default_workflow`) layer; both fall through to the global
-    `.trellis/workflow.md` when unset, invalid, or naming a missing file. These
-    layers are silent on miss (they are defaults, not an explicit per-task
-    choice — a per-turn warning would be noise).
+    `.trellis/workflow.md` when unset, invalid, or naming a missing file.
+    Broken explicit values emit a stderr warning instead of failing silently.
     """
-    for get_id in (_developer_workflow_id, _config_default_id):
-        variant = _library_variant(repo_root, get_id(repo_root))
+    for source_label, get_id in (
+        (f"{DIR_WORKFLOW}/.developer (workflow=)", _developer_workflow_id),
+        (f"{DIR_WORKFLOW}/config.yaml (default_workflow)", _config_default_id),
+    ):
+        variant, warn = _diagnose_layer_id(repo_root, source_label, get_id(repo_root))
         if variant is not None:
             return variant
+        if warn:
+            print(f"Warning: {warn}", file=sys.stderr)
     return _global_workflow_md(repo_root)
 
 
@@ -107,34 +194,15 @@ def _task_pin_variant(repo_root: Path, task_dir: Path | None) -> Path | None:
     """
     if task_dir is None:
         return None
-
     try:
-        raw = json.loads((task_dir / FILE_TASK_JSON).read_text(encoding="utf-8"))
-        if not isinstance(raw, dict):
-            return None
-
-        workflow_id = raw.get("workflow")
-        if not isinstance(workflow_id, str) or not workflow_id:
-            return None
-
-        if not WORKFLOW_ID_RE.match(workflow_id):
-            print(
-                f"Warning: task '{task_dir.name}' has invalid workflow id "
-                f"{workflow_id!r}; using default workflow resolution",
-                file=sys.stderr,
-            )
-            return None
-
-        variant = _library_variant(repo_root, workflow_id)
+        workflow_id = _read_task_workflow_id(task_dir)
+        variant, warn = _diagnose_layer_id(
+            repo_root, f"task '{task_dir.name}'", workflow_id
+        )
         if variant is not None:
             return variant
-
-        print(
-            f"Warning: task '{task_dir.name}' selects workflow '{workflow_id}' but "
-            f"{DIR_WORKFLOW}/{DIR_WORKFLOWS}/{workflow_id}.md is missing; "
-            f"using default workflow resolution",
-            file=sys.stderr,
-        )
+        if warn:
+            print(f"Warning: {warn}", file=sys.stderr)
         return None
     except Exception:
         return None
@@ -175,6 +243,40 @@ def workflow_relative_path(
         except ValueError:
             continue
     return fallback if fallback is not None else str(workflow_path)
+
+
+def resolve_workflow_by_id(repo_root: Path, workflow_id: str) -> Path | None:
+    """Resolve an explicit workflow id to its markdown path, or None if invalid/missing."""
+    if not isinstance(workflow_id, str) or not workflow_id:
+        return None
+    if workflow_id == "native":
+        global_wf = _global_workflow_md(repo_root)
+        return global_wf if global_wf.is_file() else None
+    if not WORKFLOW_ID_RE.match(workflow_id):
+        return None
+    return _library_variant(repo_root, workflow_id)
+
+
+def get_active_workflow_capabilities(
+    repo_root: Path,
+    task_dir: Path | None = None,
+) -> WorkflowCapabilities:
+    """Parse frontmatter capabilities of the resolved active workflow.
+
+    Defaults to all-True ``WorkflowCapabilities()`` when the workflow file is
+    missing or unreadable. Never raises.
+    """
+    try:
+        wf_path = (
+            workflow_md_for_task(repo_root, task_dir)
+            if task_dir is not None
+            else resolve_workflow_md(repo_root)
+        )
+        if not wf_path.is_file():
+            return WorkflowCapabilities()
+        return parse_workflow_capabilities(wf_path.read_text(encoding="utf-8"))
+    except Exception:
+        return WorkflowCapabilities()
 
 
 def resolve_workflow_md(

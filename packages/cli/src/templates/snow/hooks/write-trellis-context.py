@@ -409,16 +409,45 @@ def _resolve_runtime_session_file(
     return None
 
 
+def _resolve_workflow_md(
+    repo: Path,
+    task_dir: Path | None = None,
+) -> Path:
+    """Resolve active workflow via common.workflow_selection (4-level precedence)."""
+    scripts_dir = repo / ".trellis" / "scripts"
+    if scripts_dir.is_dir():
+        if str(scripts_dir) not in sys.path:
+            sys.path.insert(0, str(scripts_dir))
+        try:
+            from common.workflow_selection import workflow_md_for_task  # type: ignore[import-not-found]
+
+            return workflow_md_for_task(repo, task_dir)
+        except Exception:
+            pass  # Fail-open to global workflow.md if scripts tree is incomplete.
+
+    return repo / ".trellis" / "workflow.md"
+
+
 def _workflow_phase_summary(
     repo: Path,
     stdin_ctx: dict[str, Any] | None = None,
+    task_dir: Path | None = None,
 ) -> list[str]:
     lines: list[str] = []
-    workflow = repo / ".trellis" / "workflow.md"
+    workflow = _resolve_workflow_md(repo, task_dir=task_dir)
     if workflow.is_file():
         body = _read_text(workflow, 900)
         if body:
-            lines.extend(["## workflow.md excerpt", body, ""])
+            try:
+                rel = workflow.relative_to(repo).as_posix()
+            except ValueError:
+                rel = ".trellis/workflow.md"
+            heading = (
+                "## workflow.md excerpt"
+                if rel == ".trellis/workflow.md"
+                else f"## {rel} excerpt"
+            )
+            lines.extend([heading, body, ""])
 
     # Prefer classic path; fall back only to the *current* runtime session file.
     session_md = repo / ".trellis" / "session" / "current.md"
@@ -500,7 +529,7 @@ def build_context(
         lines.append("")
 
     if not compact:
-        lines.extend(_workflow_phase_summary(repo, stdin_ctx))
+        lines.extend(_workflow_phase_summary(repo, stdin_ctx, task_dir=task_dir))
 
         identity = repo / ".trellis" / "identity.md"
         if identity.is_file():

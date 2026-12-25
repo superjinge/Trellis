@@ -58,6 +58,7 @@ from .paths import (
     get_tasks_dir,
 )
 from .safe_commit import (
+    paths_ignored_by_gitignore,
     print_gitignore_warning,
     safe_archive_paths_to_add,
     safe_git_add,
@@ -71,7 +72,13 @@ from .task_utils import (
     resolve_task_dir,
     run_task_hooks,
 )
-from .workflow_selection import DIR_WORKFLOWS, WORKFLOW_ID_RE
+from .workflow_check import check_workflow_file, format_workflow_issues
+from .workflow_selection import (
+    DIR_WORKFLOWS,
+    WORKFLOW_ID_RE,
+    get_active_workflow_capabilities,
+    workflow_relative_path,
+)
 
 
 # =============================================================================
@@ -423,6 +430,24 @@ def cmd_create(args: argparse.Namespace) -> int:
                 ),
                 file=sys.stderr,
             )
+        else:
+            wf_report = check_workflow_file(workflow_md, repo_root=repo_root)
+            if not wf_report["ok"]:
+                wf_label = workflow_relative_path(repo_root, workflow_md)
+                print(
+                    colored(
+                        f"Error: cannot create task with workflow '{workflow_id}' because "
+                        f"'{wf_label}' failed contract validation.",
+                        Colors.RED,
+                    ),
+                    file=sys.stderr,
+                )
+                print(format_workflow_issues(wf_report, wf_label), file=sys.stderr)
+                print(
+                    f"Fix the workflow and re-verify with: python3 ./{DIR_WORKFLOW}/scripts/task.py workflow-check {workflow_id}",
+                    file=sys.stderr,
+                )
+                return 1
 
     # Default assignee to current developer
     assignee = args.assignee
@@ -1391,6 +1416,9 @@ def cmd_archive(args: argparse.Namespace) -> int:
     # Names of child task dirs whose task.json gets modified below; passed
     # into safe_archive_paths_to_add so they're staged in this commit.
     modified_children: list[str] = []
+    archived_worktree_branch: str | None = None
+    archived_worktree_path: str | None = None
+    wf_caps = get_active_workflow_capabilities(repo_root, task_dir)
     if task_json_path.is_file():
         data, read_reason = read_json_checked(task_json_path)
         if data is None:
@@ -1408,17 +1436,28 @@ def cmd_archive(args: argparse.Namespace) -> int:
         else:
             # Before any mutation: branch metadata is unrecoverable once the
             # task leaves the active tree. Stale branches only warn.
+            # Workflows declaring `require_branch_on_archive: false` skip this
+            # gate automatically (e.g. verify-only / docs-only workflows).
+            skip_branch = getattr(args, "skip_branch_validation", False) or (
+                not wf_caps.require_branch_on_archive
+            )
             if not _validate_branch_metadata(
                 data,
                 task_name,
                 repo_root,
-                getattr(args, "skip_branch_validation", False),
+                skip_branch,
             ):
                 print(
                     f"Not archived: {_repo_relative_path(task_dir, repo_root)} is unchanged.",
                     file=sys.stderr,
                 )
                 return 1
+
+            raw_wt = data.get("worktree_path")
+            raw_br = data.get("branch")
+            if isinstance(raw_wt, str) and raw_wt.strip() and isinstance(raw_br, str) and raw_br.strip():
+                archived_worktree_path = raw_wt.strip()
+                archived_worktree_branch = raw_br.strip()
 
             data["status"] = "completed"
             data["completedAt"] = today
@@ -1497,6 +1536,24 @@ def cmd_archive(args: argparse.Namespace) -> int:
                                 return 1
                             modified_children.append(child_dir_path.name)
 
+    # Preserve linked-worktree branch hint for a subsequent `add_session.py`
+    # before clearing the active-task session pointer.
+    if archived_worktree_branch and archived_worktree_path:
+        _record_archived_worktree_branch_hint(
+            repo_root,
+            task_name=dir_name,
+            branch=archived_worktree_branch,
+            worktree_path=archived_worktree_path,
+        )
+        print(
+            colored(
+                f"Hint: task archived from linked worktree branch '{archived_worktree_branch}'; "
+                f"pass `--branch {archived_worktree_branch}` to add_session.py if recording from another checkout.",
+                Colors.YELLOW,
+            ),
+            file=sys.stderr,
+        )
+
     # Clear any session that still points at this task before the path moves.
     from .active_task import clear_task_from_sessions
     clear_task_from_sessions(str(task_dir), repo_root)
@@ -1532,6 +1589,27 @@ def cmd_archive(args: argparse.Namespace) -> int:
         return 0
 
     return 1
+
+
+def _record_archived_worktree_branch_hint(
+    repo_root: Path,
+    *,
+    task_name: str,
+    branch: str,
+    worktree_path: str,
+) -> None:
+    """Persist a short-lived linked-worktree branch hint for a following add_session.py."""
+    try:
+        from .active_task import record_archived_worktree_branch_hint
+
+        record_archived_worktree_branch_hint(
+            repo_root,
+            task_name=task_name,
+            branch=branch,
+            worktree_path=worktree_path,
+        )
+    except Exception:
+        pass  # Best-effort hint; never block archive.
 
 
 def _auto_commit_archive(
@@ -1580,10 +1658,17 @@ def _auto_commit_archive(
         print("[OK] No task changes to commit.", file=sys.stderr)
         return True
 
+    # If any concrete target path is excluded by `.gitignore`, skip `git add`
+    # cleanly (never exit 1 on gitignored paths, and never retry with `git add -f`).
+    if paths_ignored_by_gitignore(paths, repo_root):
+        print_gitignore_warning(paths)
+        return True
+
     success, _, err = safe_git_add(paths, repo_root, retry_on_index_lock=True)
     if not success:
         if err and "ignored by" in err.lower():
             print_gitignore_warning(paths)
+            return True
         elif stderr_indicates_index_lock(err):
             _print_index_lock_warning(
                 "git add", task_name, repo_root, [*paths, source_rel]

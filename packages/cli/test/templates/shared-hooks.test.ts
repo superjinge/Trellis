@@ -16,6 +16,7 @@ const ALL_HOOK_FILES = [
   "inject-shell-session-context.py",
   "inject-workflow-state.py",
   "inject-subagent-context.py",
+  "guard-workflow-write.py",
 ] as const;
 
 const EMPTY_EXCEPT_PASS_RE = /except[^\n]*:\n\s*pass\s*$/m;
@@ -154,6 +155,34 @@ describe("shared-hooks capability table", () => {
         ).toHaveLength(0);
       }
     });
+
+    const WRITE_GUARD_HOOK: SharedHookName = "guard-workflow-write.py";
+
+    it("every platform declaring guard-workflow-write.py invokes it from its config", () => {
+      const declaring = Object.entries(SHARED_HOOKS_BY_PLATFORM).filter(
+        ([, hooks]) => hooks.includes(WRITE_GUARD_HOOK),
+      );
+      expect(declaring.length).toBeGreaterThan(0);
+
+      for (const [platform] of declaring) {
+        expect(
+          registrationsOf(platform, WRITE_GUARD_HOOK),
+          `${platform} declares ${WRITE_GUARD_HOOK} but no ${platform} config template invokes it`,
+        ).not.toHaveLength(0);
+      }
+    });
+
+    it("no platform invokes guard-workflow-write.py without declaring it", () => {
+      for (const [platform, hooks] of Object.entries(
+        SHARED_HOOKS_BY_PLATFORM,
+      )) {
+        if (hooks.includes(WRITE_GUARD_HOOK)) continue;
+        expect(
+          registrationsOf(platform, WRITE_GUARD_HOOK),
+          `${platform} invokes ${WRITE_GUARD_HOOK} without declaring it`,
+        ).toHaveLength(0);
+      }
+    });
   });
 
   it("kiro registers session-start, workflow-state, and subagent-context hooks", () => {
@@ -230,7 +259,11 @@ describe("shared-hooks capability table", () => {
   });
 
   it("generated session and workflow-state hooks document fail-open exception suppression", () => {
-    for (const name of ["session-start.py", "inject-workflow-state.py"]) {
+    for (const name of [
+      "session-start.py",
+      "inject-workflow-state.py",
+      "guard-workflow-write.py",
+    ]) {
       const hook = getSharedHookScripts().find((h) => h.name === name);
       expect(hook, `${name} is missing from shared-hooks/`).toBeDefined();
       const content = hook?.content ?? "";

@@ -206,6 +206,19 @@ def _stderr_indicates_ignored(stderr: str) -> bool:
     return "ignored by" in lowered
 
 
+def paths_ignored_by_gitignore(paths: list[str], repo_root: Path) -> bool:
+    """Return True if any of ``paths`` is excluded by ``.gitignore``.
+
+    Checks the concrete paths about to be staged (``git check-ignore -q --
+    <paths>``) rather than only checking ``.trellis`` so patterns like
+    ``.trellis/*`` or ``.trellis/workspace/`` are accurately detected.
+    """
+    if not paths:
+        return False
+    rc, _, _ = run_git(["check-ignore", "-q", "--", *paths], cwd=repo_root)
+    return rc == 0
+
+
 def safe_git_add(
     paths: list[str], repo_root: Path, retry_on_index_lock: bool = False
 ) -> tuple[bool, bool, str]:

@@ -22,6 +22,7 @@ import sys
 from pathlib import Path
 
 from . import workflow_selection
+from .workflow_check import get_cached_workflow_health
 from .active_task import resolve_context_key
 from .config import get_git_packages
 from .git import run_git
@@ -493,16 +494,52 @@ def get_update_hint(repo_root: Path, context_key: str | None = None) -> str | No
 # JSON Output
 # =============================================================================
 
-def _resolve_workflow_relative(repo_root: Path) -> str:
-    workflow_path = workflow_selection.resolve_workflow_md(repo_root)
+def _resolve_workflow_relative(
+    repo_root: Path,
+    workflow_path: Path | None = None,
+) -> str:
+    resolved = workflow_path if workflow_path is not None else workflow_selection.resolve_workflow_md(repo_root)
     return workflow_selection.workflow_relative_path(
         repo_root,
-        workflow_path,
+        resolved,
         fallback=f"{DIR_WORKFLOW}/workflow.md",
     )
 
 
-def get_context_json(repo_root: Path | None = None) -> dict:
+def _workflow_health_lines(
+    repo_root: Path,
+    workflow_path: Path | None = None,
+) -> tuple[str | None, str | None]:
+    """Return ``(config_error_line, contract_error_line)`` when unhealthy."""
+    config_line: str | None = None
+    if workflow_path is None:
+        sel_warn = workflow_selection.get_workflow_selection_warning(repo_root)
+        if sel_warn:
+            config_line = f"[!WORKFLOW-CONFIG-ERROR] {sel_warn}"
+
+    resolved = workflow_path if workflow_path is not None else workflow_selection.resolve_workflow_md(repo_root)
+    contract_line: str | None = None
+    if resolved.is_file():
+        health = get_cached_workflow_health(repo_root, resolved)
+        if not health.get("ok", True):
+            wf_rel = workflow_selection.workflow_relative_path(
+                repo_root, resolved, fallback=f"{DIR_WORKFLOW}/workflow.md"
+            )
+            errors = health.get("errors", [])
+            codes = sorted({str(e.get("code", "")) for e in errors if e.get("code")})
+            code_str = ", ".join(codes) if codes else "contract"
+            contract_line = (
+                f"[!WORKFLOW-CONTRACT-ERROR] {wf_rel} has {len(errors)} error(s) "
+                f"({code_str}) — run `python3 ./{DIR_WORKFLOW}/scripts/task.py workflow-check`"
+            )
+
+    return config_line, contract_line
+
+
+def get_context_json(
+    repo_root: Path | None = None,
+    workflow_path: Path | None = None,
+) -> dict:
     """Get context as a dictionary.
 
     Args:
@@ -548,7 +585,7 @@ def get_context_json(repo_root: Path | None = None) -> dict:
 
     result = {
         "developer": developer or "",
-        "workflow": _resolve_workflow_relative(repo_root),
+        "workflow": _resolve_workflow_relative(repo_root, workflow_path),
         "git": {
             "isRepo": root_git_info["isRepo"],
             "branch": root_git_info["branch"],
@@ -570,16 +607,25 @@ def get_context_json(repo_root: Path | None = None) -> dict:
     if pkg_git_info:
         result["packageGit"] = pkg_git_info
 
+    wf_config_err, wf_contract_err = _workflow_health_lines(repo_root, workflow_path)
+    if wf_config_err:
+        result["workflowConfigError"] = wf_config_err
+    if wf_contract_err:
+        result["workflowContractError"] = wf_contract_err
+
     return result
 
 
-def output_json(repo_root: Path | None = None) -> None:
+def output_json(
+    repo_root: Path | None = None,
+    workflow_path: Path | None = None,
+) -> None:
     """Output context in JSON format.
 
     Args:
         repo_root: Repository root path. Defaults to auto-detected.
     """
-    context = get_context_json(repo_root)
+    context = get_context_json(repo_root, workflow_path=workflow_path)
     print(json.dumps(context, indent=2, ensure_ascii=False))
 
 
@@ -587,7 +633,10 @@ def output_json(repo_root: Path | None = None) -> None:
 # Text Output
 # =============================================================================
 
-def get_context_text(repo_root: Path | None = None) -> str:
+def get_context_text(
+    repo_root: Path | None = None,
+    workflow_path: Path | None = None,
+) -> str:
     """Get context as formatted text.
 
     Args:
@@ -732,7 +781,12 @@ def get_context_text(repo_root: Path | None = None) -> str:
     lines.append(f"Workspace: {DIR_WORKFLOW}/{DIR_WORKSPACE}/{developer}/")
     lines.append(f"Tasks: {DIR_WORKFLOW}/{DIR_TASKS}/")
     lines.append(f"Spec: {DIR_WORKFLOW}/{DIR_SPEC}/")
-    lines.append(f"Workflow: {_resolve_workflow_relative(repo_root)}")
+    lines.append(f"Workflow: {_resolve_workflow_relative(repo_root, workflow_path)}")
+    wf_config_err, wf_contract_err = _workflow_health_lines(repo_root, workflow_path)
+    if wf_config_err:
+        lines.append(wf_config_err)
+    if wf_contract_err:
+        lines.append(wf_contract_err)
     spec_health = get_spec_health_summary(repo_root)
     if spec_health:
         lines.append(f"[!] {spec_health}")
@@ -910,11 +964,15 @@ def get_context_text_record(repo_root: Path | None = None) -> str:
     return "\n".join(lines)
 
 
-def output_text(repo_root: Path | None = None) -> None:
+def output_text(
+    repo_root: Path | None = None,
+    workflow_path: Path | None = None,
+) -> None:
     """Output context in text format.
 
     Args:
         repo_root: Repository root path. Defaults to auto-detected.
+        workflow_path: Optional explicit workflow preview path.
     """
     if repo_root is None:
         repo_root = get_repo_root()
@@ -922,4 +980,4 @@ def output_text(repo_root: Path | None = None) -> None:
     if update_hint:
         print(update_hint)
         print("")
-    print(get_context_text(repo_root))
+    print(get_context_text(repo_root, workflow_path=workflow_path))

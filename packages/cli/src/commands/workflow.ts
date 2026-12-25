@@ -45,6 +45,14 @@ import {
   type ResolvedWorkflowTemplate,
   type WorkflowTemplateListing,
 } from "../utils/workflow-resolver.js";
+import {
+  generateMinimalWorkflowTemplate,
+  stripInlineYamlComment,
+  validateWorkflowContent,
+  validateWorkflowFile,
+  WORKFLOW_ID_RE,
+  type WorkflowValidationResult,
+} from "../utils/workflow-validator.js";
 import { writeFileAtomic } from "../utils/atomic-write.js";
 
 export interface WorkflowCommandOptions {
@@ -56,8 +64,32 @@ export interface WorkflowCommandOptions {
   save?: string;
 }
 
+export type WorkflowProfile = "standard" | "minimal";
+
 export interface CreateWorkflowOptions {
   skipDefaults?: boolean;
+  from?: string;
+  profile?: WorkflowProfile;
+}
+
+export interface ValidateWorkflowCommandOptions {
+  all?: boolean;
+  strict?: boolean;
+  json?: boolean;
+}
+
+export interface WorkflowFileValidationSummary {
+  path: string;
+  ok: boolean;
+  errors: WorkflowValidationResult["errors"];
+  warnings: WorkflowValidationResult["warnings"];
+  capabilities: WorkflowValidationResult["capabilities"];
+}
+
+export interface ValidateWorkflowCommandReport {
+  ok: boolean;
+  strict: boolean;
+  results: WorkflowFileValidationSummary[];
 }
 
 /**
@@ -66,13 +98,6 @@ export interface CreateWorkflowOptions {
  * non-native `.trellis/workflow.md`).
  */
 const WORKFLOWS_LIB_REL = `${DIR_NAMES.WORKFLOW}/workflows`;
-
-/**
- * Library id charset — must match the per-task resolution rule in the runtime
- * consumers (`common/workflow_selection.py`) so a saved id is resolvable and
- * cannot traverse paths.
- */
-const WORKFLOW_ID_RE = /^[A-Za-z0-9_-]+$/;
 
 function workflowFilePath(cwd: string): string {
   return path.join(cwd, PATHS.WORKFLOW_GUIDE_FILE);
@@ -107,22 +132,42 @@ function printListing(templates: WorkflowTemplateListing[]): void {
 
 /**
  * `--list` addition: ids already saved to the per-task variant library on
- * disk. Skipped entirely when the directory is absent or empty.
+ * disk. Filters out files whose stem does not match `WORKFLOW_ID_RE` (e.g.
+ * `review-first.custom.md`) and warns on stderr so dirty library files are
+ * surfaced instead of silently listed as broken workflow ids.
  */
 function printLibraryListing(cwd: string): void {
   const libDir = workflowsLibraryDir(cwd);
   if (!fs.existsSync(libDir)) return;
-  const ids = fs
+  const entries = fs
     .readdirSync(libDir)
     .filter((f) => f.endsWith(".md"))
-    .map((f) => f.slice(0, -".md".length))
     .sort();
-  if (ids.length === 0) return;
-  console.log(chalk.cyan(`Library (${WORKFLOWS_LIB_REL}/):\n`));
-  for (const id of ids) {
-    console.log(`  ${chalk.green(id)}`);
+  const validIds: string[] = [];
+  const ignoredFiles: string[] = [];
+  for (const file of entries) {
+    const id = file.slice(0, -".md".length);
+    if (WORKFLOW_ID_RE.test(id)) {
+      validIds.push(id);
+    } else {
+      ignoredFiles.push(file);
+    }
   }
-  console.log("");
+  if (validIds.length > 0) {
+    console.log(chalk.cyan(`Library (${WORKFLOWS_LIB_REL}/):\n`));
+    for (const id of validIds) {
+      console.log(`  ${chalk.green(id)}`);
+    }
+    console.log("");
+  }
+  if (ignoredFiles.length > 0) {
+    process.stderr.write(
+      chalk.yellow(
+        `\n⚠ Ignored invalid filename(s) in ${WORKFLOWS_LIB_REL}/ (must match [A-Za-z0-9_-]+.md):\n` +
+          ignoredFiles.map((f) => `  - ${f}\n`).join(""),
+      ),
+    );
+  }
 }
 
 /**
@@ -280,57 +325,37 @@ async function writeWorkflow(
   applyHashContract(cwd, template.id);
 }
 
-/**
- * The six breadcrumb statuses used by the bundled native template. Kept in
- * sync with `.trellis/spec/cli/backend/workflow-state-contract.md` (status
- * writer + reachability tables) — update both together.
- */
-const REQUIRED_WORKFLOW_STATE_IDS = [
-  "no_task",
-  "planning",
-  "planning-inline",
-  "in_progress",
-  "in_progress-inline",
-  "completed",
-];
+function formatValidationIssues(
+  issues: WorkflowValidationResult["errors"],
+): string {
+  return issues
+    .map((issue) => {
+      const loc = issue.line !== undefined ? ` (line ${issue.line})` : "";
+      return `  - [${issue.code}]${loc} ${issue.message}`;
+    })
+    .join("\n");
+}
 
-/**
- * Soft parser-contract validation for saved library variants: warn (never
- * block) when runtime markers that SessionStart / per-turn hooks and
- * `get_context.py --mode phase` rely on are missing. Warnings go to stderr —
- * stdout stays reserved for command output.
- */
-function warnAboutMissingMarkers(content: string, relPath: string): void {
-  const problems: string[] = [];
-  if (!content.includes("## Phase Index")) {
-    problems.push('missing "## Phase Index" section');
-  }
-  if (!/^#### \d+\.\d+/m.test(content)) {
-    problems.push('no "#### X.Y" step heading');
-  }
-  const missingStates = REQUIRED_WORKFLOW_STATE_IDS.filter(
-    (id) => !content.includes(`[workflow-state:${id}]`),
-  );
-  if (missingStates.length > 0) {
-    problems.push(
-      `missing [workflow-state:*] blocks: ${missingStates.join(", ")}`,
-    );
-  }
-  if (problems.length === 0) return;
+function emitValidationWarnings(
+  relPath: string,
+  warnings: WorkflowValidationResult["warnings"],
+): void {
+  if (warnings.length === 0) return;
   process.stderr.write(
     chalk.yellow(
-      `\n⚠ ${relPath} is missing runtime parser markers:\n` +
-        problems.map((p) => `  - ${p}\n`).join("") +
-        "  Consumers degrade to generic breadcrumbs / partial phase detail where markers are absent.\n",
+      `\n⚠ ${relPath} passed with warning(s):\n${formatValidationIssues(warnings)}\n`,
     ),
   );
 }
 
 /**
- * `--save <id>`: resolve through the same template pipeline as `--template`
- * and write to the per-task variant library. Never touches
- * `.trellis/workflow.md` or `.template-hashes.json` — library files are
- * user-managed by definition.
+ * `--save <id>`: resolve through the same template pipeline as `--template`,
+ * validate against runtime parser contracts, and write to the per-task variant
+ * library. Never touches `.trellis/workflow.md` or `.template-hashes.json` —
+ * library files are user-managed by definition.
+ *
+ * Contract errors block the save even when `--force` is passed (`--force` only
+ * authorizes overwriting an already-saved file).
  */
 async function saveWorkflowToLibrary(
   cwd: string,
@@ -363,14 +388,26 @@ async function saveWorkflowToLibrary(
       `${destRel} already exists. Re-run with --force to overwrite.`,
     );
   }
+
+  const finalContent = replacePythonCommandLiterals(template.content);
+  const validation = validateWorkflowContent(finalContent, {
+    filename: destRel,
+    repoRoot: cwd,
+  });
+  if (!validation.ok) {
+    throw new WorkflowCommandError(
+      `Cannot save "${template.id}" to ${destRel}: workflow validation failed:\n${formatValidationIssues(validation.errors)}`,
+    );
+  }
+
   if (!fs.existsSync(libDir)) {
     fs.mkdirSync(libDir, { recursive: true });
   }
-  const finalContent = replacePythonCommandLiterals(template.content);
-  fs.writeFileSync(destPath, finalContent, "utf-8");
+  writeFileAtomic(destPath, finalContent);
   console.log(chalk.green(`  ✓ Saved "${template.id}" to ${destRel}`));
 
-  warnAboutMissingMarkers(finalContent, destRel);
+  emitValidationWarnings(destRel, validation.warnings);
+  warnAboutMissingAgents(cwd, finalContent);
 }
 
 function setProjectDefaultWorkflow(cwd: string, id: string): void {
@@ -438,11 +475,13 @@ async function chooseWorkflowDefaults(id: string): Promise<{
 }
 
 /**
- * Create a user-managed workflow variant from the bundled native workflow.
+ * Create a user-managed workflow variant from native, a local library variant
+ * (`--from`), or a minimal verification/audit scaffold (`--profile minimal`).
  *
- * Reusing native keeps every parser-sensitive heading, platform marker, and
- * workflow-state block intact without maintaining a second scaffold template.
  * The global `.trellis/workflow.md` and its hash entry are never changed.
+ * Default isolation: non-interactive runs and `--skip-defaults` never modify
+ * `.trellis/config.yaml` or `.trellis/.developer`; interactive prompts default
+ * to No so new drafts are tested via `--workflow <id>` first.
  */
 export async function runCreateWorkflowCommand(
   id: string,
@@ -460,6 +499,18 @@ export async function runCreateWorkflowCommand(
     );
   }
 
+  const profile: WorkflowProfile = options.profile ?? "standard";
+  if (profile !== "standard" && profile !== "minimal") {
+    throw new WorkflowCommandError(
+      `Invalid --profile "${String(profile)}". Allowed values: standard, minimal.`,
+    );
+  }
+  if (options.from && profile === "minimal") {
+    throw new WorkflowCommandError(
+      "--from cannot be combined with --profile minimal.",
+    );
+  }
+
   const destPath = workflowLibraryPath(cwd, id);
   const destRel = `${WORKFLOWS_LIB_REL}/${id}.md`;
   if (fs.existsSync(destPath)) {
@@ -468,10 +519,54 @@ export async function runCreateWorkflowCommand(
     );
   }
 
+  let rawContent: string;
+  let sourceLabel: string;
+  if (profile === "minimal") {
+    rawContent = generateMinimalWorkflowTemplate(id);
+    sourceLabel = "minimal profile";
+  } else {
+    const base = options.from ?? NATIVE_WORKFLOW_ID;
+    if (base === NATIVE_WORKFLOW_ID) {
+      const native = await resolveWorkflowTemplate(NATIVE_WORKFLOW_ID);
+      rawContent = native.content;
+      sourceLabel = "the native workflow";
+    } else {
+      if (!WORKFLOW_ID_RE.test(base)) {
+        throw new WorkflowCommandError(
+          `Invalid --from workflow id "${base}". Workflow ids must match [A-Za-z0-9_-]+.`,
+        );
+      }
+      const basePath = workflowLibraryPath(cwd, base);
+      if (!fs.existsSync(basePath)) {
+        throw new WorkflowCommandError(
+          `Base workflow "${base}" not found at ${WORKFLOWS_LIB_REL}/${base}.md.`,
+        );
+      }
+      rawContent = fs.readFileSync(basePath, "utf-8");
+      sourceLabel = `${WORKFLOWS_LIB_REL}/${base}.md`;
+    }
+  }
+
+  const finalContent = replacePythonCommandLiterals(rawContent);
+  const validation = validateWorkflowContent(finalContent, {
+    filename: destRel,
+    repoRoot: cwd,
+  });
+  if (!validation.ok) {
+    throw new WorkflowCommandError(
+      `Cannot create ${destRel} from ${sourceLabel}: base workflow failed validation:\n${formatValidationIssues(validation.errors)}`,
+    );
+  }
+
   fs.mkdirSync(path.dirname(destPath), { recursive: true });
-  const native = await resolveWorkflowTemplate(NATIVE_WORKFLOW_ID);
-  writeFileAtomic(destPath, replacePythonCommandLiterals(native.content));
-  console.log(chalk.green(`  ✓ Created ${destRel} from the native workflow`));
+  writeFileAtomic(destPath, finalContent);
+  console.log(chalk.green(`  ✓ Created ${destRel} from ${sourceLabel}`));
+  console.log(
+    chalk.gray(
+      `    Trial with \`task.py create "<title>" --description "<desc>" --workflow ${id}\` and validate with \`trellis workflow validate ${id}\`.`,
+    ),
+  );
+  emitValidationWarnings(destRel, validation.warnings);
 
   if (options.skipDefaults || !isInteractive()) return;
 
@@ -503,6 +598,258 @@ export async function runCreateWorkflowCommand(
     setPersonalDefaultWorkflow(cwd, id);
     console.log(chalk.green(`  ✓ Set workflow=${id} in .trellis/.developer`));
   }
+}
+
+function isStrictlyInsideDir(
+  parentDir: string,
+  candidatePath: string,
+): boolean {
+  const resolvedParent = path.resolve(parentDir);
+  const resolvedCandidate = path.resolve(candidatePath);
+  const rel = path.relative(resolvedParent, resolvedCandidate);
+  return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+
+function isExistingFile(filePath: string): boolean {
+  try {
+    return fs.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function readDeveloperWorkflowId(cwd: string): string | null {
+  const developerPath = path.join(cwd, PATHS.DEVELOPER_FILE);
+  if (!isExistingFile(developerPath)) return null;
+  try {
+    const content = fs.readFileSync(developerPath, "utf-8");
+    let found: string | null = null;
+    for (const rawLine of content.split(/\r?\n/)) {
+      const match = /^\s*workflow\s*=\s*(.+?)\s*$/.exec(rawLine);
+      if (match?.[1]) {
+        found = match[1].trim();
+      }
+    }
+    return found;
+  } catch {
+    return null;
+  }
+}
+
+function readConfigDefaultWorkflowId(cwd: string): string | null {
+  const configPath = path.join(cwd, DIR_NAMES.WORKFLOW, "config.yaml");
+  if (!isExistingFile(configPath)) return null;
+  try {
+    const content = fs.readFileSync(configPath, "utf-8");
+    let found: string | null = null;
+    for (const rawLine of content.split(/\r?\n/)) {
+      const match = /^default_workflow\s*:\s*(.*)$/.exec(rawLine);
+      if (!match) continue;
+      let cleaned = stripInlineYamlComment(match[1]);
+      if (
+        cleaned.length >= 2 &&
+        ((cleaned.startsWith('"') && cleaned.endsWith('"')) ||
+          (cleaned.startsWith("'") && cleaned.endsWith("'")))
+      ) {
+        cleaned = cleaned.slice(1, -1).trim();
+      }
+      found = cleaned || null;
+    }
+    return found;
+  } catch {
+    return null;
+  }
+}
+
+function resolveValidationTargets(
+  cwd: string,
+  id: string | undefined,
+  options: ValidateWorkflowCommandOptions,
+): string[] {
+  if (id && options.all) {
+    throw new WorkflowCommandError(
+      "Cannot specify both a workflow <id> and --all. Pass either <id> or --all.",
+    );
+  }
+
+  const libDir = workflowsLibraryDir(cwd);
+
+  if (options.all) {
+    const targets: string[] = [];
+    const globalWf = workflowFilePath(cwd);
+    if (isExistingFile(globalWf)) {
+      targets.push(globalWf);
+    }
+    if (fs.existsSync(libDir)) {
+      const libFiles = fs
+        .readdirSync(libDir, { withFileTypes: true })
+        .filter((entry) => entry.isFile() && entry.name.endsWith(".md"))
+        .map((entry) => entry.name)
+        .sort()
+        .map((f) => path.join(libDir, f));
+      targets.push(...libFiles);
+    }
+    if (targets.length === 0) {
+      throw new WorkflowCommandError(
+        "No workflow files found under .trellis/workflow.md or .trellis/workflows/.",
+      );
+    }
+    return targets;
+  }
+
+  if (id) {
+    if (id === NATIVE_WORKFLOW_ID) {
+      const globalWf = workflowFilePath(cwd);
+      if (!isExistingFile(globalWf)) {
+        throw new WorkflowCommandError(
+          `${PATHS.WORKFLOW_GUIDE_FILE} not found.`,
+        );
+      }
+      return [globalWf];
+    }
+
+    if (id.endsWith(".md")) {
+      const directPath = path.resolve(cwd, id);
+      if (isExistingFile(directPath)) {
+        return [directPath];
+      }
+      if (!id.includes("/") && !id.includes("\\") && !id.includes("..")) {
+        const libCandidate = path.resolve(libDir, id);
+        if (
+          isStrictlyInsideDir(libDir, libCandidate) &&
+          isExistingFile(libCandidate)
+        ) {
+          return [libCandidate];
+        }
+      }
+      throw new WorkflowCommandError(`Workflow file "${id}" not found.`);
+    }
+
+    if (id.includes("/") || id.includes("\\") || id.includes("..")) {
+      throw new WorkflowCommandError(
+        `Invalid workflow id "${id}". Workflow ids must match [A-Za-z0-9_-]+ and cannot contain path separators or "..".`,
+      );
+    }
+
+    const candidatePath = path.resolve(libDir, `${id}.md`);
+    if (!isStrictlyInsideDir(libDir, candidatePath)) {
+      throw new WorkflowCommandError(
+        `Invalid workflow id "${id}". Workflow ids must stay within ${WORKFLOWS_LIB_REL}/.`,
+      );
+    }
+
+    if (WORKFLOW_ID_RE.test(id)) {
+      if (!isExistingFile(candidatePath)) {
+        throw new WorkflowCommandError(
+          `Workflow "${id}" not found at ${WORKFLOWS_LIB_REL}/${id}.md.`,
+        );
+      }
+      return [candidatePath];
+    }
+
+    if (isExistingFile(candidatePath)) {
+      return [candidatePath];
+    }
+
+    throw new WorkflowCommandError(
+      `Invalid workflow id "${id}". Workflow ids must match [A-Za-z0-9_-]+.`,
+    );
+  }
+
+  // Default: validate active default workflow (.developer -> config.yaml -> .trellis/workflow.md)
+  for (const configuredId of [
+    readDeveloperWorkflowId(cwd),
+    readConfigDefaultWorkflowId(cwd),
+  ]) {
+    if (configuredId && WORKFLOW_ID_RE.test(configuredId)) {
+      const configuredPath = path.resolve(libDir, `${configuredId}.md`);
+      if (
+        isStrictlyInsideDir(libDir, configuredPath) &&
+        isExistingFile(configuredPath)
+      ) {
+        return [configuredPath];
+      }
+    }
+  }
+  const globalWf = workflowFilePath(cwd);
+  if (!isExistingFile(globalWf)) {
+    throw new WorkflowCommandError(`${PATHS.WORKFLOW_GUIDE_FILE} not found.`);
+  }
+  return [globalWf];
+}
+
+/**
+ * Validate one or all project workflow files against Trellis runtime contracts.
+ */
+export function runValidateWorkflowCommand(
+  id: string | undefined,
+  options: ValidateWorkflowCommandOptions = {},
+): ValidateWorkflowCommandReport {
+  const cwd = process.cwd();
+  if (!fs.existsSync(path.join(cwd, DIR_NAMES.WORKFLOW))) {
+    throw new WorkflowCommandError(
+      "No .trellis/ directory found. Run `trellis init` first.",
+    );
+  }
+
+  const strict = Boolean(options.strict);
+  const targets = resolveValidationTargets(cwd, id, options);
+  const results: WorkflowFileValidationSummary[] = targets.map((filePath) => {
+    const relPath = path.relative(cwd, filePath).replace(/\\/g, "/");
+    const res = validateWorkflowFile(filePath, { repoRoot: cwd });
+    const fileOk = strict
+      ? res.errors.length === 0 && res.warnings.length === 0
+      : res.ok;
+    return {
+      path: relPath,
+      ok: fileOk,
+      errors: res.errors,
+      warnings: res.warnings,
+      capabilities: res.capabilities,
+    };
+  });
+
+  const overallOk = results.every((r) => r.ok);
+  const report: ValidateWorkflowCommandReport = {
+    ok: overallOk,
+    strict,
+    results,
+  };
+
+  if (options.json) {
+    console.log(JSON.stringify(report, null, 2));
+    return report;
+  }
+
+  for (const r of results) {
+    if (r.ok && r.warnings.length === 0) {
+      console.log(chalk.green(`  ✓ ${r.path}`));
+    } else if (r.ok) {
+      console.log(
+        chalk.yellow(
+          `  ⚠ ${r.path} (${r.warnings.length} warning${r.warnings.length === 1 ? "" : "s"})`,
+        ),
+      );
+    } else {
+      console.log(
+        chalk.red(
+          `  ✗ ${r.path} (${r.errors.length} error${r.errors.length === 1 ? "" : "s"}, ${r.warnings.length} warning${r.warnings.length === 1 ? "" : "s"})`,
+        ),
+      );
+    }
+    for (const err of r.errors) {
+      const loc = err.line !== undefined ? ` (line ${err.line})` : "";
+      console.log(chalk.red(`    [ERROR] ${err.code}${loc}: ${err.message}`));
+    }
+    for (const warn of r.warnings) {
+      const loc = warn.line !== undefined ? ` (line ${warn.line})` : "";
+      console.log(
+        chalk.yellow(`    [WARN]  ${warn.code}${loc}: ${warn.message}`),
+      );
+    }
+  }
+
+  return report;
 }
 
 /**

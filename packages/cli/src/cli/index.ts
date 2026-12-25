@@ -10,8 +10,10 @@ import { ablate, restore } from "../commands/ablate.js";
 import { runMem } from "../commands/mem.js";
 import {
   runCreateWorkflowCommand,
+  runValidateWorkflowCommand,
   runWorkflowCommand,
   WorkflowCommandError,
+  type WorkflowProfile,
 } from "../commands/workflow.js";
 import { registerChannelCommand } from "../commands/channel/index.js";
 import { DIR_NAMES } from "../constants/paths.js";
@@ -364,7 +366,16 @@ const workflowCommand = program
 workflowCommand
   .command("create <workflow-id>")
   .description(
-    "Create .trellis/workflows/<workflow-id>.md from the native workflow",
+    "Create .trellis/workflows/<workflow-id>.md from native, a local variant, or a minimal profile",
+  )
+  .option(
+    "--from <base>",
+    "Base workflow to copy from (native or a local .trellis/workflows/<id>.md)",
+  )
+  .option(
+    "--profile <profile>",
+    "Workflow scaffold profile: standard (default) or minimal",
+    "standard",
   )
   .option(
     "--skip-defaults",
@@ -373,10 +384,55 @@ workflowCommand
   .action(
     async (
       workflowId: string,
-      options: { skipDefaults?: boolean },
+      options: {
+        skipDefaults?: boolean;
+        from?: string;
+        profile?: WorkflowProfile;
+      },
     ): Promise<void> => {
       try {
         await runCreateWorkflowCommand(workflowId, options);
+      } catch (error) {
+        if (error instanceof WorkflowCommandError) {
+          console.error(chalk.red("Error:"), error.message);
+          process.exit(1);
+        }
+        console.error(
+          chalk.red("Error:"),
+          error instanceof Error ? error.message : error,
+        );
+        if (process.env.DEBUG || process.env.TRELLIS_DEBUG) {
+          console.error(error instanceof Error ? error.stack : error);
+        }
+        process.exit(1);
+      }
+    },
+  );
+
+workflowCommand
+  .command("validate [id]")
+  .description(
+    "Validate one or all workflow files against Trellis runtime parser contracts",
+  )
+  .option(
+    "--all",
+    "Validate .trellis/workflow.md and every file under .trellis/workflows/",
+  )
+  .option(
+    "--strict",
+    "Treat warnings (e.g. breadcrumb size soft cap) as errors",
+  )
+  .option("--json", "Output machine-readable JSON")
+  .action(
+    (
+      id: string | undefined,
+      options: { all?: boolean; strict?: boolean; json?: boolean },
+    ): void => {
+      try {
+        const report = runValidateWorkflowCommand(id, options);
+        if (!report.ok) {
+          process.exit(1);
+        }
       } catch (error) {
         if (error instanceof WorkflowCommandError) {
           console.error(chalk.red("Error:"), error.message);

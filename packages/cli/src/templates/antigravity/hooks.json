@@ -48,5 +48,30 @@
         ]
       }
     ]
+  },
+  "trellis-workflow-write-guard": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "write_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "{{PYTHON_CMD}} ./hooks/guard-workflow-write.py",
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "matcher": "edit_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "{{PYTHON_CMD}} ./hooks/guard-workflow-write.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
   }
 }

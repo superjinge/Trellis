@@ -43,7 +43,7 @@ Every task has its own directory under `.trellis/tasks/{MM-DD-name}/` holding `t
 
 ```bash
 # Task lifecycle
-python3 ./.trellis/scripts/task.py create "<title>" [--slug <name>] [--parent <dir>]
+python3 ./.trellis/scripts/task.py create "<title>" --description "<desc>" [--slug <name>] [--parent <dir>]
 python3 ./.trellis/scripts/task.py start <name> [--switch] # start; --switch explicitly replaces unfinished active work
 python3 ./.trellis/scripts/task.py current --source      # show active task and source
 python3 ./.trellis/scripts/task.py finish                # clear active task (triggers after_finish hooks)
@@ -57,7 +57,7 @@ python3 ./.trellis/scripts/task.py list-archive
 # and `start` refuses while a seeded manifest is still empty — sub-agents would run with
 # zero spec context. Pass `start --allow-empty-context` when that is intentional.
 python3 ./.trellis/scripts/task.py add-context <name> <action> <file> <reason>
-python3 ./.trellis/scripts/task.py list-context <name> [action]
+python3 ./.trellis/scripts/task.py list-context <name>
 python3 ./.trellis/scripts/task.py validate <name>
 
 # Task metadata
@@ -142,8 +142,9 @@ python3 ./.trellis/scripts/get_context.py --mode continuation        # workflow-
   Editing checklist:
     - When you change a [workflow-state:STATUS] block, also check the
       matching phase's `[required · once]` walkthrough steps for sync
-    - Run `trellis update` after editing to push the new bodies to
-      downstream user projects (block-level managed replacement)
+    - Run `trellis update` after editing to push the updated template to
+      downstream user projects (whole-file hash-tracked update for pristine
+      native workflows)
     - Full runtime contract:
       .trellis/spec/cli/backend/workflow-state-contract.md
 -->
@@ -352,7 +353,7 @@ Goal: classify the request, get task-creation consent when a task is needed, and
 Create the task directory only after task-creation consent. The command sets status to `planning`, writes `task.json`, creates a default `prd.md`, and auto-targets the new task when session identity is available and no unfinished task would be displaced:
 
 ```bash
-python3 ./.trellis/scripts/task.py create "<task title>" --slug <name>
+python3 ./.trellis/scripts/task.py create "<task title>" --description "<summary>" --slug <name>
 ```
 
 `--slug` is the human-readable name only. Do **not** include the `MM-DD-` date prefix; `task.py create` adds that prefix automatically.
@@ -747,4 +748,4 @@ Supported events: `after_create / after_start / after_finish / after_archive`. N
 For the workflow state machine's runtime contract, the locations of all status writers, pseudo-statuses (`no_task` / `stale_<source_type>`), the hook reachability matrix, and other deep details, see:
 
 - `.trellis/spec/cli/backend/workflow-state-contract.md` — runtime contract + writer table + test invariants
-- `.trellis/scripts/inject-workflow-state.py` — actual parser (reads workflow.md only, no embedded text)
+- Platform per-turn hook `inject-workflow-state.py` (installed under the platform hook dir, e.g., `.claude/hooks/inject-workflow-state.py`, `.agents/hooks/inject-workflow-state.py`) or `.opencode/plugins/inject-workflow-state.js` — actual parser (reads the resolved workflow markdown only, no embedded text)
