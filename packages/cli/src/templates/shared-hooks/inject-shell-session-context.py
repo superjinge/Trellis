@@ -277,8 +277,8 @@ def _extract_task_subcommands(command: str) -> list[dict[str, str]]:
             ):
                 item["task_ref"] = tokens[index + 2]
             subcommands.append(item)
-        elif script_name == "get_context.py" and _is_script_invocation(tokens, index):
-            subcommands.append({"script": "get_context.py", "name": "get_context"})
+        elif script_name in {"get_context.py", "add_session.py"} and _is_script_invocation(tokens, index):
+            subcommands.append({"script": script_name, "name": script_name[:-3]})
     return subcommands
 
 

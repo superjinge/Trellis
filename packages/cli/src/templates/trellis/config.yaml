@@ -93,6 +93,18 @@ max_journal_lines: 2000
 # default_workflow: tdd
 
 #-------------------------------------------------------------------------------
+# Default Base Branch
+#-------------------------------------------------------------------------------
+# Optional PR target branch recorded by `task.py create` when `--base-branch`
+# is omitted. Useful when the repo's integration branch differs from `origin/HEAD`
+# (e.g., `origin/dev_i18n` while `origin/HEAD` points to `master`).
+#
+# Resolution precedence: `--base-branch` > this `default_base_branch` >
+# `origin/HEAD` > checked-out branch.
+#
+# default_base_branch: main
+
+#-------------------------------------------------------------------------------
 # Channel worker OOM guard
 #-------------------------------------------------------------------------------
 # Default safeguards for `trellis channel spawn` workers. The guard runs

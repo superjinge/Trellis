@@ -191,6 +191,24 @@ def get_default_workflow(repo_root: Path | None = None) -> str | None:
     return raw.strip() or None
 
 
+def get_default_base_branch(repo_root: Path | None = None) -> str | None:
+    """Return the project-configured default PR target branch from config.yaml, or None.
+
+    Reads the top-level ``default_base_branch`` key (e.g.
+    ``default_base_branch: origin/dev_i18n``) so repositories whose daily
+    integration branch differs from ``origin/HEAD`` do not have to pass
+    ``--base-branch`` on every ``task.py create``.
+    """
+    config = _load_config(repo_root)
+    raw = config.get("default_base_branch")
+    if not isinstance(raw, str):
+        return None
+    stripped = raw.strip()
+    if len(stripped) >= 2 and stripped[0] == stripped[-1] and stripped[0] in ("'", '"'):
+        stripped = stripped[1:-1].strip()
+    return stripped or None
+
+
 DEFAULT_CONTEXT_INJECTION_MAX_FILE_BYTES = 32768
 DEFAULT_CONTEXT_INJECTION_MAX_ARTIFACT_BYTES = 65536
 DEFAULT_CONTEXT_INJECTION_MAX_TOTAL_BYTES = 131072

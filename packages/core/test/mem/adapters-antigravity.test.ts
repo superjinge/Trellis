@@ -178,4 +178,137 @@ describe("antigravity mem adapter", () => {
       "Fix regex when input mentions </USER_REQUEST> literally",
     );
   });
+
+  it("hydrates truncated USER_INPUT and PLANNER_RESPONSE turns from transcript_full.jsonl", () => {
+    const logsDir = path.join(brainDir, "conv-full", ".system_generated", "logs");
+    writeTranscript("conv-full", [
+      {
+        step_index: 1,
+        type: "USER_INPUT",
+        created_at: "2026-12-25T09:00:00Z",
+        cwd: projectDir,
+        content: "<USER_REQUEST>\nShort <truncated 120 bytes>\n</USER_REQUEST>",
+        truncated_fields: ["content"],
+      },
+      {
+        step_index: 2,
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-12-25T09:01:00Z",
+        content: "Summary prefix... <truncated 5000 bytes>",
+        truncated_fields: ["content"],
+      },
+      {
+        step_index: 3,
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-12-25T09:02:00Z",
+        content: "Untruncated final turn.",
+      },
+    ]);
+    fs.writeFileSync(
+      path.join(logsDir, "transcript_full.jsonl"),
+      [
+        JSON.stringify({
+          step_index: 1,
+          type: "USER_INPUT",
+          content: "<USER_REQUEST>\nFull untruncated user prompt with details\n</USER_REQUEST>",
+        }),
+        JSON.stringify({
+          step_index: 2,
+          type: "PLANNER_RESPONSE",
+          content: "Summary prefix... followed by complete audit findings.",
+        }),
+      ].join("\n") + "\n",
+      "utf-8",
+    );
+
+    const sessions = antigravityListSessions({ cwd: projectDir });
+    const session = sessions.find((s) => s.id === "conv-full");
+    expect(session).toBeDefined();
+    if (!session) throw new Error("expected conv-full session");
+    const turns = antigravityExtractDialogue(session);
+    expect(turns).toEqual([
+      { role: "user", text: "Full untruncated user prompt with details" },
+      {
+        role: "assistant",
+        text: "Summary prefix... followed by complete audit findings.",
+      },
+      { role: "assistant", text: "Untruncated final turn." },
+    ]);
+  });
+
+  it("falls back cleanly when transcript_full.jsonl is missing or invalid", () => {
+    const logsDir = path.join(brainDir, "conv-broken-full", ".system_generated", "logs");
+    writeTranscript("conv-broken-full", [
+      {
+        step_index: 1,
+        type: "USER_INPUT",
+        created_at: "2026-12-25T09:00:00Z",
+        cwd: projectDir,
+        content: "<USER_REQUEST>\nAsk something\n</USER_REQUEST>",
+      },
+      {
+        step_index: 2,
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-12-25T09:01:00Z",
+        content: "Truncated fallback <truncated 42 bytes>",
+        truncated_fields: ["content"],
+      },
+    ]);
+    fs.writeFileSync(path.join(logsDir, "transcript_full.jsonl"), "{not-valid-json\n");
+
+    const session = antigravityListSessions({ cwd: projectDir }).find(
+      (s) => s.id === "conv-broken-full",
+    );
+    expect(session).toBeDefined();
+    if (!session) throw new Error("expected conv-broken-full session");
+    const turns = antigravityExtractDialogue(session);
+    expect(turns[1]?.text).toBe("Truncated fallback <truncated 42 bytes>");
+  });
+
+  it("ignores non-dialogue entries sharing step_index in transcript_full.jsonl", () => {
+    const logsDir = path.join(brainDir, "conv-type-guard", ".system_generated", "logs");
+    writeTranscript("conv-type-guard", [
+      {
+        step_index: 1,
+        type: "USER_INPUT",
+        created_at: "2026-12-25T09:00:00Z",
+        cwd: projectDir,
+        content: "<USER_REQUEST>\nQuestion\n</USER_REQUEST>",
+      },
+      {
+        step_index: 2,
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-12-25T09:01:00Z",
+        content: "Truncated reply <truncated 100 bytes>",
+        truncated_fields: ["content"],
+      },
+    ]);
+    fs.writeFileSync(
+      path.join(logsDir, "transcript_full.jsonl"),
+      [
+        JSON.stringify({
+          step_index: 2,
+          type: "SYSTEM_MESSAGE",
+          content: "Internal system prompt that must not overwrite assistant turn",
+        }),
+        JSON.stringify({
+          step_index: 2,
+          type: "PLANNER_RESPONSE",
+          content: "Real full assistant reply.",
+        }),
+      ].join("\n") + "\n",
+      "utf-8",
+    );
+
+    const session = antigravityListSessions({ cwd: projectDir }).find(
+      (s) => s.id === "conv-type-guard",
+    );
+    expect(session).toBeDefined();
+    if (!session) throw new Error("expected conv-type-guard session");
+    const turns = antigravityExtractDialogue(session);
+    expect(turns).toEqual([
+      { role: "user", text: "Question" },
+      { role: "assistant", text: "Real full assistant reply." },
+    ]);
+  });
 });

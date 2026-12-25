@@ -438,48 +438,20 @@ def _resolve_task_dir(trellis_dir: Path, task_ref: str) -> Path:
     return trellis_dir / "tasks" / path_obj
 
 
-def _get_task_status(
-    trellis_dir: Path,
-    input_data: dict,
-    capabilities: tuple[bool, bool, bool] = (True, True, True),
+def _format_task_next_action(
+    task_status: str,
+    task_title: str,
+    present_line: str,
+    *,
+    has_prd: bool,
+    has_design: bool,
+    has_implement_plan: bool,
+    jsonl_ready: bool,
+    require_context_manifests: bool,
+    require_branch_on_archive: bool,
+    subagents: bool,
 ) -> str:
-    """Return compact active-task status, artifact presence, and next action."""
-    require_context_manifests, require_branch_on_archive, subagents = capabilities
-    active = _resolve_active_task(trellis_dir, input_data)
-
-    if not active.task_path:
-        return (
-            "Status: NO ACTIVE TASK\n"
-            "Next-Action: Classify the current turn before creating any Trellis task. "
-            "Simple conversation / small task asks only whether this turn should create a Trellis task. "
-            "Complex task asks whether task creation and planning are allowed."
-        )
-
-    task_ref = active.task_path
-    task_dir = _resolve_task_dir(trellis_dir, task_ref)
-    if active.stale or not task_dir.is_dir():
-        return (
-            f"Status: STALE POINTER\nTask: {task_ref}\n"
-            f"Next-Action: Run `python3 ./.trellis/scripts/task.py finish` to clear the stale pointer, "
-            "then ask the user what to work on next."
-        )
-
-    task_json_path = task_dir / "task.json"
-    task_data = {}
-    if task_json_path.is_file():
-        try:
-            task_data = json.loads(task_json_path.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, PermissionError):
-            pass  # Optional task metadata; fall back to generic status.
-
-    task_title = task_data.get("title", task_ref)
-    task_status = task_data.get("status", "unknown")
-    artifact_names = ("prd.md", "design.md", "implement.md", "implement.jsonl", "check.jsonl")
-    present = [name for name in artifact_names if (task_dir / name).is_file()]
-    if (task_dir / "research").is_dir():
-        present.append("research/")
-    present_line = ", ".join(present) if present else "(none)"
-
+    """Format the workflow-aware Next-Action summary for an active task."""
     if task_status == "completed":
         if not require_branch_on_archive:
             return (
@@ -494,17 +466,13 @@ def _get_task_status(
             "If the working tree has uncommitted task changes, commit them first per the active workflow."
         )
 
-    has_prd = (task_dir / "prd.md").is_file()
-    has_design = (task_dir / "design.md").is_file()
-    has_implement_plan = (task_dir / "implement.md").is_file()
-    implement_jsonl = task_dir / "implement.jsonl"
-    check_jsonl = task_dir / "check.jsonl"
-    jsonl_ready = (
-        (not implement_jsonl.is_file() or _has_curated_jsonl_entry(implement_jsonl))
-        and (not check_jsonl.is_file() or _has_curated_jsonl_entry(check_jsonl))
-    )
-
     if task_status == "planning" and not has_prd:
+        if not require_context_manifests:
+            return (
+                f"Status: PLANNING\nTask: {task_title}\n"
+                f"Present: {present_line}\n"
+                "Next-Action: Follow the active workflow's Phase 1 steps to prepare `prd.md`. Stay in planning."
+            )
         return (
             f"Status: PLANNING\nTask: {task_title}\n"
             f"Present: {present_line}\n"
@@ -554,6 +522,71 @@ def _get_task_status(
         f"Present: {present_line}\n"
         "Next-Action: Follow the matching per-turn workflow-state. "
         "Implementation/check context order is jsonl entries -> `prd.md` -> `design.md if present` -> `implement.md if present`."
+    )
+
+
+def _get_task_status(
+    trellis_dir: Path,
+    input_data: dict,
+    capabilities: tuple[bool, bool, bool] = (True, True, True),
+) -> str:
+    """Return compact active-task status, artifact presence, and next action."""
+    require_context_manifests, require_branch_on_archive, subagents = capabilities
+    active = _resolve_active_task(trellis_dir, input_data)
+
+    if not active.task_path:
+        return (
+            "Status: NO ACTIVE TASK\n"
+            "Next-Action: Classify the current turn before creating any Trellis task. "
+            "Simple conversation / small task asks only whether this turn should create a Trellis task. "
+            "Complex task asks whether task creation and planning are allowed."
+        )
+
+    task_ref = active.task_path
+    task_dir = _resolve_task_dir(trellis_dir, task_ref)
+    if active.stale or not task_dir.is_dir():
+        return (
+            f"Status: STALE POINTER\nTask: {task_ref}\n"
+            f"Next-Action: Run `python3 ./.trellis/scripts/task.py finish` to clear the stale pointer, "
+            "then ask the user what to work on next."
+        )
+
+    task_json_path = task_dir / "task.json"
+    task_data = {}
+    if task_json_path.is_file():
+        try:
+            task_data = json.loads(task_json_path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, PermissionError):
+            pass  # Optional task metadata; fall back to generic status.
+
+    task_title = task_data.get("title", task_ref)
+    task_status = task_data.get("status", "unknown")
+    artifact_names = ("prd.md", "design.md", "implement.md", "implement.jsonl", "check.jsonl")
+    present = [name for name in artifact_names if (task_dir / name).is_file()]
+    if (task_dir / "research").is_dir():
+        present.append("research/")
+    present_line = ", ".join(present) if present else "(none)"
+
+    has_prd = (task_dir / "prd.md").is_file()
+    has_design = (task_dir / "design.md").is_file()
+    has_implement_plan = (task_dir / "implement.md").is_file()
+    implement_jsonl = task_dir / "implement.jsonl"
+    check_jsonl = task_dir / "check.jsonl"
+    jsonl_ready = (
+        (not implement_jsonl.is_file() or _has_curated_jsonl_entry(implement_jsonl))
+        and (not check_jsonl.is_file() or _has_curated_jsonl_entry(check_jsonl))
+    )
+    return _format_task_next_action(
+        task_status,
+        task_title,
+        present_line,
+        has_prd=has_prd,
+        has_design=has_design,
+        has_implement_plan=has_implement_plan,
+        jsonl_ready=jsonl_ready,
+        require_context_manifests=require_context_manifests,
+        require_branch_on_archive=require_branch_on_archive,
+        subagents=subagents,
     )
 
 

@@ -845,23 +845,39 @@ function preserveExistingClaudeStatusLine(
   }
 }
 
-function preserveExistingDefaultWorkflow(
+const DEFAULT_WORKFLOW_SCALAR_RE = /^(['"]?[A-Za-z0-9_-]+['"]?(?:\s+#.*)?)$/;
+const DEFAULT_BASE_BRANCH_SCALAR_RE =
+  /^(['"]?[A-Za-z0-9._/-]+['"]?(?:\s+#.*)?)$/;
+
+const REGEX_META_RE = /[.*+?^${}()|[\]\\]/g;
+
+function escapeRegExp(value: string): string {
+  return value.replace(REGEX_META_RE, "\\$&");
+}
+
+export function preserveExistingConfigScalar(
   cwd: string,
   template: string,
+  key: string,
+  valuePattern: RegExp,
 ): string {
   const configPath = path.join(cwd, DIR_NAMES.WORKFLOW, "config.yaml");
   if (!fs.existsSync(configPath)) return template;
 
   try {
     const existing = fs.readFileSync(configPath, "utf-8");
-    const match = existing.match(
-      /^default_workflow:\s*(['"]?[A-Za-z0-9_-]+['"]?(?:\s+#.*)?)$/m,
-    );
+    const escapedKey = escapeRegExp(key);
+    const keyLineRe = new RegExp(`^${escapedKey}:\\s*(.+?)\\s*$`, "m");
+    const match = existing.match(keyLineRe);
     if (!match) return template;
 
-    const line = `default_workflow: ${match[1].trim()}`;
-    if (/^#\s*default_workflow\s*:.*$/m.test(template)) {
-      return template.replace(/^#\s*default_workflow\s*:.*$/m, line);
+    const rawValue = match[1].trim();
+    if (!valuePattern.test(rawValue)) return template;
+
+    const line = `${key}: ${rawValue}`;
+    const commentedRe = new RegExp(`^#\\s*${escapedKey}\\s*:.*$`, "m");
+    if (commentedRe.test(template)) {
+      return template.replace(commentedRe, line);
     }
     return `${template.trimEnd()}\n\n${line}\n`;
   } catch {
@@ -1017,12 +1033,21 @@ async function collectTemplateFiles(
   }
 
   // Configuration
+  const configWithWorkflow = preserveExistingConfigScalar(
+    cwd,
+    configYamlTemplate,
+    "default_workflow",
+    DEFAULT_WORKFLOW_SCALAR_RE,
+  );
+  const configWithBaseBranch = preserveExistingConfigScalar(
+    cwd,
+    configWithWorkflow,
+    "default_base_branch",
+    DEFAULT_BASE_BRANCH_SCALAR_RE,
+  );
   files.set(
     `${DIR_NAMES.WORKFLOW}/config.yaml`,
-    preserveExistingRegistryConfig(
-      cwd,
-      preserveExistingDefaultWorkflow(cwd, configYamlTemplate),
-    ),
+    preserveExistingRegistryConfig(cwd, configWithBaseBranch),
   );
   if (!matchesUpdateSkipPath(WORKFLOW_GITIGNORE_PATH, skipPaths)) {
     const gitignorePath = path.join(cwd, WORKFLOW_GITIGNORE_PATH);
@@ -1107,6 +1132,134 @@ async function collectTemplateFiles(
   }
 
   return files;
+}
+
+/**
+ * Resolve a target path to its canonical physical path even when trailing
+ * directories/files do not exist yet, by calling `fs.realpathSync` on the
+ * deepest existing ancestor and re-attaching the non-existent suffix.
+ */
+export function resolveCanonicalPath(targetPath: string): string {
+  let current = path.resolve(targetPath);
+  const suffix: string[] = [];
+
+  while (!fs.existsSync(current)) {
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    suffix.unshift(path.basename(current));
+    current = parent;
+  }
+
+  let realBase = current;
+  try {
+    realBase = fs.realpathSync(current);
+  } catch {
+    // Fall back to lexical resolved base if realpath fails (e.g. dangling link).
+  }
+
+  return suffix.length > 0 ? path.join(realBase, ...suffix) : realBase;
+}
+
+/**
+ * Deduplicate template targets that map to the same canonical physical file
+ * through a directory/file symlink (for example `.agents/skills -> ../.cursor/skills`).
+ *
+ * When multiple template entries share one physical path, keeps the canonical
+ * owner (preferring non-symlinked path, then tracked hash presence, then order)
+ * so `trellis update` does not compare and write `.new` conflicts against an
+ * alias of the file it already owns.
+ */
+export function deduplicateSymlinkAliasTemplates(
+  cwd: string,
+  templates: Map<string, string>,
+  hashes: TemplateHashes,
+): {
+  templates: Map<string, string>;
+  skippedAliases: { aliasPath: string; canonicalPath: string }[];
+} {
+  interface Candidate {
+    relativePath: string;
+    content: string;
+    isCanonicalDir: boolean;
+    hasStoredHash: boolean;
+  }
+
+  const groups = new Map<string, Candidate[]>();
+  const resolvedCwd = resolveCanonicalPath(cwd);
+
+  for (const [relativePath, content] of templates) {
+    const canonicalFull = resolveCanonicalPath(path.join(cwd, relativePath));
+    const lexicalUnderCanonicalCwd = path.resolve(resolvedCwd, relativePath);
+    const key = canonicalFull;
+    const list = groups.get(key) ?? [];
+    list.push({
+      relativePath,
+      content,
+      isCanonicalDir: lexicalUnderCanonicalCwd === canonicalFull,
+      hasStoredHash: hashes[toPosix(relativePath)] !== undefined,
+    });
+    groups.set(key, list);
+  }
+
+  const deduplicated = new Map<string, string>();
+  const skippedAliases: { aliasPath: string; canonicalPath: string }[] = [];
+
+  for (const candidates of groups.values()) {
+    if (candidates.length === 1) {
+      const only = candidates[0];
+      deduplicated.set(only.relativePath, only.content);
+      continue;
+    }
+
+    const sorted = [...candidates].sort((a, b) => {
+      if (a.isCanonicalDir !== b.isCanonicalDir) {
+        return a.isCanonicalDir ? -1 : 1;
+      }
+      if (a.hasStoredHash !== b.hasStoredHash) {
+        return a.hasStoredHash ? -1 : 1;
+      }
+      return 0;
+    });
+
+    const winner = sorted[0];
+    deduplicated.set(winner.relativePath, winner.content);
+    for (const loser of sorted.slice(1)) {
+      skippedAliases.push({
+        aliasPath: loser.relativePath,
+        canonicalPath: winner.relativePath,
+      });
+    }
+  }
+
+  return { templates: deduplicated, skippedAliases };
+}
+
+/**
+ * Remove stale manifest hash entries for symlinked alias paths whose physical
+ * target is already owned by a canonical template path.
+ */
+export function pruneStaleAliasHashes(
+  cwd: string,
+  skippedAliases: { aliasPath: string; canonicalPath: string }[],
+): string[] {
+  if (skippedAliases.length === 0) return [];
+  const currentHashes = loadHashes(cwd);
+  const aliasKeys = new Set(skippedAliases.map((a) => toPosix(a.aliasPath)));
+  const removed: string[] = [];
+  const nextHashes: TemplateHashes = {};
+
+  for (const [key, value] of Object.entries(currentHashes)) {
+    if (aliasKeys.has(key)) {
+      removed.push(key);
+    } else {
+      nextHashes[key] = value;
+    }
+  }
+
+  if (removed.length > 0) {
+    saveHashes(cwd, nextHashes);
+  }
+  return removed;
 }
 
 /**
@@ -2562,8 +2715,13 @@ export async function update(options: UpdateOptions): Promise<void> {
     printShadowedLegacySkillsSummary(shadowedLegacySkills);
   }
 
+  // Deduplicate templates that resolve to the same physical target via symlinks
+  // (e.g. `.agents/skills -> ../.cursor/skills`) before diff/conflict analysis.
+  const { templates: effectiveTemplates, skippedAliases } =
+    deduplicateSymlinkAliasTemplates(cwd, templates, hashes);
+
   // Analyze changes (pass hashes for modification detection)
-  const changes = analyzeChanges(cwd, hashes, templates);
+  const changes = analyzeChanges(cwd, hashes, effectiveTemplates);
   const unchangedFileHashRepairs = collectUnchangedFileHashRepairs(
     changes,
     hashes,
@@ -2571,6 +2729,14 @@ export async function update(options: UpdateOptions): Promise<void> {
 
   // Print summary
   printChangeSummary(changes);
+  if (skippedAliases.length > 0) {
+    console.log(
+      chalk.gray(
+        `  Skipped ${skippedAliases.length} symlink alias template(s) already covered by canonical target.`,
+      ),
+    );
+    console.log("");
+  }
 
   // First-time hash tracking hint
   if (isFirstHashTracking && changes.changedFiles.length > 0) {
@@ -2643,6 +2809,9 @@ export async function update(options: UpdateOptions): Promise<void> {
     // where a wrong entry would otherwise be skipped again.
     if (!options.dryRun && unchangedFileHashRepairs.size > 0) {
       updateHashes(cwd, unchangedFileHashRepairs);
+    }
+    if (!options.dryRun && skippedAliases.length > 0) {
+      pruneStaleAliasHashes(cwd, skippedAliases);
     }
 
     if (isSameVersion) {
@@ -2953,6 +3122,9 @@ export async function update(options: UpdateOptions): Promise<void> {
   }
   if (filesToHash.size > 0) {
     updateHashes(cwd, filesToHash);
+  }
+  if (skippedAliases.length > 0) {
+    pruneStaleAliasHashes(cwd, skippedAliases);
   }
 
   // Prune older update backups once the update has succeeded cleanly.

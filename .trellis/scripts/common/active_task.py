@@ -36,6 +36,10 @@ ARCHIVED_BRANCH_HINT_TTL_SECONDS = 900
 DIR_LEGACY_CURSOR_SHELL_TICKETS = "cursor-shell"
 SHELL_TICKET_TTL_SECONDS = 30
 TASK_SESSION_COMMANDS = {"create", "start", "current", "finish", "workflow"}
+_STANDALONE_TICKET_SCRIPTS = {
+    "get_context.py": "get_context",
+    "add_session.py": "add_session",
+}
 
 _SESSION_KEYS = ("session_id", "sessionId", "sessionID")
 _CONVERSATION_KEYS = ("conversation_id", "conversationId", "conversationID")
@@ -415,13 +419,14 @@ def _pending_ticket_matches_args(ticket: dict[str, Any], repo_root: Path) -> boo
     if not isinstance(subcommands, list):
         return False
 
-    if script_name == "get_context.py":
+    if script_name in _STANDALONE_TICKET_SCRIPTS:
+        expected_name = _STANDALONE_TICKET_SCRIPTS[script_name]
         for subcommand in subcommands:
             if not isinstance(subcommand, dict):
                 continue
             if (
-                _string_value(subcommand.get("name")) == "get_context"
-                or _string_value(subcommand.get("script")) == "get_context.py"
+                _string_value(subcommand.get("name")) == expected_name
+                or _string_value(subcommand.get("script")) == script_name
             ):
                 return True
         return False

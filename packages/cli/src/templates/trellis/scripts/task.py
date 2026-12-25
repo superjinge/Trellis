@@ -11,7 +11,7 @@ Usage:
     python3 task.py start <dir> [--switch]      # Start task; --switch replaces unfinished active task
     python3 task.py current [--source] [--json] # Show active task
     python3 task.py finish                      # Clear active task
-    python3 task.py workflow <id>|--clear       # Set/clear per-task workflow selection
+    python3 task.py workflow <id>|--clear [--task <dir>]  # Set/clear per-task workflow selection
     python3 task.py set-branch <dir> <branch>   # Set git branch
     python3 task.py set-base-branch <dir> <branch>  # Set PR target branch
     python3 task.py set-worktree <dir> <path>   # Set linked worktree path (or --clear)
@@ -486,7 +486,7 @@ def cmd_current(args: argparse.Namespace) -> int:
 # =============================================================================
 
 def cmd_workflow(args: argparse.Namespace) -> int:
-    """Set or clear the workflow selection on the current session's active task."""
+    """Set or clear the workflow selection on an active or explicitly targeted task."""
     repo_root = get_repo_root()
 
     if args.clear and args.id:
@@ -494,16 +494,23 @@ def cmd_workflow(args: argparse.Namespace) -> int:
         return 1
     if not args.clear and not args.id:
         print(colored("Error: workflow id or --clear is required", Colors.RED))
-        print("Usage: python3 task.py workflow <id> | --clear")
+        print("Usage: python3 task.py workflow <id> | --clear [--task <dir>]")
         return 1
 
-    active = resolve_active_task(repo_root)
-    if not active.task_path:
-        print(colored("Error: No current task set", Colors.RED))
-        print("Hint: run task.py start <dir> first")
-        return 1
+    explicit_task: str | None = getattr(args, "task", None)
+    if explicit_task:
+        task_dir = resolve_task_dir(explicit_task, repo_root)
+        if task_dir is None:
+            print(colored(f"Error: Task not found: {explicit_task}", Colors.RED))
+            return 1
+    else:
+        active = resolve_active_task(repo_root)
+        if not active.task_path:
+            print(colored("Error: No current task set", Colors.RED))
+            print("Hint: run task.py start <dir> first or pass --task <dir>")
+            return 1
+        task_dir = repo_root / active.task_path
 
-    task_dir = repo_root / active.task_path
     task_json_path = task_dir / FILE_TASK_JSON
     if not task_json_path.is_file():
         print(colored(f"Error: task.json not found at {task_dir}", Colors.RED))
@@ -950,6 +957,10 @@ def main() -> int:
         "--clear",
         action="store_true",
         help="Remove the workflow selection (use default resolution)",
+    )
+    p_workflow.add_argument(
+        "--task",
+        help="Target task directory (defaults to the current session's active task)",
     )
 
     # set-branch

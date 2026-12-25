@@ -41,6 +41,7 @@ interface AntigravityEntry {
   status?: string;
   created_at?: string;
   content?: unknown;
+  truncated_fields?: unknown;
   cwd?: unknown;
   workspace_path?: unknown;
   workspacePaths?: unknown;
@@ -317,17 +318,112 @@ function collectTaskEvents(
   }
 }
 
+const TRUNCATED_MARKER_RE = /<truncated \d+ bytes>/;
+
+function isContentTruncated(entry: AntigravityEntry): boolean {
+  if (
+    Array.isArray(entry.truncated_fields) &&
+    entry.truncated_fields.includes("content")
+  ) {
+    return true;
+  }
+  return (
+    typeof entry.content === "string" &&
+    TRUNCATED_MARKER_RE.test(entry.content)
+  );
+}
+
+interface FullTranscriptRecord {
+  type: "USER_INPUT" | "PLANNER_RESPONSE";
+  content: string;
+}
+
+function loadFullTranscriptContents(
+  compactPath: string,
+  neededByStep: Set<number>,
+  neededByLine: Set<number>,
+): {
+  byStep: Map<number, FullTranscriptRecord>;
+  byLine: Map<number, FullTranscriptRecord>;
+} {
+  const byStep = new Map<number, FullTranscriptRecord>();
+  const byLine = new Map<number, FullTranscriptRecord>();
+  if (neededByStep.size === 0 && neededByLine.size === 0) {
+    return { byStep, byLine };
+  }
+
+  const fullPath = path.join(
+    path.dirname(compactPath),
+    "transcript_full.jsonl",
+  );
+  if (!fs.existsSync(fullPath)) {
+    return { byStep, byLine };
+  }
+
+  let lineNo = 0;
+  readJsonl<AntigravityEntry>(fullPath, (entry) => {
+    lineNo++;
+    if (
+      (entry.type !== "USER_INPUT" && entry.type !== "PLANNER_RESPONSE") ||
+      typeof entry.content !== "string"
+    ) {
+      return;
+    }
+
+    const record: FullTranscriptRecord = {
+      type: entry.type,
+      content: entry.content,
+    };
+    const stepIndex =
+      typeof entry.step_index === "number" ? entry.step_index : undefined;
+    if (stepIndex !== undefined && neededByStep.has(stepIndex)) {
+      byStep.set(stepIndex, record);
+    }
+    if (neededByLine.has(lineNo)) {
+      byLine.set(lineNo, record);
+    }
+
+    if (
+      byStep.size >= neededByStep.size &&
+      byLine.size >= neededByLine.size
+    ) {
+      return "stop";
+    }
+  });
+
+  return { byStep, byLine };
+}
+
 function buildAntigravityTurnsAndEvents(s: MemSessionInfo): AntigravityBuilt {
   const turns: DialogueTurn[] = [];
   const events: TaskPyEvent[] = [];
+  const truncatedRefs: {
+    turnIdx: number;
+    role: "user" | "assistant";
+    stepIndex: number | undefined;
+    lineNo: number;
+  }[] = [];
+  const neededByStep = new Set<number>();
+  const neededByLine = new Set<number>();
 
+  let lineNo = 0;
   readJsonl<AntigravityEntry>(s.filePath, (entry) => {
+    lineNo++;
     collectTaskEvents(entry, turns.length, events);
+
+    const stepIndex =
+      typeof entry.step_index === "number" ? entry.step_index : undefined;
 
     if (entry.type === "USER_INPUT" && typeof entry.content === "string") {
       const text = cleanUserContent(entry.content);
       if (text && !isBootstrapTurn(text, entry.content.length)) {
+        const turnIdx = turns.length;
         turns.push({ role: "user", text });
+        if (isContentTruncated(entry)) {
+          truncatedRefs.push({ turnIdx, role: "user", stepIndex, lineNo });
+          if (stepIndex !== undefined) neededByStep.add(stepIndex);
+          else neededByLine.add(lineNo);
+        }
       }
       return;
     }
@@ -338,10 +434,45 @@ function buildAntigravityTurnsAndEvents(s: MemSessionInfo): AntigravityBuilt {
     ) {
       const text = cleanAssistantContent(entry.content);
       if (text) {
+        const turnIdx = turns.length;
         turns.push({ role: "assistant", text });
+        if (isContentTruncated(entry)) {
+          truncatedRefs.push({
+            turnIdx,
+            role: "assistant",
+            stepIndex,
+            lineNo,
+          });
+          if (stepIndex !== undefined) neededByStep.add(stepIndex);
+          else neededByLine.add(lineNo);
+        }
       }
     }
   });
+
+  if (truncatedRefs.length > 0) {
+    const { byStep, byLine } = loadFullTranscriptContents(
+      s.filePath,
+      neededByStep,
+      neededByLine,
+    );
+    for (const ref of truncatedRefs) {
+      const expectedType =
+        ref.role === "user" ? "USER_INPUT" : "PLANNER_RESPONSE";
+      const fullRecord =
+        (ref.stepIndex !== undefined ? byStep.get(ref.stepIndex) : undefined) ??
+        byLine.get(ref.lineNo);
+      if (fullRecord?.type !== expectedType) continue;
+      const hydrated =
+        ref.role === "user"
+          ? cleanUserContent(fullRecord.content)
+          : cleanAssistantContent(fullRecord.content);
+      if (hydrated) {
+        const target = turns[ref.turnIdx];
+        if (target) target.text = hydrated;
+      }
+    }
+  }
 
   return { turns, events };
 }

@@ -806,4 +806,214 @@ for f in files:
       "\\[trellis-continuation\\]\\s*\\n(?:[\\s\\S]*?\\n)?\\s*\\[\\/trellis-continuation\\]",
     );
   });
+
+  it("resolves default_base_branch precedence (--base-branch > config.yaml > origin/HEAD > current)", () => {
+    const runGit = (gitArgs: string[]) => {
+      const res = spawnSync("git", gitArgs, { cwd: tmpDir, encoding: "utf-8" });
+      expect(res.status).toBe(0);
+    };
+    runGit(["init", "-b", "master"]);
+    runGit(["config", "user.email", "t@example.com"]);
+    runGit(["config", "user.name", "Tester"]);
+    fs.writeFileSync(path.join(tmpDir, "README.md"), "init\n");
+    runGit(["add", "."]);
+    runGit(["commit", "-m", "init"]);
+    runGit(["checkout", "-b", "feature/demo"]);
+
+    fs.writeFileSync(
+      path.join(tmpDir, ".trellis", "config.yaml"),
+      "default_base_branch: origin/dev_i18n\n",
+      "utf-8",
+    );
+
+    const cfgRes = runPy(tmpDir, ".trellis/scripts/task.py", [
+      "create",
+      "Use config base",
+      "--slug",
+      "cfg-base",
+      "--description",
+      "Uses config default_base_branch",
+      "--no-start",
+    ]);
+    expect(cfgRes.status).toBe(0);
+    const taskDirs = fs
+      .readdirSync(path.join(tmpDir, ".trellis", "tasks"))
+      .filter((d) => d.endsWith("-cfg-base"));
+    expect(taskDirs).toHaveLength(1);
+    const cfgDir = taskDirs[0];
+    if (!cfgDir) throw new Error("expected cfg-base task dir");
+    const cfgTask = JSON.parse(
+      fs.readFileSync(
+        path.join(tmpDir, ".trellis", "tasks", cfgDir, "task.json"),
+        "utf-8",
+      ),
+    ) as { base_branch: string };
+    expect(cfgTask.base_branch).toBe("origin/dev_i18n");
+
+    const cliRes = runPy(tmpDir, ".trellis/scripts/task.py", [
+      "create",
+      "Override base",
+      "--slug",
+      "cli-base",
+      "--description",
+      "CLI base branch wins",
+      "--base-branch",
+      "release/v2",
+      "--no-start",
+    ]);
+    expect(cliRes.status).toBe(0);
+    const cliDirs = fs
+      .readdirSync(path.join(tmpDir, ".trellis", "tasks"))
+      .filter((d) => d.endsWith("-cli-base"));
+    expect(cliDirs).toHaveLength(1);
+    const cliDir = cliDirs[0];
+    if (!cliDir) throw new Error("expected cli-base task dir");
+    const cliTask = JSON.parse(
+      fs.readFileSync(
+        path.join(tmpDir, ".trellis", "tasks", cliDir, "task.json"),
+        "utf-8",
+      ),
+    ) as { base_branch: string };
+    expect(cliTask.base_branch).toBe("release/v2");
+  });
+
+  it("supports task.py workflow <id> --task <dir> without an active session", () => {
+    fs.writeFileSync(
+      path.join(tmpDir, ".trellis", "workflows", "verify-only.md"),
+      makeWorkflow("VERIFY"),
+      "utf-8",
+    );
+    const createRes = runPy(tmpDir, ".trellis/scripts/task.py", [
+      "create",
+      "Explicit target workflow",
+      "--slug",
+      "wf-target",
+      "--description",
+      "Test --task flag",
+      "--no-start",
+    ]);
+    expect(createRes.status).toBe(0);
+    const dirName = fs
+      .readdirSync(path.join(tmpDir, ".trellis", "tasks"))
+      .find((d) => d.endsWith("-wf-target"));
+    if (!dirName) throw new Error("expected wf-target task dir");
+
+    const wfRes = runPy(
+      tmpDir,
+      ".trellis/scripts/task.py",
+      ["workflow", "verify-only", "--task", dirName],
+      { clearContextId: true },
+    );
+    expect(wfRes.status).toBe(0);
+    const data = JSON.parse(
+      fs.readFileSync(
+        path.join(tmpDir, ".trellis", "tasks", dirName, "task.json"),
+        "utf-8",
+      ),
+    ) as { workflow?: string };
+    expect(data.workflow).toBe("verify-only");
+  });
+
+  it("prunes stale update-check-*.marker files and avoids brainstorm prompt when require_context_manifests is false", () => {
+    const runtimeDir = path.join(tmpDir, ".trellis", ".runtime");
+    fs.mkdirSync(runtimeDir, { recursive: true });
+    const oldMarker = path.join(runtimeDir, "update-check-old.marker");
+    const freshMarker = path.join(runtimeDir, "update-check-fresh.marker");
+    fs.writeFileSync(oldMarker, "checked\n");
+    fs.writeFileSync(freshMarker, "checked\n");
+    const tenDaysAgo = (Date.now() - 10 * 24 * 60 * 60 * 1000) / 1000;
+    fs.utimesSync(oldMarker, tenDaysAgo, tenDaysAgo);
+
+    const pruneRes = spawnSync(
+      PYTHON,
+      [
+        "-c",
+        `
+import sys
+sys.path.insert(0, ${JSON.stringify(path.join(tmpDir, ".trellis", "scripts"))})
+from pathlib import Path
+from common.session_context import _mark_update_check_attempted
+_mark_update_check_attempted(Path(${JSON.stringify(tmpDir)}), "current_session")
+`,
+      ],
+      { cwd: tmpDir, encoding: "utf-8" },
+    );
+    expect(pruneRes.status).toBe(0);
+    expect(fs.existsSync(oldMarker)).toBe(false);
+    expect(fs.existsSync(freshMarker)).toBe(true);
+    expect(
+      fs.existsSync(path.join(runtimeDir, "update-check-current_session.marker")),
+    ).toBe(true);
+
+    const formatRes = spawnSync(
+      PYTHON,
+      [
+        "-c",
+        `
+import importlib.util, pathlib
+spec = importlib.util.spec_from_file_location("ss", pathlib.Path(${JSON.stringify(path.join(SHARED_HOOKS_DIR, "session-start.py"))}))
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+msg_verify = mod._format_task_next_action(
+  "planning", "Verify", "(none)",
+  has_prd=False, has_design=False, has_implement_plan=False, jsonl_ready=False,
+  require_context_manifests=False, require_branch_on_archive=False, subagents=False,
+)
+assert "trellis-brainstorm" not in msg_verify, msg_verify
+assert "Phase 1" in msg_verify, msg_verify
+msg_std = mod._format_task_next_action(
+  "planning", "Feature", "(none)",
+  has_prd=False, has_design=False, has_implement_plan=False, jsonl_ready=False,
+  require_context_manifests=True, require_branch_on_archive=True, subagents=True,
+)
+assert "trellis-brainstorm" in msg_std, msg_std
+`,
+      ],
+      { cwd: tmpDir, encoding: "utf-8" },
+    );
+    expect(formatRes.status).toBe(0);
+  });
+
+  it("bridges shell-ticket identity for add_session.py invocations", () => {
+    const ticketDir = path.join(tmpDir, ".trellis", ".runtime", "shell-tickets");
+    fs.rmSync(ticketDir, { recursive: true, force: true });
+
+    const hookRes = runPy(
+      tmpDir,
+      ".cursor/hooks/inject-shell-session-context.py",
+      [],
+      {
+        clearContextId: true,
+        input: JSON.stringify({
+          cwd: tmpDir,
+          conversation_id: "conv-add-session",
+          command: 'python3 ./.trellis/scripts/add_session.py --title "Test" --no-commit',
+        }),
+      },
+    );
+    expect(hookRes.status).toBe(0);
+
+    const resolveRes = spawnSync(
+      PYTHON,
+      [
+        "-c",
+        `
+import sys
+sys.path.insert(0, ${JSON.stringify(path.join(tmpDir, ".trellis", "scripts"))})
+sys.argv = ["./.trellis/scripts/add_session.py", "--title", "Test"]
+from common.active_task import resolve_context_key
+print(resolve_context_key())
+`,
+      ],
+      {
+        cwd: tmpDir,
+        encoding: "utf-8",
+        env: Object.fromEntries(
+          Object.entries(process.env).filter(([k]) => k !== "TRELLIS_CONTEXT_ID"),
+        ),
+      },
+    );
+    expect(resolveRes.status).toBe(0);
+    expect(resolveRes.stdout.trim()).toContain("conv-add-session");
+  });
 });

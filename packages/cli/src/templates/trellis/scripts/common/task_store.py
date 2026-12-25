@@ -27,6 +27,7 @@ from pathlib import Path
 
 from .config import (
     get_codex_dispatch_mode,
+    get_default_base_branch,
     get_packages,
     get_session_auto_commit,
     is_monorepo,
@@ -357,6 +358,33 @@ def _default_prd_content(title: str, description: str | None = None) -> str:
 # Command: create
 # =============================================================================
 
+def _resolve_task_base_branch(
+    explicit_base_branch: str | None,
+    repo_root: Path,
+    current_branch: str,
+) -> tuple[str, bool]:
+    """Resolve the PR target branch for a new task.
+
+    Precedence:
+        1. Explicit ``--base-branch`` CLI argument
+        2. ``default_base_branch`` in ``.trellis/config.yaml``
+        3. ``origin/HEAD`` via ``resolve_default_branch``
+        4. Checked-out ``current_branch`` fallback (returns ``fell_back=True``)
+    """
+    if isinstance(explicit_base_branch, str) and explicit_base_branch.strip():
+        return explicit_base_branch.strip(), False
+
+    configured_base_branch = get_default_base_branch(repo_root)
+    if configured_base_branch:
+        return configured_base_branch, False
+
+    resolved_base_branch = resolve_default_branch(repo_root)
+    if resolved_base_branch:
+        return resolved_base_branch, False
+
+    return current_branch, True
+
+
 def cmd_create(args: argparse.Namespace) -> int:
     """Create a new task."""
     repo_root = get_repo_root()
@@ -581,23 +609,19 @@ def cmd_create(args: argparse.Namespace) -> int:
     _, branch_out, _ = run_git(["branch", "--show-current"], cwd=repo_root)
     current_branch = branch_out.strip() or "main"
     explicit_base_branch: str | None = getattr(args, "base_branch", None)
-    if explicit_base_branch:
-        base_branch = explicit_base_branch
-    else:
-        resolved_base_branch = resolve_default_branch(repo_root)
-        if resolved_base_branch:
-            base_branch = resolved_base_branch
-        else:
-            base_branch = current_branch
-            print(
-                colored(
-                    f"warning: could not resolve the repository's default branch "
-                    f"(no remote configured, offline, etc.); stamping base_branch as "
-                    f"the checked-out branch '{base_branch}'. Pass --base-branch to override.",
-                    Colors.YELLOW,
-                ),
-                file=sys.stderr,
-            )
+    base_branch, fell_back = _resolve_task_base_branch(
+        explicit_base_branch, repo_root, current_branch
+    )
+    if fell_back:
+        print(
+            colored(
+                f"warning: could not resolve the repository's default branch "
+                f"(no remote configured, offline, etc.); stamping base_branch as "
+                f"the checked-out branch '{base_branch}'. Pass --base-branch to override.",
+                Colors.YELLOW,
+            ),
+            file=sys.stderr,
+        )
 
     explicit_worktree: str | None = getattr(args, "worktree", None)
     worktree_path = (

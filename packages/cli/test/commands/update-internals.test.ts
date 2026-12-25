@@ -16,12 +16,15 @@ import {
   cleanupEmptyDirs,
   collectPendingConfigSections,
   collectShadowedLegacyAntigravitySkills,
+  deduplicateSymlinkAliasTemplates,
   executeShadowedLegacySkillDeletes,
   extractConfigSection,
   formatUnifiedDiff,
   loadUpdateMaxBackups,
   loadUpdateSkipPaths,
+  preserveExistingConfigScalar,
   pruneOldBackups,
+  pruneStaleAliasHashes,
   renameTracesToJournal,
   shouldExcludeFromBackup,
   sortMigrationsForExecution,
@@ -906,4 +909,111 @@ describe("collectShadowedLegacyAntigravitySkills & executeShadowedLegacySkillDel
       0,
     );
   });
+
+  it("preserves existing default_workflow and default_base_branch in config.yaml template", () => {
+    const configTemplatePath = path.resolve(
+      import.meta.dirname,
+      "../../src/templates/trellis/config.yaml",
+    );
+    const configTemplate = fs.readFileSync(configTemplatePath, "utf-8");
+    fs.writeFileSync(
+      path.join(tmpDir, ".trellis", "config.yaml"),
+      "default_workflow: deep-craft\ndefault_base_branch: origin/dev_i18n\n",
+      "utf-8",
+    );
+
+    const withWorkflow = preserveExistingConfigScalar(
+      tmpDir,
+      configTemplate,
+      "default_workflow",
+      /^(['"]?[A-Za-z0-9_-]+['"]?(?:\s+#.*)?)$/,
+    );
+    const withBase = preserveExistingConfigScalar(
+      tmpDir,
+      withWorkflow,
+      "default_base_branch",
+      /^(['"]?[A-Za-z0-9._/-]+['"]?(?:\s+#.*)?)$/,
+    );
+
+    expect(withBase).toContain("default_workflow: deep-craft");
+    expect(withBase).not.toContain("# default_workflow:");
+    expect(withBase).toContain("default_base_branch: origin/dev_i18n");
+    expect(withBase).not.toContain("# default_base_branch:");
+
+    // Regex metacharacters in key must not match unrelated keys like `defaultXworkflow`
+    fs.writeFileSync(
+      path.join(tmpDir, ".trellis", "config.yaml"),
+      "defaultXworkflow: unexpected\n",
+      "utf-8",
+    );
+    const unchanged = preserveExistingConfigScalar(
+      tmpDir,
+      configTemplate,
+      "default.workflow",
+      /^([A-Za-z0-9_-]+)$/,
+    );
+    expect(unchanged).toBe(configTemplate);
+  });
+
+  it("prunes stale symlink alias hashes while preserving canonical target hashes", () => {
+    saveHashes(tmpDir, {
+      ".agents/skills/trellis-meta/SKILL.md": "stale-alias-hash",
+      ".cursor/skills/trellis-meta/SKILL.md": "canonical-hash",
+      ".trellis/workflow.md": "wf-hash",
+    });
+
+    const removed = pruneStaleAliasHashes(tmpDir, [
+      {
+        aliasPath: ".agents/skills/trellis-meta/SKILL.md",
+        canonicalPath: ".cursor/skills/trellis-meta/SKILL.md",
+      },
+    ]);
+
+    expect(removed).toEqual([".agents/skills/trellis-meta/SKILL.md"]);
+    expect(loadHashes(tmpDir)).toEqual({
+      ".cursor/skills/trellis-meta/SKILL.md": "canonical-hash",
+      ".trellis/workflow.md": "wf-hash",
+    });
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "deduplicates symlinked alias template paths so .agents/skills -> ../.cursor/skills keeps canonical target only",
+    () => {
+      const symTmpDir = fs.mkdtempSync(
+        path.join(os.tmpdir(), "trellis-sym-dedup-"),
+      );
+      try {
+        fs.mkdirSync(path.join(symTmpDir, ".cursor", "skills", "trellis-meta"), {
+          recursive: true,
+        });
+        fs.mkdirSync(path.join(symTmpDir, ".agents"), { recursive: true });
+        fs.symlinkSync(
+          "../.cursor/skills",
+          path.join(symTmpDir, ".agents", "skills"),
+          "dir",
+        );
+
+        const templates = new Map<string, string>([
+          [".agents/skills/trellis-meta/SKILL.md", "neutral content"],
+          [".cursor/skills/trellis-meta/SKILL.md", "cursor content"],
+          [".trellis/workflow.md", "wf content"],
+        ]);
+
+        const { templates: deduped, skippedAliases } =
+          deduplicateSymlinkAliasTemplates(symTmpDir, templates, {});
+
+        expect(deduped.has(".cursor/skills/trellis-meta/SKILL.md")).toBe(true);
+        expect(deduped.has(".agents/skills/trellis-meta/SKILL.md")).toBe(false);
+        expect(deduped.has(".trellis/workflow.md")).toBe(true);
+        expect(skippedAliases).toEqual([
+          {
+            aliasPath: ".agents/skills/trellis-meta/SKILL.md",
+            canonicalPath: ".cursor/skills/trellis-meta/SKILL.md",
+          },
+        ]);
+      } finally {
+        fs.rmSync(symTmpDir, { recursive: true, force: true });
+      }
+    },
+  );
 });

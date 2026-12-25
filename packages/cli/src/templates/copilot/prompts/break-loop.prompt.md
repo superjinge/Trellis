@@ -117,12 +117,12 @@ Three levels of insight:
 **IMPORTANT**: After completing the analysis above, you MUST immediately:
 
 1. **Update spec/guides** - Don't just list TODOs, actually update the relevant files:
-   - If it's a cross-platform issue â†?update `cross-platform-thinking-guide.md`
-   - If it's a cross-layer issue â†?update `cross-layer-thinking-guide.md`
-   - If it's a code reuse issue â†?update `code-reuse-thinking-guide.md`
-   - If it's domain-specific â†?update `backend/*.md` or `frontend/*.md`
+   - If it's a cross-platform issue â†’ update `cross-platform-thinking-guide.md`
+   - If it's a cross-layer issue â†’ update `cross-layer-thinking-guide.md`
+   - If it's a code reuse issue â†’ update `code-reuse-thinking-guide.md`
+   - If it's domain-specific â†’ update `backend/*.md` or `frontend/*.md`
 
-2. **Sync templates** - After updating `.trellis/spec/`, sync to `src/templates/markdown/spec/`
+2. **Verify spec health** - If available, run `python3 ./.trellis/scripts/task.py spec-check` to confirm updated specs stay indexed and within size budgets
 
 3. **Commit the spec updates** - This is the primary output, not just the analysis text
 

@@ -19,6 +19,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from . import workflow_selection
@@ -445,6 +446,43 @@ def _update_marker_path(repo_root: Path, context_key: str | None = None) -> Path
     )
 
 
+_UPDATE_MARKER_TTL_SECONDS = 7 * 24 * 60 * 60
+_UPDATE_MARKER_PRUNE_BATCH = 50
+
+
+def _prune_stale_update_markers(
+    runtime_dir: Path,
+    *,
+    exclude: str | None = None,
+    ttl_seconds: int = _UPDATE_MARKER_TTL_SECONDS,
+    max_batch: int = _UPDATE_MARKER_PRUNE_BATCH,
+    now: float | None = None,
+) -> int:
+    """Prune expired `update-check-*.marker` files in bounded batches (best-effort)."""
+    if not runtime_dir.is_dir():
+        return 0
+    current_time = time.time() if now is None else now
+    cutoff = current_time - ttl_seconds
+    deleted = 0
+    checked = 0
+    try:
+        for candidate in runtime_dir.glob("update-check-*.marker"):
+            if checked >= max_batch:
+                break
+            if exclude and candidate.name == exclude:
+                continue
+            checked += 1
+            try:
+                if candidate.stat().st_mtime < cutoff:
+                    candidate.unlink()
+                    deleted += 1
+            except OSError:
+                continue
+    except OSError:
+        return deleted
+    return deleted
+
+
 def _mark_update_check_attempted(
     repo_root: Path,
     context_key: str | None = None,
@@ -455,6 +493,7 @@ def _mark_update_check_attempted(
     try:
         marker_path.parent.mkdir(parents=True, exist_ok=True)
         marker_path.write_text("checked\n", encoding="utf-8")
+        _prune_stale_update_markers(marker_path.parent, exclude=marker_path.name)
     except OSError:
         pass
     return True
