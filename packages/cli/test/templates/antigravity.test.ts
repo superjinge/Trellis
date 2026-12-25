@@ -979,4 +979,213 @@ describe("Antigravity 2.0 & CLI integration", () => {
       fs.rmSync(wtDir, { recursive: true, force: true });
     }
   });
+
+  it("enforces all 3 hook fast-paths (shell prefilter, subagent SessionStart skip, PreInvocation fingerprint cache + invalidation)", async () => {
+    await configurePlatform("antigravity", tmpDir);
+    const repoRoot = path.resolve(__dirname, "../../../..");
+    fs.cpSync(
+      path.join(repoRoot, "packages/cli/src/templates/trellis"),
+      path.join(tmpDir, ".trellis"),
+      { recursive: true },
+    );
+    fs.writeFileSync(path.join(tmpDir, ".trellis", ".developer"), "name=tester\n");
+
+    const hooksDir = path.join(tmpDir, ".agents", "hooks");
+    const shellHook = path.join(hooksDir, "inject-shell-session-context.py");
+    const sessionStartHook = path.join(hooksDir, "session-start.py");
+    const workflowStateHook = path.join(hooksDir, "inject-workflow-state.py");
+
+    // 1. Shell hook fast no-op on non-Trellis command (including unclosed quote that would hit shlex)
+    const shellFastProbe = execFileSync(
+      PYTHON_CMD,
+      [
+        "-c",
+        [
+          "import importlib.util, pathlib",
+          `spec = importlib.util.spec_from_file_location('sh', pathlib.Path(${JSON.stringify(shellHook)}))`,
+          "mod = importlib.util.module_from_spec(spec)",
+          "spec.loader.exec_module(mod)",
+          "assert mod._mentions_trellis_session_script('python3 ./.trellis/scripts/task.py start x') is True",
+          "assert mod._mentions_trellis_session_script('python3 ./.trellis/scripts/get_context.py') is True",
+          "assert mod._mentions_trellis_session_script('python3 ./.trellis/scripts/add_session.py') is True",
+          "assert mod._mentions_trellis_session_script('git status && pnpm test') is False",
+          "print('ok')",
+        ].join("; "),
+      ],
+      { cwd: tmpDir, encoding: "utf-8" },
+    );
+    expect(shellFastProbe.trim()).toBe("ok");
+
+    const agyNoopShellOut = execFileSync(PYTHON_CMD, [shellHook], {
+      cwd: path.join(tmpDir, ".agents"),
+      input: JSON.stringify({
+        conversationId: "conv-fast-shell",
+        workspacePaths: [tmpDir],
+        cwd: tmpDir,
+        hookEventName: "PreToolUse",
+        toolCall: {
+          id: "tc-noop",
+          name: "run_command",
+          args: { CommandLine: "echo 'unclosed quote git status" },
+        },
+      }),
+      encoding: "utf-8",
+    });
+    expect(JSON.parse(agyNoopShellOut)).toEqual({ decision: "ask" });
+    expect(
+      fs.existsSync(path.join(tmpDir, ".trellis", ".runtime", "shell-tickets")),
+    ).toBe(false);
+
+    const cursorNoopShellOut = execFileSync(PYTHON_CMD, [shellHook], {
+      cwd: path.join(tmpDir, ".agents"),
+      input: JSON.stringify({
+        cursor_version: "3.1.17",
+        conversation_id: "cursor-fast-shell",
+        cwd: tmpDir,
+        command: "git status",
+        hook_event_name: "beforeShellExecution",
+      }),
+      encoding: "utf-8",
+    });
+    expect(JSON.parse(cursorNoopShellOut)).toEqual({ permission: "allow" });
+
+    // 2. session-start.py skips Trellis sub-agent turns while preserving normal Antigravity SessionStart
+    const subagentExplicitOut = execFileSync(PYTHON_CMD, [sessionStartHook], {
+      cwd: path.join(tmpDir, ".agents"),
+      input: JSON.stringify({
+        conversationId: "conv-ss-subagent",
+        workspacePaths: [tmpDir],
+        cwd: tmpDir,
+        hookEventName: "SessionStart",
+        agent_type: "trellis-implement",
+      }),
+      encoding: "utf-8",
+    });
+    expect(JSON.parse(subagentExplicitOut)).toEqual({});
+    expect(subagentExplicitOut).not.toContain("<session-context>");
+
+    const subagentTranscript = path.join(tmpDir, "subagent-transcript.jsonl");
+    fs.writeFileSync(
+      subagentTranscript,
+      JSON.stringify({
+        type: "SYSTEM_PROMPT",
+        content: "<!-- trellis-hook-injected -->\n# Implement Agent Task",
+      }) + "\n",
+    );
+    const subagentTranscriptOut = execFileSync(PYTHON_CMD, [sessionStartHook], {
+      cwd: path.join(tmpDir, ".agents"),
+      input: JSON.stringify({
+        conversationId: "conv-ss-transcript",
+        workspacePaths: [tmpDir],
+        cwd: tmpDir,
+        hookEventName: "SessionStart",
+        transcriptPath: subagentTranscript,
+      }),
+      encoding: "utf-8",
+    });
+    expect(JSON.parse(subagentTranscriptOut)).toEqual({});
+
+    const mainTranscript = path.join(tmpDir, "main-transcript.jsonl");
+    fs.writeFileSync(
+      mainTranscript,
+      JSON.stringify({
+        type: "USER_INPUT",
+        step_index: 0,
+        content: "<!-- trellis-hook-injected --> quoted in user prompt",
+      }) + "\n",
+    );
+    const mainSessionOut = execFileSync(PYTHON_CMD, [sessionStartHook], {
+      cwd: path.join(tmpDir, ".agents"),
+      input: JSON.stringify({
+        conversationId: "conv-ss-main",
+        workspacePaths: [tmpDir],
+        cwd: tmpDir,
+        hookEventName: "SessionStart",
+        transcriptPath: mainTranscript,
+      }),
+      encoding: "utf-8",
+    });
+    const mainSessionJson = JSON.parse(mainSessionOut) as {
+      injectSteps: { systemMessage: { systemMessage: string } }[];
+    };
+    expect(mainSessionJson.injectSteps[0]?.systemMessage.systemMessage).toContain(
+      "<session-context>",
+    );
+
+    // 3. inject-workflow-state.py PreInvocation fingerprint cache hit + immediate invalidation
+    const convId = "conv-fp-invalidation";
+    const taskDir = path.join(tmpDir, ".trellis", "tasks", "01-fp-demo");
+    fs.mkdirSync(taskDir, { recursive: true });
+    const taskJsonPath = path.join(taskDir, "task.json");
+    fs.writeFileSync(
+      taskJsonPath,
+      JSON.stringify({ id: "01-fp-demo", title: "FP Demo", status: "planning" }),
+    );
+    const sessionsDir = path.join(tmpDir, ".trellis", ".runtime", "sessions");
+    fs.mkdirSync(sessionsDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(sessionsDir, `antigravity_${convId}.json`),
+      JSON.stringify({ current_task: ".trellis/tasks/01-fp-demo" }),
+    );
+    const agyTurnTranscript = path.join(tmpDir, "agy-turn-transcript.jsonl");
+    fs.writeFileSync(
+      agyTurnTranscript,
+      JSON.stringify({ step_index: 1, type: "USER_INPUT", content: "continue" }) + "\n",
+    );
+
+    const runPreInvocation = () =>
+      JSON.parse(
+        execFileSync(PYTHON_CMD, [workflowStateHook], {
+          cwd: path.join(tmpDir, ".agents"),
+          input: JSON.stringify({
+            conversationId: convId,
+            workspacePaths: [tmpDir],
+            cwd: tmpDir,
+            transcriptPath: agyTurnTranscript,
+            hookEventName: "PreInvocation",
+            lastUserInput: "continue",
+          }),
+          encoding: "utf-8",
+        }),
+      ) as { injectSteps?: { systemMessage: { systemMessage: string } }[] };
+
+    const first = runPreInvocation();
+    expect(first.injectSteps?.[0]?.systemMessage.systemMessage).toContain(
+      "(planning)",
+    );
+
+    const runtimeDir = path.join(tmpDir, ".trellis", ".runtime");
+    const markerFiles = fs
+      .readdirSync(runtimeDir)
+      .filter((f) => f.startsWith("agy-preinvocation-") && f.endsWith(".json"));
+    expect(markerFiles).toHaveLength(1);
+    const markerData = JSON.parse(
+      fs.readFileSync(path.join(runtimeDir, markerFiles[0] ?? ""), "utf-8"),
+    ) as { stateFingerprint?: string; breadcrumbHash?: string; userTurnStep?: number };
+    expect(markerData.stateFingerprint).toMatch(/^[0-9a-f]{16}$/);
+    expect(markerData.userTurnStep).toBe(1);
+
+    // Cache hit within same turn & unchanged state
+    expect(runPreInvocation()).toEqual({});
+
+    // Unrelated workflow file changes stateFingerprint while breadcrumbHash stays identical -> still deduplicates
+    const workflowsDir = path.join(tmpDir, ".trellis", "workflows");
+    fs.mkdirSync(workflowsDir, { recursive: true });
+    fs.writeFileSync(path.join(workflowsDir, "unused.md"), "# Unused\n");
+    expect(runPreInvocation()).toEqual({});
+    const updatedMarker = JSON.parse(
+      fs.readFileSync(path.join(runtimeDir, markerFiles[0] ?? ""), "utf-8"),
+    ) as { stateFingerprint?: string };
+    expect(updatedMarker.stateFingerprint).not.toBe(markerData.stateFingerprint);
+
+    // Flipping task.json planning -> in_progress invalidates fingerprint immediately mid-turn
+    fs.writeFileSync(
+      taskJsonPath,
+      JSON.stringify({ id: "01-fp-demo", title: "FP Demo", status: "in_progress" }),
+    );
+    const invalidated = runPreInvocation();
+    expect(invalidated.injectSteps?.[0]?.systemMessage.systemMessage).toContain(
+      "(in_progress)",
+    );
+  });
 });

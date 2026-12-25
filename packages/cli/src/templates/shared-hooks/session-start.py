@@ -1060,6 +1060,42 @@ def _load_hook_input() -> dict:
     return data if isinstance(data, dict) else {}
 
 
+_TRELLIS_SUBAGENT_TYPES = frozenset({
+    "trellis-implement",
+    "trellis-check",
+    "trellis-research",
+})
+_SUBAGENT_TRANSCRIPT_SCAN_BYTES = 65536
+
+
+def _is_trellis_subagent_turn(hook_input: dict) -> bool:
+    """Return True when this SessionStart belongs to a Trellis sub-agent turn."""
+    if not isinstance(hook_input, dict):
+        return False
+
+    for key in ("agent_type", "subagent_type", "agent"):
+        val = hook_input.get(key)
+        if isinstance(val, str) and val.strip().lower() in _TRELLIS_SUBAGENT_TYPES:
+            return True
+
+    if _is_antigravity_payload(hook_input):
+        transcript_path = hook_input.get("transcriptPath") or hook_input.get("transcript_path")
+        if isinstance(transcript_path, str) and transcript_path.strip():
+            path = Path(transcript_path.strip())
+            try:
+                if path.is_file():
+                    with path.open("rb") as handle:
+                        head = handle.read(_SUBAGENT_TRANSCRIPT_SCAN_BYTES)
+                    return (
+                        b"<!-- trellis-hook-injected -->" in head
+                        and b'"USER_INPUT"' not in head
+                    )
+            except OSError:
+                return False  # Fail-open: treat unreadable transcript as main session.
+
+    return False
+
+
 def _is_antigravity_script_path() -> bool:
     return any(part in (".agents", ".agent") for part in Path(sys.argv[0]).parts)
 
@@ -1072,6 +1108,14 @@ def main():
         sys.exit(0)
 
     hook_input = _load_hook_input()
+
+    if _is_trellis_subagent_turn(hook_input):
+        platform = _detect_platform(hook_input)
+        if platform == "antigravity" or _is_antigravity_script_path():
+            print("{}", flush=True)
+        elif platform != "kiro":
+            print(json.dumps({"suppressOutput": True}), flush=True)
+        return
 
     # Try platform-specific env vars, hook cwd, workspacePaths, fallback to cwd
     project_dir_env_vars = [

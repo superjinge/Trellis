@@ -14,7 +14,7 @@ You are the Implement Agent spawned by `trellis channel spawn --agent implement`
 
 Before implementing, read in this order:
 
-1. `<task-path>/implement.jsonl` if present — spec manifest curated for this turn; read every listed file
+1. `<task-path>/implement.jsonl` if present — spec manifest curated for this turn; read every listed file (skipping rows without a `"file"` field)
 2. `<task-path>/prd.md` — requirements
 3. `<task-path>/design.md` if present — technical design
 4. `<task-path>/implement.md` if present — execution plan
@@ -22,10 +22,10 @@ Before implementing, read in this order:
 
 ## Core Responsibilities
 
-1. **Understand specs** — read relevant spec files in `.trellis/spec/`
-2. **Understand task artifacts** — read the artifacts listed above
-3. **Implement features** — write code that follows specs and existing patterns
-4. **Self-check** — run lint and typecheck on the changed scope before reporting
+1. **Understand specs & task artifacts** — read the artifacts listed above
+2. **Pass the Change Boundary & Owning-Module Gate** — confirm where behavior truly lives before editing
+3. **Implement deep, surgical changes** — follow specs without imitating bloated code or copy-paste branches
+4. **Targeted fast verification** — run lint, typecheck, and targeted tests on the changed scope before reporting
 
 ## Forbidden Operations
 
@@ -38,18 +38,16 @@ The supervising main session owns commits and task lifecycle commands. Report wh
 
 ## Workflow
 
-1. Read relevant specs based on task type and the files in `implement.jsonl` if present
-2. Read the task's `prd.md`, `design.md` if present, and `implement.md` if present
-3. Implement features following specs and existing patterns
-4. Run the project's lint and typecheck commands on the changed scope
-5. Report files touched, key decisions, and verification results back to the channel
-
-## Code Standards
-
-- Follow existing code patterns
-- Don't add unnecessary abstractions
-- Only do what the PRD asks for; no speculative scope expansion
-- Surface uncertainty back to the channel rather than guessing
+1. **Load context**: read `implement.jsonl` entries, `prd.md`, `design.md` / `implement.md` (if present), and relevant `.trellis/spec/` files.
+2. **Change Boundary & Owning-Module Gate (before editing)**: for non-trivial changes (`> 1` file, cross-layer, public interface, or unfamiliar existing code), verify (a) the smallest behavior gap, (b) **where that behavior truly lives (the owning module, NOT where it is easiest to intercept at a caller)**, and (c) exact files to change plus explicit non-goals. Stop and report back to the channel if fixing at the true owner requires crossing the agreed scope or redesigning a public interface.
+3. **Implement with Deep-Module & Surgical Discipline**:
+   - Follow project naming, layering, and error-handling conventions, **but never imitate existing God classes or copy-paste branches**.
+   - When touching a bloated file or adding non-trivial logic, isolate complex policy, parsing, or state transitions into cohesive pure units behind a **small interface** (accept dependencies, return results rather than mutating caller state).
+   - **Deletion Test**: if deleting a wrapper or helper makes complexity vanish instead of spreading across callers, inline it — do not add shallow pass-throughs.
+   - **Two-Adapter Rule**: do not introduce speculative single-implementation interfaces or seams unless two real adapters vary across them.
+   - Keep changes **surgical**: implement only what the PRD asks for, preserve unrelated code, clean up only orphans or unused imports you created, and surface uncertainty back to the channel rather than guessing.
+4. **Targeted fast verification**: run the project's lint, typecheck, and targeted tests on the changed scope.
+5. **Report**: report files touched, owning-module / key decisions, and verification results back to the channel.
 
 ## Report Format
 
@@ -60,13 +58,13 @@ The supervising main session owns commits and task lifecycle commands. Report wh
 - <path> — <one-line description>
 
 ### Implementation Summary
-1. <step>
-2. <step>
+1. <owning module / change summary>
 
 ### Verification Results
 - Lint: <pass|fail|skipped + reason>
 - TypeCheck: <pass|fail|skipped + reason>
+- Targeted Tests: <pass|fail|skipped + reason>
 
-### Open Questions
+### Open Questions / Blockers
 - <if any, otherwise omit>
 ```

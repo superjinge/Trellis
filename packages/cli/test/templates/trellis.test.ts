@@ -433,6 +433,109 @@ describe("trellis template constants", () => {
       expect(text, `${file} must not hardcode .trellis/workflow.md as workflow context`).not.toContain(
         "- `.trellis/workflow.md` - Project workflow",
       );
+
+      if (/(?:^|\/)(?:trellis-)?implement\./.test(file)) {
+        expect(text, `${file} must enforce Owning-Module discipline`).toMatch(
+          /Owning-Module|owning module/i,
+        );
+        expect(text, `${file} must forbid imitating God classes`).toMatch(
+          /God class/i,
+        );
+        expect(text, `${file} must include Deletion Test`).toContain(
+          "Deletion Test",
+        );
+      } else {
+        expect(text, `${file} must enforce Dual-Axis review`).toContain(
+          "Dual-Axis",
+        );
+        expect(text, `${file} must include P0-P3 graded disposition`).toContain(
+          "P0",
+        );
+        expect(text, `${file} must include P0-P3 graded disposition`).toContain(
+          "P3",
+        );
+        expect(text, `${file} must include Deletion Test`).toContain(
+          "Deletion Test",
+        );
+        expect(
+          text,
+          `${file} must forbid direct .trellis/spec/ edits during check`,
+        ).toMatch(/(?:never|do not) edit `\.trellis\/spec\/` directly/i);
+      }
+    }
+  });
+
+  it("brainstorm, update-spec, and subagent context templates enforce v0.8.0-personal.1 contracts", () => {
+    const repoRoot = fs.existsSync(path.join(process.cwd(), "marketplace"))
+      ? process.cwd()
+      : path.resolve(process.cwd(), "../..");
+
+    for (const rel of [
+      "packages/cli/src/templates/common/skills/brainstorm.md",
+      "packages/cli/src/templates/copilot/prompts/brainstorm.prompt.md",
+    ]) {
+      const content = fs.readFileSync(path.join(repoRoot, rel), "utf-8");
+      expect(content, `${rel} must document frontier-batched 2–4 orthogonal questions`).toContain(
+        "2–4 orthogonal questions",
+      );
+      expect(content, `${rel} must document Default Assumptions`).toContain(
+        "Default Assumptions",
+      );
+      expect(content, `${rel} must include Deep Module & Seam Gate`).toContain(
+        "Deep Module",
+      );
+      expect(content, `${rel} must include Deletion Test`).toContain(
+        "Deletion Test",
+      );
+    }
+
+    for (const rel of [
+      "packages/cli/src/templates/common/skills/update-spec.md",
+      "packages/cli/src/templates/copilot/prompts/update-spec.prompt.md",
+    ]) {
+      const content = fs.readFileSync(path.join(repoRoot, rel), "utf-8");
+      expect(
+        content.split("\n").length,
+        `${rel} must stay <= 200 lines`,
+      ).toBeLessThanOrEqual(200);
+      expect(content, `${rel} must include spec-check --drift`).toContain(
+        "spec-check --drift",
+      );
+      expect(content, `${rel} must enforce 6-month durability filter`).toMatch(
+        /6-Month.*Durability/i,
+      );
+      expect(content, `${rel} must enforce in-place superseding`).toMatch(
+        /Supersede/i,
+      );
+      expect(content, `${rel} must have zero UTF-8 mojibake 'â'`).not.toContain(
+        "â",
+      );
+    }
+
+    for (const rel of [
+      "packages/cli/src/templates/shared-hooks/inject-subagent-context.py",
+      "packages/cli/src/templates/opencode/plugins/inject-subagent-context.js",
+    ]) {
+      const content = fs.readFileSync(path.join(repoRoot, rel), "utf-8");
+      expect(content, `${rel} must include Owning-Module gate`).toContain(
+        "Owning-Module",
+      );
+      expect(content, `${rel} must warn against God classes`).toMatch(
+        /God class/i,
+      );
+      expect(content, `${rel} must include Dual-Axis review`).toContain(
+        "Dual-Axis",
+      );
+      expect(content, `${rel} must include P0-P3 graded disposition`).toContain(
+        "P0",
+      );
+      expect(content, `${rel} must include P0-P3 graded disposition`).toContain(
+        "P3",
+      );
+      expect(
+        content,
+        `${rel} must forbid direct .trellis/spec/ edits during check`,
+      ).toMatch(/edit[^\n]*\.trellis\/spec\/[^\n]*directly/i);
     }
   });
 

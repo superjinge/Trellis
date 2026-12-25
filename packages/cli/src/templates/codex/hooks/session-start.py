@@ -575,6 +575,24 @@ def _build_workflow_toc(workflow_path: Path, repo_root: Path | None = None) -> s
     return "\n".join(out_lines).rstrip()
 
 
+_TRELLIS_SUBAGENT_TYPES = frozenset({
+    "trellis-implement",
+    "trellis-check",
+    "trellis-research",
+})
+
+
+def _is_trellis_subagent_turn(hook_input: dict) -> bool:
+    """Return True when this SessionStart belongs to a Trellis sub-agent turn."""
+    if not isinstance(hook_input, dict):
+        return False
+    for key in ("agent_type", "subagent_type", "agent"):
+        val = hook_input.get(key)
+        if isinstance(val, str) and val.strip().lower() in _TRELLIS_SUBAGENT_TYPES:
+            return True
+    return False
+
+
 def main() -> None:
     if should_skip_injection():
         sys.exit(0)
@@ -588,6 +606,10 @@ def main() -> None:
     except (json.JSONDecodeError, KeyError):
         hook_input = {}
         project_dir = Path(".").resolve()
+
+    if _is_trellis_subagent_turn(hook_input):
+        print(json.dumps({"suppressOutput": True}), flush=True)
+        return
 
     configure_project_encoding(project_dir)
 

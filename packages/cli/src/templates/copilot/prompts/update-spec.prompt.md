@@ -2,357 +2,112 @@
 description: "Trellis Copilot prompt: Update Code-Spec - Capture Executable Contracts"
 ---
 
-# Update Code-Spec - Capture Executable Contracts
+# Update Code-Spec - Capture Durable Executable Contracts
 
-When you learn something valuable (from debugging, implementing, or discussion), use this command to update the relevant code-spec documents.
-
-**Timing**: After completing a task, fixing a bug, or discovering a new pattern
+Use this during Phase 3 (or after fixing a non-obvious trap) to decide whether `.trellis/spec/` needs a durable update—and if so, to supersede and prune specs cleanly in place.
 
 ---
 
-## Code-Spec First Rule (CRITICAL)
+## Step 1: 6-Month Cross-Task Durability Filter (Gate First)
 
-In this project, "spec" for implementation work means **code-spec**:
-- Executable contracts (not principle-only text)
-- Concrete signatures, payload fields, env keys, and boundary behavior
-- Testable validation/error behavior
+Before editing any file, test whether the insight belongs in `.trellis/spec/`:
 
-If the change touches infra or cross-layer contracts, code-spec depth is mandatory.
+> **"Will this prevent a real bug or wrong design 6 months from now across unrelated tasks?"**
 
-### Mandatory Triggers
+**`No durable spec update needed` is a first-class valid conclusion.** Skip `.trellis/spec/` updates when the finding is:
 
-Apply code-spec depth when the change includes any of:
-- New/changed command or API signature
-- Cross-layer request/response contract change
-- Database schema/migration change
-- Infra integration (storage, queue, cache, secrets, env wiring)
+- Answerable by a 1-command repo lookup (`rg`, reading a function, checking `package.json`)
+- A point-in-time file inventory, private-helper roster, or stale cache of code structure
+- Already enforced deterministically by types, linters, schema validators, or automated tests
+- A one-off task workaround, ticket progress note, or host-specific IDE runbook
 
-### Mandatory Output (7 Sections)
-
-For triggered tasks, include all sections below:
-1. Scope / Trigger
-2. Signatures (command/API/DB)
-3. Contracts (request/response/env)
-4. Validation & Error Matrix
-5. Good/Base/Bad Cases
-6. Tests Required (with assertion points)
-7. Wrong vs Correct (at least one pair)
+Update `.trellis/spec/` ONLY for durable cross-task knowledge:
+- Non-obvious cross-layer or external **Interface** contracts, invariants, and error matrices
+- Hard-won architectural decisions and why rejected alternatives fail
+- Cross-task traps and invariants that static checks cannot catch on their own
 
 ---
 
-## When to Update Code-Specs
-
-| Trigger | Example | Target Spec |
-|---------|---------|-------------|
-| **Implemented a feature** | Added template download with giget | Relevant `backend/` or `frontend/` file |
-| **Made a design decision** | Used type field + mapping table for extensibility | Relevant code-spec + "Design Decisions" section |
-| **Fixed a bug** | Found a subtle issue with error handling | `backend/error-handling.md` |
-| **Discovered a pattern** | Found a better way to structure code | Relevant `backend/` or `frontend/` file |
-| **Hit a gotcha** | Learned that X must be done before Y | Relevant code-spec + "Common Mistakes" section |
-| **Established a convention** | Team agreed on naming pattern | `quality-guidelines.md` |
-| **New thinking trigger** | "Don't forget to check X before doing Y" | `guides/*.md` (as a checklist item, not detailed rules) |
-
-**Key Insight**: Code-spec updates are NOT just for problems. Every feature implementation contains design decisions and contracts that future AI/developers need to execute safely.
-
----
-
-## Spec Structure Overview
+## Step 2: Code-Spec vs Guide Placement
 
 ```
 .trellis/spec/
-├── backend/           # Backend coding standards
-�?  ├── index.md       # Overview and links
-�?  └── *.md           # Topic-specific guidelines
-├── frontend/          # Frontend coding standards
-�?  ├── index.md       # Overview and links
-�?  └── *.md           # Topic-specific guidelines
-└── guides/            # Thinking checklists (NOT coding specs!)
-    ├── index.md       # Guide index
-    └── *.md           # Topic-specific guides
+├── <package>/<layer>/   # Concrete code-specs (narrow, non-overlapping paths: globs)
+│   ├── index.md         # Layer overview, Pre-Development Checklist, Quality Check
+│   └── *.md             # Domain-scoped executable contracts
+└── guides/              # Cross-package thinking checklists (NOT code-specs)
+    ├── index.md
+    └── *.md
 ```
 
-### CRITICAL: Code-Spec vs Guide - Know the Difference
+| Type | Location | Put Here | Keep Out |
+|------|----------|----------|----------|
+| **Code-Spec** | `<package>/<layer>/*.md` | Concrete signatures, contracts, invariants, validation/error matrices, Wrong vs Correct pairs | Generic advice, ticket logs, overlapping `paths:` globs |
+| **Guide** | `guides/*.md` | Short cross-package thinking checklists pointing to specs | Detailed layer rules duplicated from `<package>/<layer>/*.md` |
 
-| Type | Location | Purpose | Content Style |
-|------|----------|---------|---------------|
-| **Code-Spec** | `backend/*.md`, `frontend/*.md` | Tell AI "how to implement safely" | Signatures, contracts, matrices, cases, test points |
-| **Guide** | `guides/*.md` | Help AI "what to think about" | Checklists, questions, pointers to specs |
-
-**Decision Rule**: Ask yourself:
-
-- "This is **how to write** the code" �?Put in `backend/` or `frontend/`
-- "This is **what to consider** before writing" �?Put in `guides/`
-
-**Example**:
-
-| Learning | Wrong Location | Correct Location |
-|----------|----------------|------------------|
-| "Use `reconfigure()` not `TextIOWrapper` for Windows stdout" | �?`guides/cross-platform-thinking-guide.md` | �?`backend/script-conventions.md` |
-| "Remember to check encoding when writing cross-platform code" | �?`backend/script-conventions.md` | �?`guides/cross-platform-thinking-guide.md` |
-
-**Guides should be short checklists that point to specs**, not duplicate the detailed rules.
+Use narrow, non-overlapping `paths:` frontmatter globs on `<package>/<layer>/*.md` so hook injection loads only the specs relevant to edited files.
 
 ---
 
-## Update Process
+## Step 3: Supersede & Prune In-Place
 
-### Step 1: Identify What You Learned
+1. **Read Target + Sibling Specs First**:
+   ```bash
+   cat .trellis/spec/<package>/<layer>/index.md
+   cat .trellis/spec/<package>/<layer>/<file>.md
+   ```
+   Check sibling files in the same layer to avoid duplicating or contradicting existing rules.
+2. **Merge, Replace, or Delete — Never Append Forever**:
+   - Edit the owning section in place when a contract evolves.
+   - Delete or rewrite superseded/contradicted rules immediately instead of adding stacked `## Scenario:` addenda.
+   - Keep rules concise and concrete: state the invariant, **Interface**/contract, failure mode, and WHY.
+3. **Hard Bans (Zero Task Noise)**:
+   - Never write ticket/task IDs (`Task 7`, `Issue #123`), dates, private-helper rosters, or raw test/CLI output dumps.
+4. **Size Budgets (Anti-Bloat Gate)**:
+   - Stay within `spec_injection.max_spec_chars` (default **9,400 chars**, ~250 lines) per spec file so on-demand hooks and sub-agents never truncate the tail.
+   - Never exceed `context_injection.max_file_bytes` (default **32 KB** in `.trellis/config.yaml`).
+   - If an edit pushes a spec past `max_spec_chars`, prune/compress stale prose first or split along cohesive sub-domain **Seams** with non-overlapping `paths:` globs and update `index.md`.
 
-Answer these questions:
+---
 
-1. **What did you learn?** (Be specific)
-2. **Why is it important?** (What problem does it prevent?)
-3. **Where does it belong?** (Which spec file?)
+## Step 4: Verify with `spec-check --drift`
 
-### Step 2: Classify the Update Type
-
-| Type | Description | Action |
-|------|-------------|--------|
-| **Design Decision** | Why we chose approach X over Y | Add to "Design Decisions" section |
-| **Project Convention** | How we do X in this project | Add to relevant section with examples |
-| **New Pattern** | A reusable approach discovered | Add to "Patterns" section |
-| **Forbidden Pattern** | Something that causes problems | Add to "Anti-patterns" or "Don't" section |
-| **Common Mistake** | Easy-to-make error | Add to "Common Mistakes" section |
-| **Convention** | Agreed-upon standard | Add to relevant section |
-| **Gotcha** | Non-obvious behavior | Add warning callout |
-
-### Step 3: Read the Target Code-Spec
-
-Before editing, read the current code-spec to:
-- Understand existing structure
-- Avoid duplicating content
-- Find the right section for your update
+Always run the deterministic spec health and drift check **after** your final edit:
 
 ```bash
-cat .trellis/spec/<category>/<file>.md
+{{PYTHON_CMD}} ./.trellis/scripts/task.py spec-check --drift
 ```
 
-### Step 4: Make the Update
+> **CRITICAL**: `spec-check --drift` exits `0` on soft-cap or drift `[WARN]` output. Never chain it blindly with `&&` and assume green — inspect stdout directly.
 
-Follow these principles:
-
-1. **Be Specific**: Include concrete examples, not just abstract rules
-2. **Explain Why**: State the problem this prevents
-3. **Show Contracts**: Add signatures, payload fields, and error behavior
-4. **Show Code**: Add code snippets for key patterns
-5. **Keep it Short**: One concept per section
-
-### Step 5: Update the Index (if needed)
-
-If you added a new section or the code-spec status changed, update the category's `index.md`.
+Fix all hard errors (oversized `> max_file_bytes`, broken links, invalid globs) and resolve `[WARN]` items (soft-cap `> max_spec_chars`, orphan specs, dead `paths:` globs, drifted code anchors) on touched specs. Report any intentionally remaining `[WARN]` explicitly.
 
 ---
 
-## Update Templates
+## Slimming & Cleanup Mode
 
-### Mandatory Template for Infra/Cross-Layer Work
+When `spec-check --drift` or HUD surfaces oversized specs, drift, orphans, or overlapping globs:
 
-```markdown
-## Scenario: <name>
-
-### 1. Scope / Trigger
-- Trigger: <why this requires code-spec depth>
-
-### 2. Signatures
-- Backend command/API/DB signature(s)
-
-### 3. Contracts
-- Request fields (name, type, constraints)
-- Response fields (name, type, constraints)
-- Environment keys (required/optional)
-
-### 4. Validation & Error Matrix
-- <condition> -> <error>
-
-### 5. Good/Base/Bad Cases
-- Good: ...
-- Base: ...
-- Bad: ...
-
-### 6. Tests Required
-- Unit/Integration/E2E with assertion points
-
-### 7. Wrong vs Correct
-#### Wrong
-...
-#### Correct
-...
-```
-
-### Adding a Design Decision
-
-```markdown
-### Design Decision: [Decision Name]
-
-**Context**: What problem were we solving?
-
-**Options Considered**:
-1. Option A - brief description
-2. Option B - brief description
-
-**Decision**: We chose Option X because...
-
-**Example**:
-\`\`\`typescript
-// How it's implemented
-code example
-\`\`\`
-
-**Extensibility**: How to extend this in the future...
-```
-
-### Adding a Project Convention
-
-```markdown
-### Convention: [Convention Name]
-
-**What**: Brief description of the convention.
-
-**Why**: Why we do it this way in this project.
-
-**Example**:
-\`\`\`typescript
-// How to follow this convention
-code example
-\`\`\`
-
-**Related**: Links to related conventions or specs.
-```
-
-### Adding a New Pattern
-
-```markdown
-### Pattern Name
-
-**Problem**: What problem does this solve?
-
-**Solution**: Brief description of the approach.
-
-**Example**:
-\`\`\`
-// Good
-code example
-
-// Bad
-code example
-\`\`\`
-
-**Why**: Explanation of why this works better.
-```
-
-### Adding a Forbidden Pattern
-
-```markdown
-### Don't: Pattern Name
-
-**Problem**:
-\`\`\`
-// Don't do this
-bad code example
-\`\`\`
-
-**Why it's bad**: Explanation of the issue.
-
-**Instead**:
-\`\`\`
-// Do this instead
-good code example
-\`\`\`
-```
-
-### Adding a Common Mistake
-
-```markdown
-### Common Mistake: Description
-
-**Symptom**: What goes wrong
-
-**Cause**: Why this happens
-
-**Fix**: How to correct it
-
-**Prevention**: How to avoid it in the future
-```
-
-### Adding a Gotcha
-
-```markdown
-> **Warning**: Brief description of the non-obvious behavior.
->
-> Details about when this happens and how to handle it.
-```
-
----
-
-## Interactive Mode
-
-If you're unsure what to update, answer these prompts:
-
-1. **What did you just finish?**
-   - [ ] Fixed a bug
-   - [ ] Implemented a feature
-   - [ ] Refactored code
-   - [ ] Had a discussion about approach
-
-2. **What did you learn or decide?**
-   - Design decision (why X over Y)
-   - Project convention (how we do X)
-   - Non-obvious behavior (gotcha)
-   - Better approach (pattern)
-
-3. **Would future AI/developers need to know this?**
-   - To understand how the code works �?Yes, update spec
-   - To maintain or extend the feature �?Yes, update spec
-   - To avoid repeating mistakes �?Yes, update spec
-   - Purely one-off implementation detail �?Maybe skip
-
-4. **Which area does it relate to?**
-   - [ ] Backend code
-   - [ ] Frontend code
-   - [ ] Cross-layer data flow
-   - [ ] Code organization/reuse
-   - [ ] Quality/testing
+1. Run `{{PYTHON_CMD}} ./.trellis/scripts/task.py spec-check --drift --json` for the exact deterministic inventory.
+2. **`P0`**: Split files exceeding `max_file_bytes` or `max_spec_chars` along sub-domain **Seams**; tighten overlapping `paths:` globs; fix broken links and orphan `index.md` entries.
+3. **`P1`**: Prune one-off ticket prose, stale helper rosters, raw CLI dumps, and rules already enforced by tests/linters or duplicated across skills/guides.
+4. Re-run `{{PYTHON_CMD}} ./.trellis/scripts/task.py spec-check --drift` and inspect stdout until clean.
 
 ---
 
 ## Quality Checklist
 
-Before finishing your code-spec update:
-
-- [ ] Is the content specific and actionable?
-- [ ] Did you include a code example?
-- [ ] Did you explain WHY, not just WHAT?
-- [ ] Did you include executable signatures/contracts?
-- [ ] Did you include validation and error matrix?
-- [ ] Did you include Good/Base/Bad cases?
-- [ ] Did you include required tests with assertion points?
-- [ ] Is it in the right code-spec file?
-- [ ] Does it duplicate existing content?
-- [ ] Would a new team member understand it?
+- [ ] Passed the 6-month cross-task durability filter (or explicitly concluded `No durable spec update needed`).
+- [ ] Read target spec and siblings first; merged/replaced/deleted superseded rules in place.
+- [ ] Placed concrete contracts in `<package>/<layer>/*.md` (narrow non-overlapping `paths:`) and cross-package checklists in `guides/*.md`.
+- [ ] Zero ticket IDs, dates, private-helper rosters, or test/CLI output dumps.
+- [ ] File stays within `spec_injection.max_spec_chars` (default 9,400 chars) and below `context_injection.max_file_bytes` (32 KB).
+- [ ] Ran `{{PYTHON_CMD}} ./.trellis/scripts/task.py spec-check --drift` after the final edit and inspected stdout for errors and `[WARN]`.
 
 ---
 
 ## Relationship to Other Commands
 
-```
-Development Flow:
-  Learn something �?/ �?Knowledge captured
-       �?                                 �?
-  / ←──────────────────── Future sessions benefit
-  (deep bug analysis)
-```
-
-- `/` - Analyzes bugs deeply, often reveals spec updates needed
-- `/` - Actually makes the updates (this command)
-- `/` - Reminds you to check if specs need updates
-
----
-
-## Core Philosophy
-
-> **Code-specs are living documents. Every debugging session, every "aha moment" is an opportunity to make the implementation contract clearer.**
-
-The goal is **institutional memory**:
-- What one person learns, everyone benefits from
-- What AI learns in one session, persists to future sessions
-- Mistakes become documented guardrails
+- `/break-loop` — deep bug analysis; routes durable cross-task traps here last
+- `/update-spec` — durability gate, in-place supersede/prune, and `spec-check --drift` (this prompt)
+- `/finish-work` — session wrap-up after spec sync and commits

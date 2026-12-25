@@ -40,6 +40,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import sys
 import time
 import queue
@@ -604,26 +605,124 @@ def _latest_antigravity_user_step(transcript_path: object) -> int | None:
     return None
 
 
-def _should_skip_antigravity_repeat(
-    root: Path, data: dict, breadcrumb: str
-) -> bool:
-    """Deduplicate PreInvocation within a single user turn while still firing
-    immediately when workflow state changes mid-turn.
+def _resolve_session_task_json(
+    root_real: Path,
+    workflow_real: Path,
+    task_ref: str,
+) -> Path | None:
+    """Resolve a session JSON's `current_task` ref to a contained task.json path."""
+    normalized = task_ref.strip().replace("\\", "/")
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
+    if not normalized:
+        return None
 
-    Antigravity fires PreInvocation before each model step inside a tool loop
-    and increments `initialNumSteps` on every model step, so keying on
-    `initialNumSteps` breaks deduplication in real sessions. Instead, key each
-    injection on:
-    - `userTurnStep`: latest `USER_INPUT` step_index from `transcriptPath`
-      (distinguishes consecutive turns even with identical user text), falling
-      back to `lastUserInputHash` when `transcriptPath` is unavailable;
-    - `breadcrumbHash`: hash of the rendered `<workflow-state>` block so
-      mid-turn transitions (`no_task` -> `planning` -> `in_progress`) inject
-      fresh state immediately on the very next model step.
-    """
+    path_obj = Path(normalized)
+    if path_obj.is_absolute():
+        candidate = path_obj
+    elif normalized.startswith(".trellis/"):
+        candidate = root_real / normalized
+    elif normalized.startswith("tasks/"):
+        candidate = root_real / ".trellis" / normalized
+    else:
+        candidate = root_real / ".trellis" / "tasks" / normalized
+
+    try:
+        resolved = candidate.resolve()
+    except OSError:
+        return None
+
+    contained = False
+    for base in (root_real, workflow_real):
+        try:
+            resolved.relative_to(base)
+            contained = True
+            break
+        except ValueError:
+            continue
+    if not contained:
+        return None
+
+    task_json = resolved / "task.json"
+    return task_json if task_json.is_file() else None
+
+
+def _compute_antigravity_state_fingerprint(root: Path) -> str:
+    """Hash sorted (rel_path, st_mtime_ns, st_size) tuples for Trellis workflow state."""
+    trellis_dir = root / ".trellis"
+    entries: dict[str, tuple[int, int]] = {}
+
+    def _record(rel_path: str, path: Path) -> None:
+        try:
+            st = path.stat()
+        except OSError:
+            return  # Fail-open: skip missing or transient files.
+        if stat.S_ISREG(st.st_mode):
+            entries[rel_path] = (st.st_mtime_ns, st.st_size)
+
+    for rel, path in (
+        (".trellis/config.yaml", trellis_dir / "config.yaml"),
+        (".trellis/.developer", trellis_dir / ".developer"),
+        (".trellis/workflow.md", trellis_dir / "workflow.md"),
+    ):
+        _record(rel, path)
+
+    workflows_dir = trellis_dir / "workflows"
+    try:
+        if workflows_dir.is_dir():
+            for wf_path in workflows_dir.glob("*.md"):
+                _record(f".trellis/workflows/{wf_path.name}", wf_path)
+    except OSError:
+        pass  # Fail-open: skip unreadable workflows directory.
+
+    sessions_dir = trellis_dir / ".runtime" / "sessions"
+    try:
+        root_real = root.resolve()
+        workflow_real = trellis_dir.resolve()
+    except OSError:
+        root_real = root
+        workflow_real = trellis_dir
+
+    try:
+        if sessions_dir.is_dir():
+            for session_path in sessions_dir.glob("*.json"):
+                _record(f".trellis/.runtime/sessions/{session_path.name}", session_path)
+                try:
+                    raw = json.loads(session_path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+                    continue
+                if not isinstance(raw, dict):
+                    continue
+                current_task = raw.get("current_task")
+                if not isinstance(current_task, str) or not current_task.strip():
+                    continue
+                task_json = _resolve_session_task_json(
+                    root_real, workflow_real, current_task
+                )
+                if task_json is None:
+                    continue
+                try:
+                    rel_task = task_json.relative_to(root_real).as_posix()
+                except ValueError:
+                    rel_task = f".trellis/tasks/{task_json.parent.name}/task.json"
+                _record(rel_task, task_json)
+    except OSError:
+        pass  # Fail-open: skip unreadable runtime sessions directory.
+
+    ordered = sorted(
+        (rel, mtime_ns, size) for rel, (mtime_ns, size) in entries.items()
+    )
+    digest_input = json.dumps(ordered, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(digest_input).hexdigest()[:16]
+
+
+def _antigravity_turn_identity(
+    data: dict,
+) -> tuple[str, int | None, str | None] | None:
+    """Return (conv_id, user_turn_step, last_user_input_hash) or None if conv_id missing."""
     conv_id = data.get("conversationId") or data.get("conversation_id")
     if not isinstance(conv_id, str) or not conv_id.strip():
-        return False
+        return None
 
     transcript_path = (
         data.get("transcriptPath")
@@ -636,34 +735,31 @@ def _should_skip_antigravity_repeat(
     last_input_str = (
         last_input if isinstance(last_input, str) and last_input.strip() else None
     )
-    # Sub-agents / swarm workers have neither USER_INPUT in transcriptPath nor
-    # lastUserInput. Do NOT return False here — deduplicate on
-    # (conv_id, breadcrumbHash) so a tool loop injects at most once per
-    # distinct workflow state instead of firing on every single tool call.
-
-    sig_payload = json.dumps(
-        {
-            "breadcrumbHash": hashlib.sha256(
-                breadcrumb.encode("utf-8")
-            ).hexdigest()[:16],
-            "lastUserInputHash": (
-                hashlib.sha256(last_input_str.encode("utf-8")).hexdigest()[:16]
-                if last_input_str is not None
-                else None
-            ),
-            "userTurnStep": user_turn_step,
-        },
-        sort_keys=True,
+    last_user_input_hash = (
+        hashlib.sha256(last_input_str.encode("utf-8")).hexdigest()[:16]
+        if last_input_str is not None
+        else None
     )
-    safe_conv = hashlib.sha256(conv_id.strip().encode("utf-8")).hexdigest()[:16]
-    marker_path = root / ".trellis" / ".runtime" / f"agy-preinvocation-{safe_conv}.json"
+    return conv_id.strip(), user_turn_step, last_user_input_hash
 
+
+def _antigravity_marker_path(root: Path, conv_id: str) -> Path:
+    safe_conv = hashlib.sha256(conv_id.encode("utf-8")).hexdigest()[:16]
+    return root / ".trellis" / ".runtime" / f"agy-preinvocation-{safe_conv}.json"
+
+
+def _read_antigravity_marker(marker_path: Path) -> dict | None:
     try:
-        if marker_path.is_file() and marker_path.read_text(encoding="utf-8") == sig_payload:
-            return True
-    except OSError:
-        return False
+        if not marker_path.is_file():
+            return None
+        parsed = json.loads(marker_path.read_text(encoding="utf-8"))
+        return parsed if isinstance(parsed, dict) else None
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return None
 
+
+def _write_antigravity_marker(marker_path: Path, payload: dict) -> None:
+    sig_payload = json.dumps(payload, sort_keys=True)
     tmp_path = marker_path.with_name(f".{marker_path.name}.{os.getpid()}.tmp")
     try:
         marker_path.parent.mkdir(parents=True, exist_ok=True)
@@ -674,6 +770,65 @@ def _should_skip_antigravity_repeat(
             tmp_path.unlink()
         except OSError:
             pass  # Best-effort cleanup of temp dedup marker.
+
+
+def _should_skip_antigravity_repeat(
+    root: Path,
+    data: dict,
+    breadcrumb: str,
+    *,
+    turn_identity: tuple[str, int | None, str | None] | None = None,
+    state_fingerprint: str | None = None,
+    existing_marker: dict | None = None,
+) -> bool:
+    """Deduplicate PreInvocation within a single user turn while still firing
+    immediately when workflow state changes mid-turn.
+
+    Antigravity fires PreInvocation before each model step inside a tool loop
+    and increments `initialNumSteps` on every model step, so keying on
+    `initialNumSteps` breaks deduplication in real sessions. Instead, key each
+    injection on:
+    - `userTurnStep`: latest `USER_INPUT` step_index from `transcriptPath`
+      (distinguishes consecutive turns even with identical user text), falling
+      back to `lastUserInputHash` when `transcriptPath` is unavailable;
+    - `stateFingerprint`: stat fingerprint of workflow/session/task files so
+      unchanged turns fast-exit before `load_breadcrumbs` / health checks;
+    - `breadcrumbHash`: hash of the rendered `<workflow-state>` block so
+      unrelated file edits still deduplicate while mid-turn transitions
+      (`no_task` -> `planning` -> `in_progress`) inject immediately.
+    """
+    resolved_turn = turn_identity if turn_identity is not None else _antigravity_turn_identity(data)
+    if resolved_turn is None:
+        return False
+
+    conv_id, user_turn_step, last_user_input_hash = resolved_turn
+    resolved_fp = (
+        state_fingerprint
+        if state_fingerprint is not None
+        else _compute_antigravity_state_fingerprint(root)
+    )
+    breadcrumb_hash = hashlib.sha256(breadcrumb.encode("utf-8")).hexdigest()[:16]
+    marker_path = _antigravity_marker_path(root, conv_id)
+    marker = existing_marker if existing_marker is not None else _read_antigravity_marker(marker_path)
+
+    new_payload = {
+        "breadcrumbHash": breadcrumb_hash,
+        "lastUserInputHash": last_user_input_hash,
+        "stateFingerprint": resolved_fp,
+        "userTurnStep": user_turn_step,
+    }
+
+    if (
+        marker is not None
+        and marker.get("breadcrumbHash") == breadcrumb_hash
+        and marker.get("lastUserInputHash") == last_user_input_hash
+        and marker.get("userTurnStep") == user_turn_step
+    ):
+        if marker.get("stateFingerprint") != resolved_fp:
+            _write_antigravity_marker(marker_path, new_payload)
+        return True
+
+    _write_antigravity_marker(marker_path, new_payload)
 
     # Opportunistically prune expired agy-preinvocation-*.json markers (>7 days)
     # in a bounded small batch so `.trellis/.runtime/` never grows unboundedly.
@@ -737,6 +892,26 @@ def main() -> int:
         if platform == "antigravity":
             print("{}")
         return 0  # user opted out of the per-turn breadcrumb for this turn
+
+    agy_turn: tuple[str, int | None, str | None] | None = None
+    agy_state_fingerprint: str | None = None
+    agy_marker: dict | None = None
+    if platform == "antigravity":
+        agy_turn = _antigravity_turn_identity(data)
+        if agy_turn is not None:
+            conv_id, user_turn_step, last_user_input_hash = agy_turn
+            agy_state_fingerprint = _compute_antigravity_state_fingerprint(root)
+            agy_marker = _read_antigravity_marker(
+                _antigravity_marker_path(root, conv_id)
+            )
+            if (
+                agy_marker is not None
+                and agy_marker.get("stateFingerprint") == agy_state_fingerprint
+                and agy_marker.get("userTurnStep") == user_turn_step
+                and agy_marker.get("lastUserInputHash") == last_user_input_hash
+            ):
+                print("{}")
+                return 0
 
     workflow_path = _resolve_workflow_md(root, data)
     workflow_rel = _workflow_rel_path(root, workflow_path)
@@ -810,7 +985,14 @@ def main() -> int:
         return 0
 
     if platform == "antigravity":
-        if _should_skip_antigravity_repeat(root, data, breadcrumb):
+        if _should_skip_antigravity_repeat(
+            root,
+            data,
+            breadcrumb,
+            turn_identity=agy_turn,
+            state_fingerprint=agy_state_fingerprint,
+            existing_marker=agy_marker,
+        ):
             print("{}")
             return 0
         print(
