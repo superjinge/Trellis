@@ -38,6 +38,7 @@ import {
   executeManagedRemovalPlan,
   type ManagedRemovalPlan,
 } from "../utils/managed-removal.js";
+import { removeWorktreeBootstrapHook } from "../utils/worktree-bootstrap.js";
 
 export interface UninstallOptions {
   yes?: boolean;
@@ -288,6 +289,9 @@ export async function uninstall(options: UninstallOptions = {}): Promise<void> {
   }
 
   const summary = executeManagedRemovalPlan(cwd, plan);
+  if (!options.dryRun) {
+    removeWorktreeBootstrapHook(cwd);
+  }
 
   console.log();
   console.log(

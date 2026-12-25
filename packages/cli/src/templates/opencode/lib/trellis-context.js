@@ -5,10 +5,10 @@
  * JSONL parsing, and context building capabilities.
  */
 
-import { existsSync, readFileSync, appendFileSync, readdirSync, realpathSync, statSync } from "fs"
-import { isAbsolute, join, relative } from "path"
+import { existsSync, lstatSync, readFileSync, appendFileSync, readdirSync, realpathSync, statSync } from "fs"
+import { dirname, isAbsolute, join, relative, resolve } from "path"
 import { platform } from "os"
-import { execSync } from "child_process"
+import { execFileSync, execSync } from "child_process"
 import { createHash } from "crypto"
 import { Buffer, isUtf8 } from "buffer"
 import process from "process"
@@ -313,13 +313,100 @@ function materializeArtifact(basePath, filePath, headerLabel, reason, limits, bu
   return budgetedBlock(budget, headerLabel, filePath, content, reason, size)
 }
 
+const _mainWorktreeCache = new Map()
+
+function isGitFile(dir) {
+  try {
+    return lstatSync(join(dir, ".git")).isFile()
+  } catch {
+    return false
+  }
+}
+
+export function isUsableTrellisDir(dir) {
+  const marker = join(dir, ".trellis")
+  try {
+    if (!existsSync(marker) || !statSync(marker).isDirectory()) return false
+    if (isGitFile(dir)) return readdirSync(marker).length > 0
+    return true
+  } catch {
+    return false
+  }
+}
+
+export function probeMainWorktreeRoot(dir) {
+  const key = resolve(dir)
+  if (_mainWorktreeCache.has(key)) return _mainWorktreeCache.get(key)
+  let resolvedMain = null
+  try {
+    const listing = execFileSync(
+      "git",
+      ["-c", "i18n.logOutputEncoding=UTF-8", "worktree", "list", "--porcelain"],
+      { cwd: key, timeout: 2000, encoding: "utf-8", stdio: ["pipe", "pipe", "pipe"] },
+    )
+    const toplevel = execFileSync(
+      "git",
+      ["-c", "i18n.logOutputEncoding=UTF-8", "rev-parse", "--show-toplevel"],
+      { cwd: key, timeout: 2000, encoding: "utf-8", stdio: ["pipe", "pipe", "pipe"] },
+    )
+    const lines = listing.split(/\r?\n/)
+    if (lines.length > 0 && lines[0].startsWith("worktree ")) {
+      let isBare = false
+      for (let i = 1; i < lines.length; i++) {
+        const line = lines[i].trim()
+        if (!line) break
+        if (line === "bare") {
+          isBare = true
+          break
+        }
+      }
+      if (!isBare) {
+        const mainCandidate = realpathSync(lines[0].slice("worktree ".length).trim())
+        const curTop = realpathSync(toplevel.trim())
+        if (mainCandidate !== curTop) resolvedMain = mainCandidate
+      }
+    }
+  } catch {
+    resolvedMain = null
+  }
+  _mainWorktreeCache.set(key, resolvedMain)
+  return resolvedMain
+}
+
+export function findTrellisRoots(startDir) {
+  if (typeof startDir !== "string" || !startDir.trim()) return null
+  let cur = resolve(startDir)
+  while (true) {
+    if (isUsableTrellisDir(cur)) {
+      return { codeRoot: cur, trellisRoot: cur, hasLocalTrellisPath: true }
+    }
+    if (isGitFile(cur)) {
+      const mainRoot = probeMainWorktreeRoot(cur)
+      if (mainRoot && isUsableTrellisDir(mainRoot)) {
+        return { codeRoot: cur, trellisRoot: mainRoot, hasLocalTrellisPath: false }
+      }
+    }
+    const parent = dirname(cur)
+    if (parent === cur) return null
+    cur = parent
+  }
+}
+
 /**
  * Trellis Context Manager
  */
 export class TrellisContext {
   constructor(directory) {
-    this.directory = directory
-    debugLog("context", "TrellisContext initialized", { directory })
+    const roots = findTrellisRoots(directory)
+    this.codeRoot = roots ? roots.codeRoot : directory
+    this.trellisRoot = roots ? roots.trellisRoot : directory
+    this.hasLocalTrellisPath = roots ? roots.hasLocalTrellisPath : isUsableTrellisDir(directory)
+    this.directory = this.trellisRoot
+    debugLog("context", "TrellisContext initialized", {
+      directory,
+      codeRoot: this.codeRoot,
+      trellisRoot: this.trellisRoot,
+    })
   }
 
   // ============================================================
@@ -327,7 +414,7 @@ export class TrellisContext {
   // ============================================================
 
   isTrellisProject() {
-    return existsSync(join(this.directory, ".trellis"))
+    return isUsableTrellisDir(this.trellisRoot)
   }
 
   // OpenCode exports no session identity into the environment: no OPENCODE_*
@@ -477,11 +564,20 @@ export class TrellisContext {
    */
   containInProject(candidate) {
     try {
-      const rel = relative(realpathSync(this.directory), realpathSync(candidate))
-      if (rel !== "" && (rel.startsWith("..") || isAbsolute(rel))) {
-        return null
+      const candidateReal = realpathSync(candidate)
+      const bases = [realpathSync(this.trellisRoot)]
+      try {
+        bases.push(realpathSync(join(this.trellisRoot, ".trellis")))
+      } catch {
+        // Ignore missing .trellis symlink
       }
-      return candidate
+      for (const baseReal of bases) {
+        const rel = relative(baseReal, candidateReal)
+        if (rel === "" || (!rel.startsWith("..") && !isAbsolute(rel))) {
+          return candidate
+        }
+      }
+      return null
     } catch {
       return null
     }
@@ -518,13 +614,19 @@ export class TrellisContext {
   }
 
   readProjectFile(relativePath) {
-    return this.readFile(join(this.directory, relativePath))
+    const norm = String(relativePath || "").replace(/\\/g, "/").replace(/^(?:\.\/)+/, "")
+    const isTrellisEntry = norm === ".trellis" || norm.startsWith(".trellis/")
+    if (!isTrellisEntry && this.codeRoot !== this.trellisRoot) {
+      const codeCandidate = join(this.codeRoot, relativePath)
+      if (existsSync(codeCandidate)) return this.readFile(codeCandidate)
+    }
+    return this.readFile(join(this.trellisRoot, relativePath))
   }
 
   runScript(scriptPath, cwd = null, contextKey = null) {
     try {
       const result = execSync(`${PYTHON_CMD} "${scriptPath}"`, {
-        cwd: cwd || this.directory,
+        cwd: cwd || this.codeRoot || this.directory,
         timeout: 10000,
         encoding: "utf-8",
         stdio: ["pipe", "pipe", "pipe"],
@@ -569,10 +671,19 @@ export class TrellisContext {
 
         if (!file) continue
 
+        const norm = String(file).replace(/\\/g, "/").replace(/^(?:\.\/)+/, "")
+        const isTrellisEntry = norm === ".trellis" || norm.startsWith(".trellis/")
+        const entryBase =
+          !isTrellisEntry &&
+          this.codeRoot !== this.trellisRoot &&
+          existsSync(join(this.codeRoot, file))
+            ? this.codeRoot
+            : this.trellisRoot
+
         if (entryType === "directory") {
-          blocks.push(...materializeDirectory(this.directory, file, reason, limits, budget))
+          blocks.push(...materializeDirectory(entryBase, file, reason, limits, budget))
         } else {
-          const block = materializeFile(this.directory, file, reason, limits, budget)
+          const block = materializeFile(entryBase, file, reason, limits, budget)
           if (block) blocks.push(block)
         }
       } catch {

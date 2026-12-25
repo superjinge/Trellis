@@ -8,6 +8,7 @@ import { upgrade } from "../commands/upgrade.js";
 import { uninstall } from "../commands/uninstall.js";
 import { ablate, restore } from "../commands/ablate.js";
 import { runMem } from "../commands/mem.js";
+import { worktreeSync } from "../commands/worktree-sync.js";
 import {
   runCreateWorkflowCommand,
   runValidateWorkflowCommand,
@@ -490,6 +491,29 @@ program
       process.exit(1);
     }
   });
+
+program
+  .command("worktree-sync [worktree-path]")
+  .description(
+    "Install the git post-checkout bootstrap hook and sync gitignored Trellis/platform customizations into linked git worktrees",
+  )
+  .option("--dry-run", "Preview worktree symlink sync without modifying disk")
+  .action(
+    (worktreePath: string | undefined, options: { dryRun?: boolean }): void => {
+      try {
+        worktreeSync(worktreePath, { dryRun: options.dryRun });
+      } catch (error) {
+        console.error(
+          chalk.red("Error:"),
+          error instanceof Error ? error.message : error,
+        );
+        if (process.env.DEBUG || process.env.TRELLIS_DEBUG) {
+          console.error(error instanceof Error ? error.stack : error);
+        }
+        process.exit(1);
+      }
+    },
+  );
 
 registerChannelCommand(program);
 

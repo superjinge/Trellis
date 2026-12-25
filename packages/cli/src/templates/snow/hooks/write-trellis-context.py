@@ -57,12 +57,74 @@ DEFAULT_MAX_BYTES = 7500
 COMPACT_MAX_BYTES = 2800
 
 
-def _find_repo_root(start: Path) -> Path:
+def _is_usable_trellis_dir(cur: Path) -> bool:
+    trellis_dir = cur / ".trellis"
+    if not trellis_dir.is_dir():
+        return False
+    if (cur / ".git").is_file():
+        try:
+            return any(trellis_dir.iterdir())
+        except OSError:
+            return False
+    return True
+
+
+def _probe_linked_main_worktree(cur: Path) -> Path | None:
+    try:
+        res_list = subprocess.run(
+            ["git", "-c", "i18n.logOutputEncoding=UTF-8", "worktree", "list", "--porcelain"],
+            cwd=str(cur),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=2,
+        )
+        res_top = subprocess.run(
+            ["git", "-c", "i18n.logOutputEncoding=UTF-8", "rev-parse", "--show-toplevel"],
+            cwd=str(cur),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=2,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if res_list.returncode != 0 or res_top.returncode != 0:
+        return None
+    lines = res_list.stdout.splitlines()
+    if not lines or not lines[0].startswith("worktree "):
+        return None
+    for line in lines[1:]:
+        if not line.strip():
+            break
+        if line.strip() == "bare":
+            return None
+    try:
+        main_root = Path(lines[0][len("worktree ") :].strip()).resolve()
+        current_root = Path(res_top.stdout.strip()).resolve()
+    except (OSError, ValueError):
+        return None
+    if main_root == current_root:
+        return None
+    return main_root
+
+
+def _find_trellis_roots(start: Path) -> tuple[Path, Path]:
     cur = start.resolve()
     for candidate in [cur, *cur.parents]:
-        if (candidate / ".trellis").is_dir():
-            return candidate
-    return cur
+        if _is_usable_trellis_dir(candidate):
+            return (candidate, candidate)
+        if (candidate / ".git").is_file():
+            main_root = _probe_linked_main_worktree(candidate)
+            if main_root is not None and (main_root / ".trellis").is_dir():
+                return (candidate, main_root)
+    return (cur, cur)
+
+
+def _find_repo_root(start: Path) -> Path:
+    return _find_trellis_roots(start)[1]
 
 
 def _run(cmd: list[str], cwd: Path) -> str:
@@ -475,7 +537,9 @@ def build_context(
     *,
     mode: str,
     stdin_ctx: dict[str, Any],
+    code_root: Path | None = None,
 ) -> str:
+    effective_code_root = code_root or repo
     compact = mode == "user"
     kind = _agent_kind(stdin_ctx) if mode == "subagent" else "generic"
 
@@ -484,8 +548,10 @@ def build_context(
         "",
         f"Mode: {mode}" + (f" | agentKind: {kind}" if mode == "subagent" else ""),
         f"Repo: {repo}",
-        "",
     ]
+    if effective_code_root != repo:
+        lines.append(f"Worktree: {effective_code_root}")
+    lines.append("")
 
     if stdin_ctx.get("sessionId"):
         lines.append(f"Snow sessionId: {stdin_ctx.get('sessionId')}")
@@ -509,7 +575,10 @@ def build_context(
     task_dir: Path | None = None
     if task_py.is_file():
         py = sys.executable or "python3"
-        current = _run([py, "-X", "utf8", str(task_py), "current", "--source"], repo)
+        current = _run(
+            [py, "-X", "utf8", str(task_py), "current", "--source"],
+            effective_code_root,
+        )
         lines.extend(["## task.py current --source", "```", current, "```", ""])
         task_dir = _parse_active_task_path(current, repo)
     else:
@@ -615,11 +684,20 @@ def main() -> int:
         mode = _resolve_mode(sys.argv, os.environ, stdin_ctx)
 
         cwd_hint = stdin_ctx.get("cwd") if isinstance(stdin_ctx.get("cwd"), str) else None
-        cwd = Path(cwd_hint or os.environ.get("SNOW_CWD") or os.getcwd())
-        repo = _find_repo_root(cwd)
-        context = build_context(repo, mode=mode, stdin_ctx=stdin_ctx)
+        cwd = Path(
+            (cwd_hint if cwd_hint and cwd_hint.strip() != "/" else None)
+            or os.environ.get("SNOW_CWD")
+            or os.getcwd()
+        )
+        code_root, repo = _find_trellis_roots(cwd)
+        context = build_context(
+            repo,
+            mode=mode,
+            stdin_ctx=stdin_ctx,
+            code_root=code_root,
+        )
 
-        log_dir = repo / ".snow" / "log"
+        log_dir = code_root / ".snow" / "log"
         try:
             log_dir.mkdir(parents=True, exist_ok=True)
             # Keep trellis-context.txt as the richest practical breadcrumb for
@@ -627,7 +705,12 @@ def main() -> int:
             # clobber a prior full snapshot.
             log_path = log_dir / "trellis-context.txt"
             if mode == "user":
-                full_context = build_context(repo, mode="session", stdin_ctx=stdin_ctx)
+                full_context = build_context(
+                    repo,
+                    mode="session",
+                    stdin_ctx=stdin_ctx,
+                    code_root=code_root,
+                )
                 log_path.write_text(full_context, encoding="utf-8")
             else:
                 log_path.write_text(context, encoding="utf-8")

@@ -66,6 +66,10 @@ import {
 import { setupProxy, maskProxyUrl } from "../utils/proxy.js";
 import { toPosix } from "../utils/posix.js";
 import { updateHashes } from "../utils/template-hash.js";
+import {
+  installWorktreeBootstrapHook,
+  syncLinkedWorktreeCustomizations,
+} from "../utils/worktree-bootstrap.js";
 
 const MIN_PYTHON_MAJOR = 3;
 const MIN_PYTHON_MINOR = 9;
@@ -803,6 +807,8 @@ async function handleReinit(
           "Use platform flags (e.g., --codex) or -u <name> to add platforms/developer.",
         ),
       );
+      installWorktreeBootstrapHook(cwd);
+      syncLinkedWorktreeCustomizations(cwd);
       return true;
     }
 
@@ -972,6 +978,8 @@ async function handleReinit(
     }
   }
 
+  installWorktreeBootstrapHook(cwd);
+  syncLinkedWorktreeCustomizations(cwd);
   return true;
 }
 
@@ -2049,6 +2057,9 @@ export async function init(options: InitOptions): Promise<void> {
       }
     }
   }
+
+  installWorktreeBootstrapHook(cwd);
+  syncLinkedWorktreeCustomizations(cwd);
 }
 
 /**

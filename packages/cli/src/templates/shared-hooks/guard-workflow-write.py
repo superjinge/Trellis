@@ -31,6 +31,7 @@ import json
 import os
 import queue
 import re
+import subprocess
 import sys
 import threading
 from pathlib import Path
@@ -74,16 +75,34 @@ def _string_value(value: Any) -> str | None:
     return None
 
 
+def _has_gemini_config_parts(parts: tuple[str, ...]) -> bool:
+    for idx in range(len(parts) - 1):
+        if parts[idx] == ".gemini" and parts[idx + 1] == "config":
+            return True
+    return False
+
+
 def _is_antigravity_payload(hook_input: dict[str, Any]) -> bool:
     return (
         isinstance(hook_input.get("workspacePaths"), list)
         or isinstance(hook_input.get("artifactDirectoryPath"), str)
         or isinstance(hook_input.get("toolCall"), dict)
+        or hook_input.get("hookEventName") in ("PreInvocation", "PostInvocation")
     )
 
 
-def _is_antigravity_script_path() -> bool:
-    return any(part in (".agents", ".agent") for part in Path(sys.argv[0]).parts)
+def _is_antigravity_script_path(argv0: str | Path | None = None) -> bool:
+    raw = Path(argv0 or sys.argv[0])
+    candidates = [raw]
+    try:
+        candidates.append(raw.resolve())
+    except OSError:
+        pass  # Unresolvable argv0; inspect lexical path components only.
+    for candidate in candidates:
+        parts = candidate.parts
+        if ".agents" in parts or ".agent" in parts or _has_gemini_config_parts(parts):
+            return True
+    return False
 
 
 def _emit_noop(is_antigravity: bool) -> int:
@@ -169,42 +188,214 @@ def _extract_target_path(args: dict[str, Any]) -> str | None:
     return None
 
 
-def _find_trellis_root(start: Path) -> Path | None:
+def _is_usable_trellis_dir(cur: Path) -> bool:
+    trellis_dir = cur / DIR_WORKFLOW
+    if not trellis_dir.is_dir():
+        return False
+    if (cur / ".git").is_file():
+        try:
+            return any(trellis_dir.iterdir())
+        except OSError:
+            return False
+    return True
+
+
+def _probe_linked_main_worktree(cur: Path) -> Path | None:
     try:
-        current = start.resolve()
+        res_list = subprocess.run(
+            ["git", "-c", "i18n.logOutputEncoding=UTF-8", "worktree", "list", "--porcelain"],
+            cwd=str(cur),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=2,
+        )
+        res_top = subprocess.run(
+            ["git", "-c", "i18n.logOutputEncoding=UTF-8", "rev-parse", "--show-toplevel"],
+            cwd=str(cur),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=2,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if res_list.returncode != 0 or res_top.returncode != 0:
+        return None
+    lines = res_list.stdout.splitlines()
+    if not lines or not lines[0].startswith("worktree "):
+        return None
+    for line in lines[1:]:
+        if not line.strip():
+            break
+        if line.strip() == "bare":
+            return None
+    try:
+        main_root = Path(lines[0][len("worktree ") :].strip()).resolve()
+        current_root = Path(res_top.stdout.strip()).resolve()
+    except (OSError, ValueError):
+        return None
+    if main_root == current_root:
+        return None
+    return main_root
+
+
+def _decode_file_uri_or_local_path(raw: str, base_dir: Path) -> Path | None:
+    val = raw.strip()
+    if not val:
+        return None
+    if val.startswith("file://"):
+        from urllib.parse import unquote, urlparse
+
+        parsed = urlparse(val)
+        decoded = unquote(parsed.path or "")
+        if sys.platform.startswith("win") and re.match(r"^/[A-Za-z]:/", decoded):
+            decoded = decoded[1:]
+        return Path(decoded) if decoded else None
+    if "://" in val or re.match(r"^[^/\\]+@[^/\\]+:", val):
+        return None
+    p = Path(val)
+    return p if p.is_absolute() else (base_dir / p)
+
+
+def _probe_local_clone_origin(cur: Path) -> Path | None:
+    git_dir = cur / ".git"
+    if not git_dir.is_dir():
+        return None
+    origin_candidates: list[Path] = []
+    alt_file = git_dir / "objects" / "info" / "alternates"
+    if alt_file.is_file():
+        try:
+            for raw_line in alt_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                alt_path = Path(line)
+                if not alt_path.is_absolute():
+                    alt_path = git_dir / "objects" / alt_path
+                try:
+                    alt_resolved = alt_path.resolve()
+                except OSError:
+                    continue
+                if alt_resolved.name == "objects" and alt_resolved.parent.name == ".git":
+                    origin_candidates.append(alt_resolved.parent.parent)
+                elif alt_resolved.is_dir():
+                    origin_candidates.append(alt_resolved)
+        except OSError:
+            pass  # Optional alternates probe; continue to config remote origin.
+
+    cfg_file = git_dir / "config"
+    if cfg_file.is_file():
+        try:
+            in_origin = False
+            for raw_line in cfg_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                stripped = raw_line.strip()
+                if stripped.startswith("[") and stripped.endswith("]"):
+                    in_origin = stripped.lower() == '[remote "origin"]'
+                    continue
+                if in_origin and "=" in stripped:
+                    k, v = stripped.split("=", 1)
+                    if k.strip().lower() == "url":
+                        raw_url = v.strip().strip("\"'")
+                        local_p = _decode_file_uri_or_local_path(raw_url, cur)
+                        if local_p is not None:
+                            if local_p.name == ".git":
+                                local_p = local_p.parent
+                            origin_candidates.append(local_p)
+        except OSError:
+            pass  # Optional git config probe; fail open if unreadable.
+
+    for cand in origin_candidates:
+        try:
+            if not cand.is_dir():
+                continue
+        except OSError:
+            continue
+        walked = _walk_trellis_roots(cand, allow_clone_probe=False)
+        if walked is not None:
+            return walked[1]
+    return None
+
+
+def _walk_trellis_roots(
+    start: Path,
+    *,
+    allow_clone_probe: bool = True,
+) -> tuple[Path, Path, bool] | None:
+    try:
+        cur = start.resolve()
     except OSError:
         return None
     while True:
-        if (current / DIR_WORKFLOW).is_dir():
-            return current
-        if current == current.parent:
+        if _is_usable_trellis_dir(cur):
+            return (cur, cur, True)
+        if (cur / ".git").is_file():
+            main_root = _probe_linked_main_worktree(cur)
+            if main_root is not None and (main_root / DIR_WORKFLOW).is_dir():
+                return (cur, main_root, False)
+        if allow_clone_probe and (cur / ".git").is_dir():
+            origin_trellis = _probe_local_clone_origin(cur)
+            if origin_trellis is not None:
+                return (cur, origin_trellis, False)
+        if cur == cur.parent:
             return None
-        current = current.parent
+        cur = cur.parent
 
 
-def _resolve_repo_root(hook_input: dict[str, Any], target_path: str) -> Path | None:
+def _find_trellis_root(start: Path) -> Path | None:
+    found = _walk_trellis_roots(start)
+    return found[1] if found is not None else None
+
+
+def _anchor_target_path(raw_target: str, hook_input: dict[str, Any]) -> Path:
+    tpath = Path(raw_target)
+    if tpath.is_absolute():
+        return tpath
+    payload_cwd = _string_value(hook_input.get("cwd"))
+    if payload_cwd and payload_cwd != "/":
+        base = Path(payload_cwd)
+    else:
+        try:
+            base = Path(os.getcwd())
+        except OSError:
+            return tpath
+    return Path(os.path.normpath(str(base / tpath)))
+
+
+def _resolve_repo_roots(
+    hook_input: dict[str, Any],
+    target_path: str,
+) -> tuple[Path, Path] | None:
     candidates: list[Path] = []
     payload_cwd = _string_value(hook_input.get("cwd"))
-    if payload_cwd:
+    if payload_cwd and payload_cwd != "/":
         candidates.append(Path(payload_cwd))
     ws_paths = hook_input.get("workspacePaths")
-    if isinstance(ws_paths, list) and ws_paths:
-        first_ws = _string_value(ws_paths[0])
-        if first_ws:
-            candidates.append(Path(first_ws))
-    tpath = Path(target_path)
-    if tpath.is_absolute():
-        candidates.append(tpath.parent)
+    if isinstance(ws_paths, list):
+        for ws in ws_paths:
+            ws_val = _string_value(ws)
+            if ws_val and ws_val != "/":
+                candidates.append(Path(ws_val))
+                break
+    anchored = _anchor_target_path(target_path, hook_input)
+    candidates.append(anchored.parent)
     try:
         candidates.append(Path(os.getcwd()))
     except OSError:
         pass  # Fallback cwd unavailable; continue with remaining candidates.
 
     for candidate in candidates:
-        root = _find_trellis_root(candidate)
-        if root is not None:
-            return root
+        found = _walk_trellis_roots(candidate)
+        if found is not None:
+            return (found[0], found[1])
     return None
+
+
+def _resolve_repo_root(hook_input: dict[str, Any], target_path: str) -> Path | None:
+    roots = _resolve_repo_roots(hook_input, target_path)
+    return roots[1] if roots is not None else None
 
 
 def _is_within(child: Path, parent: Path) -> bool:
@@ -243,7 +434,7 @@ def _resolve_target(
     p = Path(raw_target)
     if not p.is_absolute():
         base_str = _string_value(hook_input.get("cwd"))
-        if base_str:
+        if base_str and base_str != "/":
             base = Path(base_str)
         else:
             try:
@@ -615,9 +806,106 @@ def _guard_default_workflow_switch(
     )
 
 
+def _ensure_scripts_on_path(trellis_root: Path | None) -> None:
+    if trellis_root is not None:
+        scripts_dir = trellis_root / DIR_WORKFLOW / "scripts"
+        if str(scripts_dir) not in sys.path:
+            sys.path.insert(0, str(scripts_dir))
+    try:
+        template_scripts = Path(__file__).resolve().parents[1] / "trellis" / "scripts"
+        if (template_scripts / "common").is_dir() and str(template_scripts) not in sys.path:
+            sys.path.append(str(template_scripts))
+    except OSError:
+        pass  # Ignore template sibling fallback errors.
+
+
+def _should_defer_global_antigravity_hook_fallback(
+    argv0: str | Path,
+    code_root: Path | None,
+    hook_name: str,
+) -> bool:
+    if code_root is None or not hook_name:
+        return False
+    expanded = Path(os.path.abspath(os.path.expanduser(str(argv0))))
+    for ws_dir_name in (".agents", ".agent"):
+        ws_dir = Path(os.path.abspath(str(code_root / ws_dir_name)))
+        if expanded == ws_dir or ws_dir in expanded.parents:
+            return False
+    candidates = [expanded]
+    try:
+        resolved_argv = expanded.resolve()
+        if resolved_argv != expanded:
+            candidates.append(resolved_argv)
+    except OSError:
+        pass  # Ignore unresolvable argv0; lexical check still runs.
+    if not any(_has_gemini_config_parts(c.parts) for c in candidates):
+        return False
+    for dir_name in (".agents", ".agent"):
+        hooks_json = code_root / dir_name / "hooks.json"
+        if not hooks_json.is_file():
+            continue
+        try:
+            parsed = json.loads(hooks_json.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+            continue
+        if isinstance(parsed, dict):
+            entry = parsed.get(hook_name)
+            if not isinstance(entry, dict):
+                nested = parsed.get("hooks")
+                if isinstance(nested, dict):
+                    entry = nested.get(hook_name)
+            if isinstance(entry, dict) and entry.get("enabled") is not False:
+                return True
+    return False
+
+
+def _should_defer_global_hook(
+    trellis_root: Path | None,
+    code_root: Path | None,
+    hook_name: str,
+) -> bool:
+    _ensure_scripts_on_path(trellis_root)
+    try:
+        from common.antigravity import should_defer_global_antigravity_hook  # type: ignore[import-not-found]
+
+        return bool(
+            should_defer_global_antigravity_hook(sys.argv[0], code_root, hook_name)
+        )
+    except Exception:
+        return _should_defer_global_antigravity_hook_fallback(
+            sys.argv[0], code_root, hook_name
+        )
+
+
+def _is_antigravity_child_session(
+    trellis_root: Path | None,
+    hook_input: dict[str, Any],
+) -> bool:
+    _ensure_scripts_on_path(trellis_root)
+    try:
+        from common.antigravity import detect_antigravity_child  # type: ignore[import-not-found]
+
+        return detect_antigravity_child(hook_input) is not None
+    except Exception:
+        for key in ("agent_type", "subagent_type", "agent"):
+            val = hook_input.get(key)
+            if isinstance(val, str) and val.strip().lower() in {
+                "trellis-implement",
+                "trellis-check",
+                "trellis-research",
+                "worker",
+                "swarm_worker",
+            }:
+                return True
+        return False
+
+
 def evaluate_guard(
     hook_input: dict[str, Any],
     repo_root: Path | None = None,
+    *,
+    code_root: Path | None = None,
+    check_global_defer: bool = False,
 ) -> tuple[str, str] | None:
     """Pure guardrail evaluator. Returns ``(decision, reason)`` or ``None`` for noop."""
     tool_name, args = _extract_tool_call(hook_input)
@@ -640,15 +928,44 @@ def evaluate_guard(
     ):
         return None
 
-    resolved_root = (
-        repo_root if repo_root is not None else _resolve_repo_root(hook_input, raw_target)
-    )
-    if resolved_root is None:
+    resolved_root: Path
+    resolved_code_root: Path
+    if repo_root is None:
+        roots = _resolve_repo_roots(hook_input, raw_target)
+        if roots is None:
+            return None
+        resolved_code_root, resolved_root = roots
+    else:
+        resolved_root = repo_root
+        resolved_code_root = code_root if code_root is not None else repo_root
+
+    _ensure_scripts_on_path(resolved_root)
+    try:
+        from common.paths import find_trellis_roots  # type: ignore[import-not-found]
+
+        if repo_root is None:
+            path_roots = find_trellis_roots(resolved_code_root)
+            if path_roots is not None and isinstance(
+                getattr(path_roots, "code_root", None), Path
+            ) and isinstance(getattr(path_roots, "trellis_root", None), Path):
+                resolved_code_root = path_roots.code_root
+                resolved_root = path_roots.trellis_root
+    except Exception:
+        pass  # Keep bootstrapped dual-root paths when common.paths lacks find_trellis_roots.
+
+    is_antigravity = _is_antigravity_payload(hook_input) or _is_antigravity_script_path()
+    if check_global_defer and is_antigravity and _should_defer_global_hook(
+        resolved_root, resolved_code_root, "trellis-workflow-write-guard"
+    ):
         return None
 
     target_file, rel_posix, symlink_deny = _resolve_target(
         resolved_root, raw_target, hook_input
     )
+    if symlink_deny is None and rel_posix is None and resolved_code_root != resolved_root:
+        target_file, rel_posix, symlink_deny = _resolve_target(
+            resolved_code_root, raw_target, hook_input
+        )
     if symlink_deny is not None:
         return ("deny", symlink_deny)
     if rel_posix is None:
@@ -689,7 +1006,7 @@ def evaluate_guard(
                 old_text = ""
         old_present, old_val = _extract_default_workflow_from_yaml(old_text)
         new_present, new_val = _extract_default_workflow_from_yaml(prospective)
-        return _guard_default_workflow_switch(
+        switch_res = _guard_default_workflow_switch(
             resolved_root,
             ".trellis/config.yaml default_workflow",
             old_present,
@@ -697,6 +1014,17 @@ def evaluate_guard(
             new_present,
             new_val,
         )
+        if (
+            switch_res is not None
+            and switch_res[0] == "ask"
+            and is_antigravity
+            and _is_antigravity_child_session(resolved_root, hook_input)
+        ):
+            return (
+                "deny",
+                f"Blocked in Antigravity sub-agent/swarm worker: {switch_res[1]}",
+            )
+        return switch_res
 
     # 3. `.trellis/.developer` (guard only workflow= changes)
     if rel_posix == ".trellis/.developer":
@@ -711,7 +1039,7 @@ def evaluate_guard(
                 old_text = ""
         old_present, old_val = _extract_developer_workflow(old_text)
         new_present, new_val = _extract_developer_workflow(prospective)
-        return _guard_default_workflow_switch(
+        switch_res = _guard_default_workflow_switch(
             resolved_root,
             ".trellis/.developer workflow",
             old_present,
@@ -719,6 +1047,17 @@ def evaluate_guard(
             new_present,
             new_val,
         )
+        if (
+            switch_res is not None
+            and switch_res[0] == "ask"
+            and is_antigravity
+            and _is_antigravity_child_session(resolved_root, hook_input)
+        ):
+            return (
+                "deny",
+                f"Blocked in Antigravity sub-agent/swarm worker: {switch_res[1]}",
+            )
+        return switch_res
 
     # 4. `.trellis/workflows/*`
     if rel_posix.startswith(".trellis/workflows/"):
@@ -756,7 +1095,7 @@ def main() -> int:
     hook_input = _load_hook_input()
     is_antigravity = _is_antigravity_payload(hook_input) or _is_antigravity_script_path()
 
-    outcome = evaluate_guard(hook_input)
+    outcome = evaluate_guard(hook_input, check_global_defer=True)
     if outcome is None:
         return _emit_noop(is_antigravity)
     return _emit_decision(is_antigravity, outcome[0], outcome[1])

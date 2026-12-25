@@ -1,6 +1,6 @@
 ---
 name: trellis-implement
-description: Trellis implementation agent. Use this exact agent via invoke_subagent for Trellis task implementation, implement.jsonl context injection, and spec-compliant coding. No git commit allowed.
+description: Trellis implementation agent. Use this exact agent via invoke_subagent for Trellis task implementation, implement.jsonl context injection, and spec-compliant coding. No git commit in shared workspace; local-branch commit allowed only in isolated Workspace: share/branch.
 model: inherit
 subagent: true
 ---
@@ -35,10 +35,10 @@ Look for the `<!-- trellis-hook-injected -->` marker in your input above.
 
 **Do NOT execute these git or task-lifecycle commands:**
 
-- `git commit`
-- `git push`
-- `git merge`
-- `task.py create`, `task.py start`, `task.py finish`, `task.py archive` (task lifecycle activation belongs strictly to the main session — running `task.py start` in a sub-agent binds the session pointer to the child instead of the main session)
+- `git commit` in default shared workspace mode (`Workspace: "inherit"` or unspecified). **Exception**: when `=== Isolated Workspace Mode ===` (`=== Isolated Workspace Mode (share) ===` or `=== Isolated Workspace Mode (branch) ===`, `Workspace: "share" | "branch"`) is active in your prompt, create a local `git commit` on your isolated workspace branch and report the branch name + commit SHA before finishing (never run `git -C <main-repo> commit`)
+- `git push` (unconditionally forbidden)
+- `git merge` (unconditionally forbidden)
+- Mutating `task.py` commands (`task.py create`, `task.py start`, `task.py finish`, `task.py archive`, `task.py rename`, `task.py workflow`, `task.py set-*`, `task.py add-*`, `task.py remove-*`) and `add_session.py` (task lifecycle activation belongs strictly to the main session — running `task.py start` in a sub-agent binds the session pointer to the child instead of the main session)
 
 ---
 

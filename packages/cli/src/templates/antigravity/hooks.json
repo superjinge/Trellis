@@ -23,7 +23,17 @@
     "enabled": true,
     "PreToolUse": [
       {
-        "matcher": "invoke_subagent",
+        "matcher": "^invoke_subagent$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "{{PYTHON_CMD}} ./hooks/inject-subagent-context.py",
+            "timeout": 30
+          }
+        ]
+      },
+      {
+        "matcher": "^swarm$",
         "hooks": [
           {
             "type": "command",

@@ -19,7 +19,7 @@ from pathlib import Path
 
 from .active_task import resolve_context_key
 from .git import run_git
-from .paths import DIR_WORKFLOW, get_repo_root
+from .paths import DIR_WORKFLOW, resolve_roots
 from .session_context import (
     get_context_json,
     get_context_text,
@@ -131,7 +131,10 @@ _PLATFORM_ENV_SIGNALS: tuple[tuple[str, str], ...] = (
 )
 
 
-def infer_default_platform(repo_root: Path) -> str | None:
+def infer_default_platform(
+    repo_root: Path,
+    code_root: Path | None = None,
+) -> str | None:
     """Infer platform when `--platform` is omitted using env signals, context key, or sole installed dir."""
     explicit_env = os.environ.get("TRELLIS_PLATFORM", "").strip().lower()
     if explicit_env:
@@ -146,6 +149,11 @@ def infer_default_platform(repo_root: Path) -> str | None:
         prefix = ctx_key.split("_", 1)[0].lower()
         if prefix in _KNOWN_CONTEXT_PLATFORMS:
             return prefix
+
+    if code_root is not None and code_root != repo_root:
+        installed_code = detect_installed_platforms(code_root)
+        if len(installed_code) == 1:
+            return installed_code[0]
 
     installed = detect_installed_platforms(repo_root)
     if len(installed) == 1:
@@ -212,7 +220,9 @@ def main() -> None:
     )
 
     args = parser.parse_args()
-    repo_root = get_repo_root()
+    roots = resolve_roots()
+    repo_root = roots.trellis_root
+    code_root = roots.code_root
 
     preview_workflow_path: Path | None = None
     if args.workflow:
@@ -230,14 +240,20 @@ def main() -> None:
 
     if args.mode == "record":
         if args.json:
-            print(json.dumps(get_context_record_json(), indent=2, ensure_ascii=False))
+            print(
+                json.dumps(
+                    get_context_record_json(repo_root, code_root=code_root),
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
         else:
-            print(get_context_text_record())
+            print(get_context_text_record(repo_root, code_root=code_root))
     elif args.mode == "packages":
         if args.json:
-            print(json.dumps(get_context_packages_json(), indent=2, ensure_ascii=False))
+            print(json.dumps(get_context_packages_json(repo_root), indent=2, ensure_ascii=False))
         else:
-            print(get_context_packages_text())
+            print(get_context_packages_text(repo_root))
     elif args.mode == "phase":
         active_wf = preview_workflow_path or resolve_workflow_md(repo_root)
         _emit_workflow_diagnostics_stderr(
@@ -255,7 +271,9 @@ def main() -> None:
                 parser.exit(2, f"Step not found: {args.step}\n")
             else:
                 parser.exit(2, "Phase Index section not found in workflow.md\n")
-        selected_platform = args.platform or infer_default_platform(repo_root)
+        selected_platform = args.platform or infer_default_platform(
+            repo_root, code_root=code_root
+        )
         if selected_platform:
             effective = resolve_effective_platform(
                 selected_platform, read_trellis_config(repo_root)
@@ -267,7 +285,9 @@ def main() -> None:
             content = get_continuation(workflow_path=preview_workflow_path)
         except ContinuationContractError as exc:
             parser.exit(2, f"{exc}\n")
-        selected_platform = args.platform or infer_default_platform(repo_root)
+        selected_platform = args.platform or infer_default_platform(
+            repo_root, code_root=code_root
+        )
         if selected_platform:
             effective = resolve_effective_platform(
                 selected_platform, read_trellis_config(repo_root)
@@ -277,12 +297,20 @@ def main() -> None:
     else:
         if args.json:
             if preview_workflow_path is not None:
-                output_json(repo_root, workflow_path=preview_workflow_path)
+                output_json(
+                    repo_root,
+                    workflow_path=preview_workflow_path,
+                    code_root=code_root,
+                )
             else:
                 output_json()
         else:
             if preview_workflow_path is not None:
-                output_text(repo_root, workflow_path=preview_workflow_path)
+                output_text(
+                    repo_root,
+                    workflow_path=preview_workflow_path,
+                    code_root=code_root,
+                )
             else:
                 output_text()
 

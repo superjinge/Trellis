@@ -44,6 +44,7 @@ from common.paths import (
     get_developer,
     get_tasks_dir,
     get_current_task,
+    resolve_roots,
 )
 from common.active_task import (
     clear_active_task,
@@ -51,7 +52,7 @@ from common.active_task import (
     resolve_context_key,
     set_active_task,
 )
-from common.git import current_branch_name
+from common.git import current_branch_name, main_worktree_root
 from common.io import (
     describe_json_read_failure,
     read_json_checked,
@@ -103,6 +104,8 @@ def _record_start_state(
     task_json_path: Path,
     repo_root: Path,
     label: str = "",
+    *,
+    code_root: Path | None = None,
 ) -> None:
     """Move a freshly started task to in_progress and record its branch.
 
@@ -116,6 +119,7 @@ def _record_start_state(
     file it just read, so no failure may be silent: without a message the
     absent status line looks like the task simply was not in planning.
     """
+    effective_code_root = code_root if code_root is not None else repo_root
     data, reason = read_json_checked(task_json_path)
     if data is None:
         problem, hint = describe_json_read_failure(task_json_path, reason)
@@ -132,6 +136,11 @@ def _record_start_state(
         data["status"] = "in_progress"
         applied.append(f"✓ Status: planning → in_progress{label}")
 
+    if not data.get("worktree_path") and main_worktree_root(effective_code_root) is not None:
+        wt_resolved = str(effective_code_root.resolve())
+        data["worktree_path"] = wt_resolved
+        applied.append(f"✓ Worktree recorded: {wt_resolved}{label}")
+
     # Only fill an empty field: an explicit `set-branch` must survive a later
     # `start` (re-starting a task after a checkout is a normal thing to do).
     # When the task already records a linked `worktree_path`, read its checked-out
@@ -142,11 +151,11 @@ def _record_start_state(
         branch: str | None = None
         wt_raw = data.get("worktree_path")
         if isinstance(wt_raw, str) and wt_raw.strip():
-            wt_dir = Path(normalize_worktree_path(wt_raw, repo_root))
+            wt_dir = Path(normalize_worktree_path(wt_raw, effective_code_root))
             if wt_dir.is_dir():
                 branch = current_branch_name(wt_dir)
         if not branch:
-            branch = current_branch_name(repo_root)
+            branch = current_branch_name(effective_code_root)
         if branch:
             data["branch"] = branch
             applied.append(f"✓ Branch recorded: {branch}{label}")
@@ -199,7 +208,9 @@ def _record_start_state(
 
 def cmd_start(args: argparse.Namespace) -> int:
     """Set active task."""
-    repo_root = get_repo_root()
+    roots = resolve_roots()
+    repo_root = roots.trellis_root
+    code_root = roots.code_root
     task_input = args.dir
 
     if not task_input:
@@ -377,11 +388,13 @@ def cmd_start(args: argparse.Namespace) -> int:
 
         # Still flip task.json status: planning → in_progress so downstream phases proceed.
         if task_json_path.is_file():
-            _record_start_state(task_json_path, repo_root, " (degraded)")
+            _record_start_state(
+                task_json_path, repo_root, " (degraded)", code_root=code_root
+            )
             run_task_hooks("after_start", task_json_path, repo_root)
         return 0
 
-    active = set_active_task(task_dir, repo_root)
+    active = set_active_task(task_dir, repo_root, code_root=code_root)
     if active:
         if previous_task:
             print(colored(
@@ -392,7 +405,7 @@ def cmd_start(args: argparse.Namespace) -> int:
         print(f"Source: {active.source}")
 
         if task_json_path.is_file():
-            _record_start_state(task_json_path, repo_root)
+            _record_start_state(task_json_path, repo_root, code_root=code_root)
 
         print()
         print(colored("The hook will now inject context from this task's jsonl files.", Colors.BLUE))
@@ -1096,17 +1109,14 @@ def main() -> int:
         return 1
 
     def _run_spec_check(parsed_args: argparse.Namespace) -> int:
-        import inspect
-
-        params = inspect.signature(cmd_spec_check).parameters
-        if "check_drift" in params or "as_json" in params:
-            return cmd_spec_check(  # type: ignore[call-arg]
-                get_repo_root(),
-                as_json=bool(getattr(parsed_args, "json", False)),
-                strict=bool(getattr(parsed_args, "strict", False)),
-                check_drift=bool(getattr(parsed_args, "drift", False)),
-            )
-        return cmd_spec_check(parsed_args)
+        spec_roots = resolve_roots()
+        return cmd_spec_check(
+            spec_roots.trellis_root,
+            code_root=spec_roots.code_root,
+            as_json=bool(getattr(parsed_args, "json", False)),
+            strict=bool(getattr(parsed_args, "strict", False)),
+            check_drift=bool(getattr(parsed_args, "drift", False)),
+        )
 
     commands = {
         "create": cmd_create,

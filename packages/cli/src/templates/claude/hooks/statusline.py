@@ -85,14 +85,82 @@ def _resolve_task_dir(trellis_dir: Path, task_ref: str) -> Path:
     return trellis_dir / "tasks" / path_obj
 
 
-def _find_trellis_dir() -> Path | None:
-    """Walk up from cwd to find .trellis/ directory."""
-    current = Path.cwd()
-    for parent in [current, *current.parents]:
-        candidate = parent / ".trellis"
-        if candidate.is_dir():
-            return candidate
-    return None
+def _is_usable_trellis_dir(cur: Path) -> bool:
+    trellis_dir = cur / ".trellis"
+    if not trellis_dir.is_dir():
+        return False
+    if (cur / ".git").is_file():
+        try:
+            return any(trellis_dir.iterdir())
+        except OSError:
+            return False
+    return True
+
+
+def _probe_linked_main_worktree(cur: Path) -> Path | None:
+    try:
+        res_list = subprocess.run(
+            ["git", "-c", "i18n.logOutputEncoding=UTF-8", "worktree", "list", "--porcelain"],
+            cwd=str(cur),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=2,
+        )
+        res_top = subprocess.run(
+            ["git", "-c", "i18n.logOutputEncoding=UTF-8", "rev-parse", "--show-toplevel"],
+            cwd=str(cur),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=2,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if res_list.returncode != 0 or res_top.returncode != 0:
+        return None
+    lines = res_list.stdout.splitlines()
+    if not lines or not lines[0].startswith("worktree "):
+        return None
+    for line in lines[1:]:
+        if not line.strip():
+            break
+        if line.strip() == "bare":
+            return None
+    try:
+        main_root = Path(lines[0][len("worktree ") :].strip()).resolve()
+        current_root = Path(res_top.stdout.strip()).resolve()
+    except (OSError, ValueError):
+        return None
+    if main_root == current_root:
+        return None
+    return main_root
+
+
+def _find_trellis_roots(start: Path | None = None) -> tuple[Path, Path] | None:
+    """Walk up from start/cwd to resolve (code_root, trellis_root)."""
+    try:
+        cur = (start or Path.cwd()).resolve()
+    except OSError:
+        return None
+    while True:
+        if _is_usable_trellis_dir(cur):
+            return (cur, cur)
+        if (cur / ".git").is_file():
+            main_root = _probe_linked_main_worktree(cur)
+            if main_root is not None and (main_root / ".trellis").is_dir():
+                return (cur, main_root)
+        if cur == cur.parent:
+            return None
+        cur = cur.parent
+
+
+def _find_trellis_dir(start: Path | None = None) -> Path | None:
+    """Walk up from start/cwd to find .trellis/ directory."""
+    roots = _find_trellis_roots(start)
+    return (roots[1] / ".trellis") if roots is not None else None
 
 
 def _get_current_task(trellis_dir: Path) -> dict | None:
@@ -147,24 +215,51 @@ def _count_active_tasks(trellis_dir: Path) -> int:
     return count
 
 
-def _get_developer(trellis_dir: Path) -> str:
-    content = _read_text(trellis_dir / ".developer")
+def _parse_developer_name(dev_file: Path) -> str | None:
+    content = _read_text(dev_file)
     if not content:
-        return "unknown"
+        return None
     for line in content.splitlines():
         if line.startswith("name="):
-            return line[5:].strip()
-    return content.splitlines()[0].strip() or "unknown"
+            name = line[5:].strip()
+            if name:
+                return name
+    first = content.splitlines()[0].strip()
+    return first or None
 
 
-def _get_git_branch() -> str:
+def _get_developer(trellis_dir: Path, code_root: Path | None = None) -> str:
+    env_dev = os.environ.get("TRELLIS_DEVELOPER", "").strip()
+    if env_dev:
+        return env_dev
+    if code_root is not None:
+        local_name = _parse_developer_name(code_root / ".trellis" / ".developer")
+        if local_name:
+            return local_name
+    trellis_name = _parse_developer_name(trellis_dir / ".developer")
+    if trellis_name:
+        return trellis_name
+    wt_base = code_root or trellis_dir.parent
+    if (wt_base / ".git").is_file():
+        main_root = _probe_linked_main_worktree(wt_base)
+        if main_root is not None:
+            main_name = _parse_developer_name(main_root / ".trellis" / ".developer")
+            if main_name:
+                return main_name
+    return "unknown"
+
+
+def _get_git_branch(code_root: Path | None = None) -> str:
     try:
         result = subprocess.run(
             ["git", "branch", "--show-current"],
-            capture_output=True, text=True, timeout=3,
+            capture_output=True,
+            text=True,
+            timeout=3,
+            cwd=str(code_root) if code_root is not None else None,
         )
         return result.stdout.strip() if result.returncode == 0 else ""
-    except (FileNotFoundError, subprocess.TimeoutExpired):
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
         return ""
 
 
@@ -254,15 +349,29 @@ def main() -> None:
     # Read Claude Code session JSON from stdin
     try:
         cc_data = json.loads(sys.stdin.read())
+        if not isinstance(cc_data, dict):
+            cc_data = {}
     except (json.JSONDecodeError, ValueError):
         cc_data = {}
 
-    trellis_dir = _find_trellis_dir()
+    raw_cwd = cc_data.get("cwd")
+    if not isinstance(raw_cwd, str) or not raw_cwd.strip() or raw_cwd.strip() == "/":
+        ws = cc_data.get("workspace")
+        raw_cwd = ws.get("current_dir") if isinstance(ws, dict) else None
+    start_path = (
+        Path(raw_cwd.strip())
+        if isinstance(raw_cwd, str) and raw_cwd.strip() and raw_cwd.strip() != "/"
+        else Path.cwd()
+    )
+
+    roots = _find_trellis_roots(start_path)
+    code_root = roots[0] if roots is not None else start_path
+    trellis_dir = (roots[1] / ".trellis") if roots is not None else None
     SEP = " \033[90m·\033[0m "
 
     # --- Trellis data ---
     task = _get_current_task_for_input(trellis_dir, cc_data) if trellis_dir else None
-    dev = _get_developer(trellis_dir) if trellis_dir else ""
+    dev = _get_developer(trellis_dir, code_root) if trellis_dir else ""
     task_count = _count_active_tasks(trellis_dir) if trellis_dir else 0
 
     # --- CC session data ---
@@ -270,7 +379,7 @@ def main() -> None:
     ctx_pct = int(cc_data.get("context_window", {}).get("used_percentage") or 0)
     ctx_size = _format_ctx_size(cc_data.get("context_window", {}).get("context_window_size") or 0)
     duration = _format_duration(cc_data.get("cost", {}).get("total_duration_ms") or 0)
-    branch = _get_git_branch()
+    branch = _get_git_branch(code_root)
 
     # Avoid "Opus 4.6 (1M context) (1M)"
     if re.search(r"\d+[KMG]\b", model, re.IGNORECASE):

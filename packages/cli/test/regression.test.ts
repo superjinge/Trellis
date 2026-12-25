@@ -9277,7 +9277,9 @@ describe("regression: cli_adapter platform support (beta.9, beta.13, beta.16)", 
       'jsonl_path.write_text("", encoding="utf-8")',
     );
     // cmd_create calls into the jsonl-creation path.
-    expect(taskStore as string).toMatch(/_has_subagent_platform\(repo_root\)/);
+    expect(taskStore as string).toMatch(
+      /_has_subagent_platform\(repo_root(?:,\s*code_root=code_root)?\)/,
+    );
 
     // The validator is the second half of the contract: placeholder rows left
     // by older versions are a hard error, not a silently skipped comment.

@@ -1,5 +1,6 @@
 import {
   existsSync,
+  lstatSync,
   readFileSync,
   readdirSync,
   realpathSync,
@@ -986,36 +987,142 @@ function readJsonlEntries(basePath: string, jsonlPath: string): JsonlEntry[] {
 }
 
 // ── Trellis Context ────────────────────────────────────────────────────
-function findRoot(start: string): string {
-  let c = resolve(start);
+interface TrellisRoots {
+  codeRoot: string;
+  trellisRoot: string;
+  hasLocalTrellisPath: boolean;
+}
+
+const _mainWorktreeCache = new Map<string, string | null>();
+const _rootsCache = new Map<string, TrellisRoots>();
+
+function isGitFile(dir: string): boolean {
+  try {
+    return lstatSync(join(dir, ".git")).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function isUsableTrellisDir(dir: string): boolean {
+  const marker = join(dir, ".trellis");
+  try {
+    if (!existsSync(marker) || !statSync(marker).isDirectory()) return false;
+    if (isGitFile(dir)) {
+      return readdirSync(marker).length > 0;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function probeLinkedMainWorktree(dir: string): string | null {
+  const key = resolve(dir);
+  if (_mainWorktreeCache.has(key)) return _mainWorktreeCache.get(key) ?? null;
+  let resolvedMain: string | null = null;
+  try {
+    const listRes = spawnSync(
+      "git",
+      ["-c", "i18n.logOutputEncoding=UTF-8", "worktree", "list", "--porcelain"],
+      { cwd: key, encoding: "utf-8", timeout: 2000, windowsHide: true },
+    );
+    const topRes = spawnSync(
+      "git",
+      ["-c", "i18n.logOutputEncoding=UTF-8", "rev-parse", "--show-toplevel"],
+      { cwd: key, encoding: "utf-8", timeout: 2000, windowsHide: true },
+    );
+    if (listRes.status === 0 && topRes.status === 0) {
+      const lines = (listRes.stdout ?? "").split(/\r?\n/);
+      if (lines.length > 0 && lines[0]?.startsWith("worktree ")) {
+        let isBare = false;
+        for (let i = 1; i < lines.length; i++) {
+          const line = (lines[i] ?? "").trim();
+          if (!line) break;
+          if (line === "bare") {
+            isBare = true;
+            break;
+          }
+        }
+        if (!isBare) {
+          const mainCandidate = realpathSync(
+            lines[0].slice("worktree ".length).trim(),
+          );
+          const curTop = realpathSync((topRes.stdout ?? "").trim());
+          if (mainCandidate !== curTop) resolvedMain = mainCandidate;
+        }
+      }
+    }
+  } catch {
+    resolvedMain = null;
+  }
+  _mainWorktreeCache.set(key, resolvedMain);
+  return resolvedMain;
+}
+
+function findRoots(start: string): TrellisRoots {
+  const resolvedStart = resolve(start);
+  const cached = _rootsCache.get(resolvedStart);
+  if (cached && isUsableTrellisDir(cached.trellisRoot)) return cached;
+
+  let c = resolvedStart;
   while (true) {
-    // Only a directory with `.trellis/` is a Trellis project root. A bare
-    // `.pi` can be pi's global config (`~/.pi`) or an unrelated project, so
-    // accepting it here made root resolution stop too early (e.g. on `~`).
-    // Also reject a regular file named `.trellis` — the marker must be a
-    // directory.
-    const marker = join(c, ".trellis");
-    if (existsSync(marker) && statSync(marker).isDirectory()) return c;
+    // Only a directory with usable `.trellis/` is a local Trellis project root.
+    // A bare `.pi` can be pi's global config (`~/.pi`) or an unrelated project,
+    // and an empty `.trellis/` inside a linked worktree (`.git` file) is an
+    // uninitialized 160000 gitlink that should fall back to main_worktree_root.
+    if (isUsableTrellisDir(c)) {
+      const res: TrellisRoots = {
+        codeRoot: c,
+        trellisRoot: c,
+        hasLocalTrellisPath: true,
+      };
+      _rootsCache.set(resolvedStart, res);
+      return res;
+    }
+    if (isGitFile(c)) {
+      const mainRoot = probeLinkedMainWorktree(c);
+      if (mainRoot && isUsableTrellisDir(mainRoot)) {
+        const res: TrellisRoots = {
+          codeRoot: c,
+          trellisRoot: mainRoot,
+          hasLocalTrellisPath: false,
+        };
+        _rootsCache.set(resolvedStart, res);
+        return res;
+      }
+    }
     const p = dirname(c);
-    if (p === c) return resolve(start);
+    if (p === c) {
+      return {
+        codeRoot: resolvedStart,
+        trellisRoot: resolvedStart,
+        hasLocalTrellisPath: false,
+      };
+    }
     c = p;
   }
 }
-// Resolve the project root from the session working directory when available
-// (pi's ExtensionContext.cwd), falling back to the pi host process cwd.
-// process.cwd() is the host's launch directory and can differ from the
-// session cwd (pi-web / RPC / multi-project hosts), which made .pi/agents
-// lookups fail or resolve to the wrong project.
+
+function findRoot(start: string): string {
+  return findRoots(start).trellisRoot;
+}
+
+function resolveRoots(ctx?: PiExtensionContext): TrellisRoots {
+  return findRoots(ctx?.cwd ?? process.cwd());
+}
+
+// Resolve the active checkout root from the session working directory when
+// available (pi's ExtensionContext.cwd), falling back to the pi host process
+// cwd. Dual-root consumers derive `{ codeRoot, trellisRoot }` via `findRoots`.
 function resolveRoot(ctx?: PiExtensionContext): string {
-  return findRoot(ctx?.cwd ?? process.cwd());
+  return resolveRoots(ctx).codeRoot;
 }
 // Cache key scoping per-session state by both the session key and the
-// resolved project root. With dynamic root resolution a session can observe
-// different ctx.cwd values over its lifetime (pi-web / RPC / project
-// switching); keying caches by the session key alone would leak one
-// project's startup/task context into another.
+// resolved dual roots (codeRoot + trellisRoot).
 function cacheKey(k: string | null, ctx?: PiExtensionContext): string {
-  return `${k ?? "default"}::${resolveRoot(ctx)}`;
+  const r = resolveRoots(ctx);
+  return `${k ?? "default"}::${r.codeRoot}::${r.trellisRoot}`;
 }
 function splitFM(c: string) {
   const m = c.replace(/^\uFEFF/, "").match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?/);
@@ -1108,9 +1215,18 @@ function contextKey(input?: unknown, ctx?: PiExtensionContext): string | null {
  */
 function containInRoot(root: string, candidate: string): string | null {
   try {
-    const rel = relative(realpathSync(root), realpathSync(candidate));
-    if (rel !== "" && (rel.startsWith("..") || isAbsolute(rel))) return null;
-    return candidate;
+    const candidateReal = realpathSync(candidate);
+    const bases = [realpathSync(root)];
+    try {
+      bases.push(realpathSync(join(root, ".trellis")));
+    } catch {}
+    for (const baseReal of bases) {
+      const rel = relative(baseReal, candidateReal);
+      if (rel === "" || (!rel.startsWith("..") && !isAbsolute(rel))) {
+        return candidate;
+      }
+    }
+    return null;
   } catch {
     return null;
   }
@@ -1123,26 +1239,27 @@ interface TaskPointerInfo {
 
 function readTaskPointer(root: string, key: string | null): TaskPointerInfo {
   if (!key) return { dir: null };
+  const { trellisRoot } = findRoots(root);
   try {
     const ctx = JSON.parse(
-      readText(join(root, ".trellis", ".runtime", "sessions", `${key}.json`)),
+      readText(join(trellisRoot, ".trellis", ".runtime", "sessions", `${key}.json`)),
     ) as JsonObject;
     let ref = str(ctx.current_task);
     if (!ref) return { dir: null };
     ref = ref.replace(/\\/g, "/").replace(/^\.\//, "");
     if (ref.startsWith("tasks/")) ref = `.trellis/${ref}`;
     const candidate = ref.startsWith(".trellis/")
-      ? join(root, ref)
+      ? join(trellisRoot, ref)
       : isAbsolute(ref)
         ? ref
-        : join(root, ".trellis", "tasks", ref);
-    const contained = containInRoot(root, candidate);
+        : join(trellisRoot, ".trellis", "tasks", ref);
+    const contained = containInRoot(trellisRoot, candidate);
     if (contained) {
       try {
         if (statSync(contained).isDirectory()) return { dir: contained };
       } catch {}
     }
-    const tasksDir = resolve(root, ".trellis", "tasks");
+    const tasksDir = resolve(trellisRoot, ".trellis", "tasks");
     const resolvedCandidate = resolve(candidate);
     const relToTasks = relative(tasksDir, resolvedCandidate);
     if (
@@ -1153,7 +1270,7 @@ function readTaskPointer(root: string, key: string | null): TaskPointerInfo {
     ) {
       return {
         dir: null,
-        staleRef: relative(root, resolvedCandidate).replace(/\\/g, "/"),
+        staleRef: relative(trellisRoot, resolvedCandidate).replace(/\\/g, "/"),
       };
     }
     return { dir: null };
@@ -1201,7 +1318,8 @@ function buildSubagentTaskGuard(
     ].join("\n");
   }
   if (readTaskStatus(pointer.dir) === "planning") {
-    const relTaskDir = relative(root, pointer.dir).replace(/\\/g, "/");
+    const { trellisRoot } = findRoots(root);
+    const relTaskDir = relative(trellisRoot, pointer.dir).replace(/\\/g, "/");
     return [
       "<trellis-subagent-guard>",
       `WARNING: Active task \`${relTaskDir}\` still has \`task.json.status == "planning"\` (not \`in_progress\`).`,
@@ -1224,19 +1342,41 @@ function workflowVariant(root: string, workflowId: string): string {
   return exists(path) ? path : "";
 }
 
-function developerWorkflowId(root: string): string {
-  for (const line of readText(join(root, ".trellis", ".developer")).split(
-    /\r?\n/,
-  )) {
+function readDeveloperWorkflowFromFile(devPath: string): string {
+  for (const line of readText(devPath).split(/\r?\n/)) {
     if (line.startsWith("workflow="))
       return line.slice("workflow=".length).trim();
   }
   return "";
 }
 
-function configDefaultWorkflowId(root: string): string {
+function developerWorkflowId(trellisRoot: string, codeRoot?: string): string {
+  if (codeRoot && codeRoot !== trellisRoot) {
+    const localWf = readDeveloperWorkflowFromFile(
+      join(codeRoot, ".trellis", ".developer"),
+    );
+    if (localWf) return localWf;
+  }
+  const trellisWf = readDeveloperWorkflowFromFile(
+    join(trellisRoot, ".trellis", ".developer"),
+  );
+  if (trellisWf) return trellisWf;
+  const wtBase = codeRoot ?? trellisRoot;
+  if (isGitFile(wtBase)) {
+    const mainRoot = probeLinkedMainWorktree(wtBase);
+    if (mainRoot) {
+      const mainWf = readDeveloperWorkflowFromFile(
+        join(mainRoot, ".trellis", ".developer"),
+      );
+      if (mainWf) return mainWf;
+    }
+  }
+  return "";
+}
+
+function configDefaultWorkflowId(trellisRoot: string): string {
   return (
-    readText(join(root, ".trellis", "config.yaml")).match(
+    readText(join(trellisRoot, ".trellis", "config.yaml")).match(
       DEFAULT_WORKFLOW_RE,
     )?.[2] ?? ""
   );
@@ -1245,6 +1385,7 @@ function configDefaultWorkflowId(root: string): string {
 /** Mirrors common/workflow_selection.py without spawning another Python
  * process on every Pi turn. Invalid or missing selections fall through. */
 function resolveWorkflowMd(root: string, key: string | null): string {
+  const { codeRoot, trellisRoot } = findRoots(root);
   const taskDir = readTaskDir(root, key);
   let workflowId = "";
   if (taskDir) {
@@ -1256,18 +1397,24 @@ function resolveWorkflowMd(root: string, key: string | null): string {
     } catch {}
   }
   if (workflowId) {
-    const pinned = workflowVariant(root, workflowId);
+    const pinned = workflowVariant(trellisRoot, workflowId);
     if (pinned) return pinned;
     console.error(
       `Warning: active task selects workflow ${JSON.stringify(workflowId)} but .trellis/workflows/ has no matching file; using default workflow resolution`,
     );
   }
 
-  const personal = workflowVariant(root, developerWorkflowId(root));
+  const personal = workflowVariant(
+    trellisRoot,
+    developerWorkflowId(trellisRoot, codeRoot),
+  );
   if (personal) return personal;
-  const team = workflowVariant(root, configDefaultWorkflowId(root));
+  const team = workflowVariant(
+    trellisRoot,
+    configDefaultWorkflowId(trellisRoot),
+  );
   if (team) return team;
-  return join(root, ".trellis", "workflow.md");
+  return join(trellisRoot, ".trellis", "workflow.md");
 }
 
 const WF_RE =
@@ -1318,12 +1465,13 @@ function workflowBreadcrumb(root: string, key: string | null): string {
 
 // ── Session Overview ───────────────────────────────────────────────────
 function runContextScript(root: string, key: string | null, args: string[]): string {
-  const script = join(root, ".trellis", "scripts", "get_context.py");
+  const { codeRoot, trellisRoot } = findRoots(root);
+  const script = join(trellisRoot, ".trellis", "scripts", "get_context.py");
   if (!exists(script)) return "";
   try {
     const py = process.platform === "win32" ? "python" : "python3";
     const result = spawnSync(py, [script, ...args], {
-      cwd: root,
+      cwd: codeRoot,
       env: key ? { ...process.env, TRELLIS_CONTEXT_ID: key } : process.env,
       encoding: "utf-8",
       timeout: SESSION_OVERVIEW_TIMEOUT_MS,
@@ -1370,11 +1518,12 @@ function buildStartupContext(
 }
 
 function buildContext(root: string, agent: string, key: string | null): string {
+  const { codeRoot, trellisRoot } = findRoots(root);
   const dir = readTaskDir(root, key);
   if (!dir)
     return "No active Trellis task found. Read .trellis/ before proceeding.";
-  const relTaskDir = relative(root, dir).replace(/\\/g, "/");
-  const limits = readContextInjectionLimits(root);
+  const relTaskDir = relative(trellisRoot, dir).replace(/\\/g, "/");
+  const limits = readContextInjectionLimits(trellisRoot);
   const budget = new ContextBudget(limits.max_total_bytes);
 
   // 1. Curated spec/research files from {agent}.jsonl (same order, budget
@@ -1384,7 +1533,21 @@ function buildContext(root: string, agent: string, key: string | null): string {
   if (jsonlName) {
     for (const entry of readJsonlEntries(dir, jsonlName)) {
       if (entry.type === "directory") continue;
-      const block = materializeFile(root, entry.file, entry.reason, limits, budget);
+      const norm = entry.file.replace(/\\/g, "/").replace(/^(?:\.\/)+/, "");
+      const isTrellisEntry = norm === ".trellis" || norm.startsWith(".trellis/");
+      const entryBase =
+        !isTrellisEntry &&
+        codeRoot !== trellisRoot &&
+        existsSync(join(codeRoot, entry.file))
+          ? codeRoot
+          : trellisRoot;
+      const block = materializeFile(
+        entryBase,
+        entry.file,
+        entry.reason,
+        limits,
+        budget,
+      );
       if (block) specBlocks.push(block);
     }
   }
@@ -1392,7 +1555,7 @@ function buildContext(root: string, agent: string, key: string | null): string {
 
   // 2-4. Task artifacts, in order: prd.md -> design.md -> implement.md.
   const prd = materializeArtifact(
-    root,
+    trellisRoot,
     `${relTaskDir}/prd.md`,
     `${relTaskDir}/prd.md (Requirements)`,
     "Requirements document",
@@ -1400,7 +1563,7 @@ function buildContext(root: string, agent: string, key: string | null): string {
     budget,
   );
   const design = materializeArtifact(
-    root,
+    trellisRoot,
     `${relTaskDir}/design.md`,
     `${relTaskDir}/design.md (Technical Design)`,
     "Technical design document",
@@ -1408,7 +1571,7 @@ function buildContext(root: string, agent: string, key: string | null): string {
     budget,
   );
   const impl = materializeArtifact(
-    root,
+    trellisRoot,
     `${relTaskDir}/implement.md`,
     `${relTaskDir}/implement.md (Execution Plan)`,
     "Execution plan document",
@@ -1435,8 +1598,19 @@ function normalizeAgent(agent: string | undefined): string {
   return name.startsWith("trellis-") ? name : `trellis-${name}`;
 }
 
+function resolvePiAgentFile(root: string, agent: string): string | null {
+  const { codeRoot, trellisRoot } = findRoots(root);
+  const localPath = join(codeRoot, ".pi", "agents", `${agent}.md`);
+  if (existsSync(localPath)) return localPath;
+  if (trellisRoot !== codeRoot) {
+    const sharedPath = join(trellisRoot, ".pi", "agents", `${agent}.md`);
+    if (existsSync(sharedPath)) return sharedPath;
+  }
+  return null;
+}
+
 function isTrellisAgent(root: string, agent: string): boolean {
-  return existsSync(join(root, ".pi", "agents", `${agent}.md`));
+  return resolvePiAgentFile(root, agent) !== null;
 }
 
 function buildPrompt(
@@ -1445,7 +1619,8 @@ function buildPrompt(
   key: string | null,
 ): string {
   const agent = normalizeAgent(input.agent);
-  const raw = readText(join(root, ".pi", "agents", `${agent}.md`));
+  const agentFile = resolvePiAgentFile(root, agent);
+  const raw = agentFile ? readText(agentFile) : "";
   const def = stripFM(raw);
   const ctx = buildContext(root, agent, key);
   const guard = buildSubagentTaskGuard(root, agent, key);
@@ -1959,8 +2134,10 @@ async function runSubagent(
   ctx?: PiExtensionContext,
 ): Promise<{ output: string; details: ProgressDetails; failed: boolean }> {
   const parentSessionId = parentSessionIdForChild(ctx);
+  const { codeRoot } = findRoots(root);
   const agentName = normalizeAgent(input.agent);
-  const agentRaw = readText(join(root, ".pi", "agents", `${agentName}.md`));
+  const agentFile = resolvePiAgentFile(root, agentName);
+  const agentRaw = agentFile ? readText(agentFile) : "";
   const agentCfg = parseAgentFM(agentRaw);
   const runCfg = resolveRunCfg(
     input,
@@ -2023,7 +2200,7 @@ async function runSubagent(
       const results = await Promise.all(
         prompts.map((p, i) =>
           runPi(
-            root,
+            codeRoot,
             buildPrompt(root, { ...input, prompt: p }, key),
             runCfg,
             details.runs[i]!,
@@ -2049,7 +2226,7 @@ async function runSubagent(
         details.runs.push(rs);
         emit(true);
         const result = await runPi(
-          root,
+          codeRoot,
           buildPrompt(
             root,
             {
@@ -2076,7 +2253,7 @@ async function runSubagent(
     details.runs = [rs];
     emit(true);
     const result = await runPi(
-      root,
+      codeRoot,
       buildPrompt(root, input, key),
       runCfg,
       rs,

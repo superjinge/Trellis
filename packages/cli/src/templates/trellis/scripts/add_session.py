@@ -57,10 +57,10 @@ from common.paths import (
     DIR_TASKS,
     DIR_WORKFLOW,
     FILE_JOURNAL_PREFIX,
-    get_repo_root,
     get_current_task,
     get_developer,
     get_workspace_dir,
+    resolve_roots,
 )
 from common.active_task import consume_archived_worktree_branch_hint
 from common.developer import ensure_developer, ensure_workspace_scaffold
@@ -278,14 +278,23 @@ def is_git_worktree(repo_root: Path) -> bool:
     return git_dir_path != git_common_dir_path
 
 
-def warn_if_parallel_worktree(repo_root: Path) -> None:
+def warn_if_parallel_worktree(
+    repo_root: Path,
+    *,
+    code_root: Path | None = None,
+    is_shared_main_trellis: bool = False,
+) -> None:
     """Non-blocking note: index.md conflicts across parallel worktrees/branches
     are expected and safe. Only fires when running in a linked git worktree
-    (not the main tree) with `session_auto_commit` enabled (#415 quick-fix tier).
+    (not the main tree) with `session_auto_commit` enabled (#415 quick-fix tier)
+    and `.trellis/` is NOT shared directly on disk from the main worktree.
     """
+    if is_shared_main_trellis:
+        return
     if not get_session_auto_commit(repo_root):
         return
-    if not is_git_worktree(repo_root):
+    git_root = code_root if code_root is not None else repo_root
+    if not is_git_worktree(git_root):
         return
     print(
         colored(
@@ -1074,7 +1083,11 @@ def update_index(
 # Main Function
 # =============================================================================
 
-def _auto_commit_workspace(repo_root: Path) -> str:
+def _auto_commit_workspace(
+    repo_root: Path,
+    *,
+    is_shared_main_trellis: bool = False,
+) -> str:
     """Stage Trellis-owned workspace + current-task paths and commit.
 
     Path scope is restricted to specific products: the current developer's
@@ -1099,6 +1112,27 @@ def _auto_commit_workspace(repo_root: Path) -> str:
             file=sys.stderr,
         )
         return COMMIT_SKIPPED
+
+    if is_shared_main_trellis:
+        current_shared = get_current_task(repo_root)
+        if current_shared:
+            shared_paths = safe_trellis_paths_to_add(
+                repo_root, task_name=Path(current_shared).name
+            )
+        else:
+            shared_paths = [
+                p
+                for p in safe_trellis_paths_to_add(repo_root, task_name=None)
+                if not p.startswith(f"{DIR_WORKFLOW}/{DIR_TASKS}/")
+            ]
+        if shared_paths and paths_ignored_by_gitignore(shared_paths, repo_root):
+            print_gitignore_warning(shared_paths)
+            return COMMIT_BLOCKED
+        print(
+            "[OK] Shared .trellis/ lives in main worktree; skipping git auto-commit from linked worktree.",
+            file=sys.stderr,
+        )
+        return COMMIT_BLOCKED
 
     # Not a git repository at all: like the gitignored case, this is an
     # environment the user configured, not a transient git error — a retry
@@ -1212,8 +1246,14 @@ def add_session(
     idempotency_key: str | None = None,
 ) -> int:
     """Add a new session, resuming an interrupted one instead of duplicating it."""
-    repo_root = get_repo_root()
-    warn_if_parallel_worktree(repo_root)
+    roots = resolve_roots()
+    repo_root = roots.trellis_root
+    code_root = roots.code_root
+    warn_if_parallel_worktree(
+        repo_root,
+        code_root=code_root,
+        is_shared_main_trellis=roots.is_shared_main_trellis,
+    )
     ensure_developer(repo_root)
 
     developer = get_developer(repo_root)
@@ -1251,7 +1291,7 @@ def add_session(
         print(f"Error: {override_error}", file=sys.stderr)
         return 1
 
-    evidence, evidence_error = build_commit_evidence(repo_root, tokens, overrides)
+    evidence, evidence_error = build_commit_evidence(code_root, tokens, overrides)
     if evidence_error:
         print(f"Error: {evidence_error}", file=sys.stderr)
         return 1
@@ -1444,7 +1484,10 @@ def add_session(
         return 0
 
     print("", file=sys.stderr)
-    outcome = _auto_commit_workspace(repo_root)
+    outcome = _auto_commit_workspace(
+        repo_root,
+        is_shared_main_trellis=roots.is_shared_main_trellis,
+    )
 
     if outcome == COMMIT_FAILED:
         _print_commit_checkpoint(
@@ -1524,7 +1567,9 @@ def main() -> int:
         extra_content = sys.stdin.read()
 
     # Load active task once — shared by package and branch resolution
-    repo_root = get_repo_root()
+    roots = resolve_roots()
+    repo_root = roots.trellis_root
+    code_root = roots.code_root
     current = get_current_task(repo_root)
     task_data = load_task(repo_root / current) if current else None
 
@@ -1544,10 +1589,10 @@ def main() -> int:
         task_package = task_data.package if task_data else None
         package = resolve_package(task_package, repo_root)
 
-    branch = resolve_session_branch(repo_root, args.branch, task_data)
+    branch = resolve_session_branch(code_root, args.branch, task_data)
     if not args.branch and task_data is None:
         hinted_branch = _consume_archived_worktree_branch_hint(repo_root)
-        if hinted_branch and branch_ref_exists(repo_root, hinted_branch):
+        if hinted_branch and branch_ref_exists(code_root, hinted_branch):
             branch = hinted_branch
 
     return add_session(

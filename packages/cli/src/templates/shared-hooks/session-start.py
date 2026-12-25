@@ -218,6 +218,27 @@ def _format_git_state(repo_root: Path) -> str:
     return f"Git: branch {branch}; {dirty_text}."
 
 
+def _has_gemini_config_parts(parts: tuple[str, ...]) -> bool:
+    for idx in range(len(parts) - 1):
+        if parts[idx] == ".gemini" and parts[idx + 1] == "config":
+            return True
+    return False
+
+
+def _is_antigravity_script_path(argv0: str | Path | None = None) -> bool:
+    raw = Path(argv0 or sys.argv[0])
+    candidates = [raw]
+    try:
+        candidates.append(raw.resolve())
+    except OSError:
+        pass  # Unresolvable argv0; inspect lexical path components only.
+    for candidate in candidates:
+        parts = candidate.parts
+        if ".agents" in parts or ".agent" in parts or _has_gemini_config_parts(parts):
+            return True
+    return False
+
+
 def _is_antigravity_payload(input_data: dict) -> bool:
     return (
         isinstance(input_data.get("workspacePaths"), list)
@@ -257,9 +278,9 @@ def _detect_platform(input_data: dict) -> str | None:
     for env_name, platform in env_map.items():
         if os.environ.get(env_name):
             return platform
-    script_parts = set(Path(sys.argv[0]).parts)
-    if ".agents" in script_parts or ".agent" in script_parts:
+    if _is_antigravity_script_path():
         return "antigravity"
+    script_parts = set(Path(sys.argv[0]).parts)
     if ".claude" in script_parts:
         return "claude"
     if ".cursor" in script_parts:
@@ -525,22 +546,84 @@ def _format_task_next_action(
     )
 
 
+def _find_worktree_matching_task(
+    trellis_dir: Path,
+    code_root: Path,
+) -> tuple[str, str, str] | None:
+    """Return (task_name, task_ref, status) when an unfinished task targets code_root."""
+    try:
+        target_real = code_root.resolve()
+    except OSError:
+        return None
+
+    tasks_dirs: list[Path] = [trellis_dir / "tasks"]
+    if (code_root / ".git").is_file():
+        main_root = _probe_linked_main_worktree(code_root)
+        if main_root is not None:
+            main_tasks = main_root / ".trellis" / "tasks"
+            if main_tasks not in tasks_dirs:
+                tasks_dirs.append(main_tasks)
+
+    for tasks_dir in tasks_dirs:
+        if not tasks_dir.is_dir():
+            continue
+        try:
+            entries = sorted(tasks_dir.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            if not entry.is_dir() or entry.name == "archive":
+                continue
+            task_json = entry / "task.json"
+            if not task_json.is_file():
+                continue
+            try:
+                data = json.loads(task_json.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            status = str(data.get("status") or "unknown").strip()
+            if status in ("completed", "archived"):
+                continue
+            wt = data.get("worktree_path")
+            if not isinstance(wt, str) or not wt.strip():
+                continue
+            try:
+                if Path(wt.strip()).resolve() == target_real:
+                    return (entry.name, f".trellis/tasks/{entry.name}", status)
+            except OSError:
+                continue
+    return None
+
+
 def _get_task_status(
     trellis_dir: Path,
     input_data: dict,
     capabilities: tuple[bool, bool, bool] = (True, True, True),
+    *,
+    code_root: Path | None = None,
 ) -> str:
     """Return compact active-task status, artifact presence, and next action."""
     require_context_manifests, require_branch_on_archive, subagents = capabilities
     active = _resolve_active_task(trellis_dir, input_data)
 
     if not active.task_path:
-        return (
+        base_msg = (
             "Status: NO ACTIVE TASK\n"
             "Next-Action: Classify the current turn before creating any Trellis task. "
             "Simple conversation / small task asks only whether this turn should create a Trellis task. "
             "Complex task asks whether task creation and planning are allowed."
         )
+        if code_root is not None:
+            matched = _find_worktree_matching_task(trellis_dir, code_root)
+            if matched is not None:
+                task_name, task_ref, matched_status = matched
+                base_msg += (
+                    f"\nWorktree-Hint: Unfinished task `{task_name}` ({matched_status}) targets this worktree; "
+                    f"run `python3 ./.trellis/scripts/task.py start {task_ref}` to bind it to this session."
+                )
+        return base_msg
 
     task_ref = active.task_path
     task_dir = _resolve_task_dir(trellis_dir, task_ref)
@@ -774,8 +857,12 @@ def _build_compact_current_state(
     trellis_dir: Path,
     input_data: dict,
     spec_index_paths: list[str],
+    *,
+    code_root: Path | None = None,
+    has_local_trellis_path: bool = True,
 ) -> str:
     repo_root = trellis_dir.parent
+    effective_code_root = code_root or repo_root
     lines: list[str] = []
 
     try:
@@ -789,8 +876,15 @@ def _build_compact_current_state(
         iter_active_tasks = None  # type: ignore[assignment]
 
     developer = get_developer(repo_root) if get_developer else None
+    if not developer and get_developer and effective_code_root != repo_root:
+        developer = get_developer(effective_code_root)
     lines.append(f"Developer: {developer or '(not initialized)'}")
-    lines.append(_format_git_state(repo_root))
+    lines.append(_format_git_state(effective_code_root))
+    if not has_local_trellis_path:
+        lines.append(
+            f"Worktree checkout: {effective_code_root.as_posix()} | "
+            f"Shared Trellis root: {trellis_dir.as_posix()}"
+        )
 
     active = _resolve_active_task(trellis_dir, input_data)
     if active.task_path:
@@ -1096,8 +1190,428 @@ def _is_trellis_subagent_turn(hook_input: dict) -> bool:
     return False
 
 
-def _is_antigravity_script_path() -> bool:
-    return any(part in (".agents", ".agent") for part in Path(sys.argv[0]).parts)
+def _is_usable_trellis_dir(cur: Path) -> bool:
+    trellis_dir = cur / ".trellis"
+    if not trellis_dir.is_dir():
+        return False
+    if (cur / ".git").is_file():
+        try:
+            return any(trellis_dir.iterdir())
+        except OSError:
+            return False
+    return True
+
+
+def _probe_linked_main_worktree(cur: Path) -> Path | None:
+    try:
+        res_list = subprocess.run(
+            ["git", "-c", "i18n.logOutputEncoding=UTF-8", "worktree", "list", "--porcelain"],
+            cwd=str(cur),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=2,
+        )
+        res_top = subprocess.run(
+            ["git", "-c", "i18n.logOutputEncoding=UTF-8", "rev-parse", "--show-toplevel"],
+            cwd=str(cur),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=2,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if res_list.returncode != 0 or res_top.returncode != 0:
+        return None
+    lines = res_list.stdout.splitlines()
+    if not lines or not lines[0].startswith("worktree "):
+        return None
+    for line in lines[1:]:
+        if not line.strip():
+            break
+        if line.strip() == "bare":
+            return None
+    try:
+        main_root = Path(lines[0][len("worktree ") :].strip()).resolve()
+        current_root = Path(res_top.stdout.strip()).resolve()
+    except (OSError, ValueError):
+        return None
+    if main_root == current_root:
+        return None
+    return main_root
+
+
+def _decode_file_uri_or_local_path(raw: str, base_dir: Path) -> Path | None:
+    val = raw.strip()
+    if not val:
+        return None
+    if val.startswith("file://"):
+        from urllib.parse import unquote, urlparse
+
+        parsed = urlparse(val)
+        decoded = unquote(parsed.path or "")
+        if sys.platform.startswith("win") and re.match(r"^/[A-Za-z]:/", decoded):
+            decoded = decoded[1:]
+        return Path(decoded) if decoded else None
+    if "://" in val or re.match(r"^[^/\\]+@[^/\\]+:", val):
+        return None
+    p = Path(val)
+    return p if p.is_absolute() else (base_dir / p)
+
+
+def _probe_local_clone_origin(cur: Path) -> Path | None:
+    git_dir = cur / ".git"
+    if not git_dir.is_dir():
+        return None
+    origin_candidates: list[Path] = []
+    alt_file = git_dir / "objects" / "info" / "alternates"
+    if alt_file.is_file():
+        try:
+            for raw_line in alt_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                alt_path = Path(line)
+                if not alt_path.is_absolute():
+                    alt_path = git_dir / "objects" / alt_path
+                try:
+                    alt_resolved = alt_path.resolve()
+                except OSError:
+                    continue
+                if alt_resolved.name == "objects" and alt_resolved.parent.name == ".git":
+                    origin_candidates.append(alt_resolved.parent.parent)
+                elif alt_resolved.is_dir():
+                    origin_candidates.append(alt_resolved)
+        except OSError:
+            pass  # Optional alternates probe; continue to config remote origin.
+
+    cfg_file = git_dir / "config"
+    if cfg_file.is_file():
+        try:
+            in_origin = False
+            for raw_line in cfg_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                stripped = raw_line.strip()
+                if stripped.startswith("[") and stripped.endswith("]"):
+                    in_origin = stripped.lower() == '[remote "origin"]'
+                    continue
+                if in_origin and "=" in stripped:
+                    k, v = stripped.split("=", 1)
+                    if k.strip().lower() == "url":
+                        raw_url = v.strip().strip("\"'")
+                        local_p = _decode_file_uri_or_local_path(raw_url, cur)
+                        if local_p is not None:
+                            if local_p.name == ".git":
+                                local_p = local_p.parent
+                            origin_candidates.append(local_p)
+        except OSError:
+            pass  # Optional git config probe; fail open if unreadable.
+
+    for cand in origin_candidates:
+        try:
+            if not cand.is_dir():
+                continue
+        except OSError:
+            continue
+        walked = _walk_trellis_roots(cand, allow_clone_probe=False)
+        if walked is not None:
+            return walked[1]
+    return None
+
+
+def _walk_trellis_roots(
+    start: Path,
+    *,
+    allow_clone_probe: bool = True,
+) -> tuple[Path, Path, bool] | None:
+    try:
+        cur = start.resolve()
+    except OSError:
+        return None
+    while True:
+        if _is_usable_trellis_dir(cur):
+            return (cur, cur, True)
+        if (cur / ".git").is_file():
+            main_root = _probe_linked_main_worktree(cur)
+            if main_root is not None and (main_root / ".trellis").is_dir():
+                return (cur, main_root, False)
+        if allow_clone_probe and (cur / ".git").is_dir():
+            origin_trellis = _probe_local_clone_origin(cur)
+            if origin_trellis is not None:
+                return (cur, origin_trellis, False)
+        if cur == cur.parent:
+            return None
+        cur = cur.parent
+
+
+def _normalize_code_root(start: Path) -> Path:
+    try:
+        cur = start.resolve()
+    except OSError:
+        return start
+    base = cur
+    while True:
+        if _is_usable_trellis_dir(cur) or (cur / ".git").exists():
+            return cur
+        if cur == cur.parent:
+            return base
+        cur = cur.parent
+
+
+def _installed_hook_repo_candidate(argv0: str | Path | None = None) -> Path | None:
+    raw = Path(argv0 or sys.argv[0])
+    paths: list[Path] = [Path(os.path.abspath(str(raw)))]
+    try:
+        resolved = raw.resolve()
+        if resolved not in paths:
+            paths.append(resolved)
+    except OSError:
+        pass  # Ignore unresolvable argv0; lexical path still checked.
+    for candidate in paths:
+        parents = candidate.parents
+        if len(parents) >= 3 and parents[0].name == "hooks":
+            plat_dir = parents[1].name
+            if plat_dir == "copilot" and len(parents) >= 4 and parents[2].name == ".github":
+                return parents[3]
+            if plat_dir.startswith(".") and plat_dir not in (".", ".."):
+                return parents[2]
+    return None
+
+
+def _extract_agy_brain_workspace_candidates(hook_input: dict) -> list[Path]:
+    if not _is_antigravity_payload(hook_input):
+        return []
+    conv_brain_dir: Path | None = None
+    adp = hook_input.get("artifactDirectoryPath")
+    if isinstance(adp, str) and adp.strip():
+        cand = Path(adp.strip())
+        if (cand / ".system_generated").is_dir():
+            conv_brain_dir = cand
+    if conv_brain_dir is None:
+        tp = hook_input.get("transcriptPath") or hook_input.get("transcript_path")
+        if isinstance(tp, str) and tp.strip():
+            tp_path = Path(tp.strip())
+            if (
+                len(tp_path.parents) >= 3
+                and tp_path.parent.name == "logs"
+                and tp_path.parents[1].name == ".system_generated"
+                and tp_path.parents[1].is_dir()
+            ):
+                conv_brain_dir = tp_path.parents[2]
+    if conv_brain_dir is None:
+        return []
+
+    brain_root = conv_brain_dir.parent
+    worktrees_root: Path | None = None
+    try:
+        worktrees_root = (brain_root.parent / "worktrees").resolve()
+    except OSError:
+        worktrees_root = None
+
+    conv_id = hook_input.get("conversationId") or hook_input.get("conversation_id")
+    cur_id = conv_id.strip() if isinstance(conv_id, str) and conv_id.strip() else conv_brain_dir.name
+    visited: set[str] = {cur_id}
+    ancestors: list[str] = []
+    cur_dir = conv_brain_dir
+    for _ in range(8):
+        parent_id: str | None = None
+        for rel_dir in (".system_generated/messages/undelivered", ".system_generated/messages"):
+            msg_dir = cur_dir / rel_dir
+            if not msg_dir.is_dir():
+                continue
+            try:
+                msg_files = sorted(msg_dir.glob("*.json"))[:50]
+            except OSError:
+                continue
+            for mf in msg_files:
+                if mf.name == "read.json":
+                    continue
+                try:
+                    msg_data = json.loads(mf.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+                    continue
+                if not isinstance(msg_data, dict):
+                    continue
+                sender = msg_data.get("sender")
+                if not isinstance(sender, str) or not sender.strip() or "/" in sender or sender == "system":
+                    continue
+                sender = sender.strip()
+                if (brain_root / sender / ".system_generated" / "subagents" / f"{cur_id}.json").is_file():
+                    parent_id = sender
+                    break
+            if parent_id:
+                break
+        if not parent_id or parent_id in visited:
+            break
+        visited.add(parent_id)
+        ancestors.append(parent_id)
+        cur_dir = brain_root / parent_id
+
+    out: list[Path] = []
+    for anc_id in reversed(ancestors):
+        sub_dir = brain_root / anc_id / ".system_generated" / "subagents"
+        if not sub_dir.is_dir():
+            continue
+        try:
+            sub_files = sorted(sub_dir.glob("*.json"))[:50]
+        except OSError:
+            continue
+        for sf in sub_files:
+            try:
+                sdata = json.loads(sf.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+                continue
+            if not isinstance(sdata, dict):
+                continue
+            uris = sdata.get("workspaceUris")
+            if not isinstance(uris, list):
+                continue
+            for u in uris:
+                if not isinstance(u, str):
+                    continue
+                decoded = _decode_file_uri_or_local_path(u, brain_root)
+                if decoded is None:
+                    continue
+                try:
+                    resolved = decoded.resolve()
+                except OSError:
+                    continue
+                if worktrees_root is not None:
+                    try:
+                        resolved.relative_to(worktrees_root)
+                        continue
+                    except ValueError:
+                        pass  # Path is outside ephemeral worktrees root; keep candidate.
+                if resolved not in out:
+                    out.append(resolved)
+    return out
+
+
+def _bootstrap_trellis_roots(
+    candidates: list[Path],
+    hook_input: dict,
+) -> tuple[Path, Path, bool] | None:
+    for cand in candidates:
+        found = _walk_trellis_roots(cand)
+        if found is not None:
+            return found
+
+    fallback_code_root = (
+        _normalize_code_root(candidates[0]) if candidates else Path.cwd().resolve()
+    )
+    extra: list[Path] = list(_extract_agy_brain_workspace_candidates(hook_input))
+    hook_repo = _installed_hook_repo_candidate()
+    if hook_repo is not None:
+        extra.append(hook_repo)
+    for tcand in extra:
+        found = _walk_trellis_roots(tcand)
+        if found is not None:
+            return (
+                fallback_code_root,
+                found[1],
+                _is_usable_trellis_dir(fallback_code_root),
+            )
+    return None
+
+
+def _should_defer_global_antigravity_hook_fallback(
+    argv0: str | Path,
+    code_root: Path | None,
+    hook_name: str,
+) -> bool:
+    if code_root is None or not hook_name:
+        return False
+    expanded = Path(os.path.abspath(os.path.expanduser(str(argv0))))
+    for ws_dir_name in (".agents", ".agent"):
+        ws_dir = Path(os.path.abspath(str(code_root / ws_dir_name)))
+        if expanded == ws_dir or ws_dir in expanded.parents:
+            return False
+    candidates = [expanded]
+    try:
+        resolved_argv = expanded.resolve()
+        if resolved_argv != expanded:
+            candidates.append(resolved_argv)
+    except OSError:
+        pass  # Ignore unresolvable argv0; lexical check still runs.
+    if not any(_has_gemini_config_parts(c.parts) for c in candidates):
+        return False
+    for dir_name in (".agents", ".agent"):
+        hooks_json = code_root / dir_name / "hooks.json"
+        if not hooks_json.is_file():
+            continue
+        try:
+            parsed = json.loads(hooks_json.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+            continue
+        if isinstance(parsed, dict):
+            entry = parsed.get(hook_name)
+            if not isinstance(entry, dict):
+                nested = parsed.get("hooks")
+                if isinstance(nested, dict):
+                    entry = nested.get(hook_name)
+            if isinstance(entry, dict) and entry.get("enabled") is not False:
+                return True
+    return False
+
+
+def _should_defer_global_hook(
+    trellis_root: Path,
+    code_root: Path,
+    hook_name: str,
+) -> bool:
+    scripts_dir = trellis_root / ".trellis" / "scripts"
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    try:
+        from common.antigravity import should_defer_global_antigravity_hook  # type: ignore[import-not-found]
+
+        return bool(
+            should_defer_global_antigravity_hook(sys.argv[0], code_root, hook_name)
+        )
+    except Exception:
+        return _should_defer_global_antigravity_hook_fallback(
+            sys.argv[0], code_root, hook_name
+        )
+
+
+def _is_antigravity_child_session(trellis_root: Path, hook_input: dict) -> bool:
+    scripts_dir = trellis_root / ".trellis" / "scripts"
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    try:
+        from common.antigravity import detect_antigravity_child  # type: ignore[import-not-found]
+
+        return detect_antigravity_child(hook_input) is not None
+    except Exception:
+        return _is_trellis_subagent_turn(hook_input)
+
+
+def _rewrite_shared_trellis_paths(context_text: str, trellis_root: Path) -> str:
+    prefix = trellis_root.as_posix()
+    rewritten = context_text.replace("./.trellis/", f"{prefix}/.trellis/")
+    rewritten = re.sub(
+        r"(?m)^(- )\.trellis/spec/",
+        rf"\1{prefix}/.trellis/spec/",
+        rewritten,
+    )
+    rewritten = re.sub(
+        r"(?m)^(Full guide: )\.trellis/",
+        rf"\1{prefix}/.trellis/",
+        rewritten,
+    )
+    rewritten = re.sub(
+        r"(?m)^(Current task: )\.trellis/",
+        rf"\1{prefix}/.trellis/",
+        rewritten,
+    )
+    rewritten = re.sub(
+        r"(?m)^(Journal: )\.trellis/",
+        rf"\1{prefix}/.trellis/",
+        rewritten,
+    )
+    return rewritten
 
 
 def main():
@@ -1108,16 +1622,17 @@ def main():
         sys.exit(0)
 
     hook_input = _load_hook_input()
+    platform = _detect_platform(hook_input)
+    is_agy = platform == "antigravity" or _is_antigravity_script_path()
 
     if _is_trellis_subagent_turn(hook_input):
-        platform = _detect_platform(hook_input)
-        if platform == "antigravity" or _is_antigravity_script_path():
+        if is_agy:
             print("{}", flush=True)
         elif platform != "kiro":
             print(json.dumps({"suppressOutput": True}), flush=True)
         return
 
-    # Try platform-specific env vars, hook cwd, workspacePaths, fallback to cwd
+    # Candidate priority: cwd (ignoring "/") -> workspacePaths[0] -> *_PROJECT_DIR -> os.getcwd()
     project_dir_env_vars = [
         "ANTIGRAVITY_PROJECT_DIR",
         "CLAUDE_PROJECT_DIR",
@@ -1131,28 +1646,53 @@ def main():
         "TRAE_PROJECT_DIR",
         "ZCODE_PROJECT_DIR",
     ]
-    project_dir = None
+    candidates: list[Path] = []
+    raw_cwd = hook_input.get("cwd")
+    if isinstance(raw_cwd, str) and raw_cwd.strip() and raw_cwd.strip() != "/":
+        candidates.append(Path(_normalize_windows_shell_path(raw_cwd.strip())))
+    ws_paths = hook_input.get("workspacePaths")
+    if isinstance(ws_paths, list):
+        for ws in ws_paths:
+            if isinstance(ws, str) and ws.strip() and ws.strip() != "/":
+                candidates.append(Path(_normalize_windows_shell_path(ws.strip())))
+                break
     for var in project_dir_env_vars:
         val = os.environ.get(var)
-        if val:
-            project_dir = Path(_normalize_windows_shell_path(val)).resolve()
-            break
-    if project_dir is None:
-        raw_cwd = hook_input.get("cwd")
-        if not raw_cwd:
-            ws_paths = hook_input.get("workspacePaths")
-            if isinstance(ws_paths, list) and ws_paths and isinstance(ws_paths[0], str):
-                raw_cwd = ws_paths[0]
-        candidate = Path(_normalize_windows_shell_path(raw_cwd or ".")).resolve()
-        # Walk up to nearest .trellis/ so hooks invoked from `.agents/` or subdirectories still find the workspace.
-        cur = candidate
-        while cur != cur.parent:
-            if (cur / ".trellis").is_dir():
-                project_dir = cur
-                break
-            cur = cur.parent
-        if project_dir is None:
-            project_dir = candidate
+        if val and val.strip() and val.strip() != "/":
+            candidates.append(Path(_normalize_windows_shell_path(val.strip())))
+    try:
+        candidates.append(Path(_normalize_windows_shell_path(os.getcwd())))
+    except OSError:
+        pass  # Process cwd unavailable; continue with remaining candidates.
+
+    bootstrapped = _bootstrap_trellis_roots(candidates, hook_input)
+    if bootstrapped is None:
+        if is_agy:
+            print("{}", flush=True)
+        return
+
+    code_root, project_dir, has_local_trellis_path = bootstrapped
+    scripts_dir = project_dir / ".trellis" / "scripts"
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    try:
+        from common.paths import find_trellis_roots  # type: ignore[import-not-found]
+
+        resolved_roots = find_trellis_roots(code_root)
+        if resolved_roots is not None:
+            code_root = resolved_roots.code_root
+            project_dir = resolved_roots.trellis_root
+            has_local_trellis_path = resolved_roots.has_local_trellis_path
+    except Exception:
+        pass  # Keep bootstrapped dual-root tuple when common.paths lacks find_trellis_roots.
+
+    if is_agy and _should_defer_global_hook(project_dir, code_root, "trellis-session-start"):
+        print("{}", flush=True)
+        return
+
+    if is_agy and _is_antigravity_child_session(project_dir, hook_input):
+        print("{}", flush=True)
+        return
 
     trellis_dir = project_dir / ".trellis"
     context_key = _resolve_context_key(trellis_dir, hook_input)
@@ -1222,7 +1762,15 @@ Trellis compact SessionStart context. Use it to orient the session; load details
         output.write(f"<migration-warning>\n{legacy_warning}\n</migration-warning>\n\n")
 
     output.write("<current-state>\n")
-    output.write(_build_compact_current_state(trellis_dir, hook_input, spec_index_paths))
+    output.write(
+        _build_compact_current_state(
+            trellis_dir,
+            hook_input,
+            spec_index_paths,
+            code_root=code_root,
+            has_local_trellis_path=has_local_trellis_path,
+        )
+    )
     output.write("\n</current-state>\n\n")
 
     platform = _detect_platform(hook_input)
@@ -1262,7 +1810,12 @@ Trellis compact SessionStart context. Use it to orient the session; load details
     output.write("</guidelines>\n\n")
 
     # Check task status and inject structured tag
-    task_status = _get_task_status(trellis_dir, hook_input, capabilities=capabilities)
+    task_status = _get_task_status(
+        trellis_dir,
+        hook_input,
+        capabilities=capabilities,
+        code_root=code_root,
+    )
     output.write(f"<task-status>\n{task_status}\n</task-status>\n\n")
 
     output.write("""<ready>
@@ -1270,6 +1823,8 @@ Context loaded. Follow <task-status>. Load workflow/spec/task details only when 
 </ready>""")
 
     context_text = output.getvalue()
+    if not has_local_trellis_path:
+        context_text = _rewrite_shared_trellis_paths(context_text, project_dir)
 
     # Kiro (CLI trellis agent agentSpawn) adds a hook's stdout directly to the
     # conversation context — no JSON envelope. Emit the bare overview text.

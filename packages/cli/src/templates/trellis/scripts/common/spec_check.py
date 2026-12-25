@@ -42,7 +42,7 @@ from .config import (
 )
 from .git import run_git
 from .log import Colors, colored
-from .paths import DIR_SPEC, DIR_WORKFLOW, get_repo_root
+from .paths import DIR_SPEC, DIR_WORKFLOW, get_repo_root, resolve_roots
 
 SpecSizeStatus = Literal["ok", "soft_oversized", "oversized"]
 TimestampSource = Literal["git", "mtime"]
@@ -788,6 +788,7 @@ def _collect_stale_specs(
     repo_root: Path,
     spec_matched_files: dict[str, list[str]],
     *,
+    code_root: Path | None = None,
     commits_threshold: int,
     days_threshold: int,
     now_ts: int | None = None,
@@ -796,13 +797,20 @@ def _collect_stale_specs(
     if not spec_matched_files:
         return ()
 
+    effective_code_root = code_root if code_root is not None else repo_root
     rc_wt, out_wt, _ = run_git(
-        ["rev-parse", "--is-inside-work-tree"], cwd=repo_root, timeout=3.0
+        ["rev-parse", "--is-inside-work-tree"],
+        cwd=effective_code_root,
+        timeout=3.0,
     )
     if rc_wt != 0 or out_wt.strip().lower() != "true":
         return ()
 
-    rc_head, _, _ = run_git(["rev-parse", "--verify", "HEAD"], cwd=repo_root, timeout=3.0)
+    rc_head, _, _ = run_git(
+        ["rev-parse", "--verify", "HEAD"],
+        cwd=effective_code_root,
+        timeout=3.0,
+    )
     if rc_head != 0:
         return ()
 
@@ -851,7 +859,7 @@ def _collect_stale_specs(
                     "--",
                     *chunk,
                 ],
-                cwd=repo_root,
+                cwd=effective_code_root,
                 timeout=5.0,
             )
             if rc_log != 0 or not out_log.strip():
@@ -979,13 +987,25 @@ def _collect_placeholders(
 def analyze_spec_health(
     repo_root: Path | None = None,
     *,
+    code_root: Path | None = None,
     check_dead_globs: bool = True,
     check_drift: bool = False,
     stale_commits_threshold: int = DEFAULT_STALE_COMMITS_THRESHOLD,
     stale_days_threshold: int = DEFAULT_STALE_DAYS_THRESHOLD,
 ) -> SpecHealthReport:
     """Analyze `.trellis/spec/` health and optional drift signals."""
-    root = repo_root or get_repo_root()
+    if repo_root is None and code_root is None:
+        roots = resolve_roots()
+        root = roots.trellis_root
+        effective_code_root = roots.code_root
+    elif repo_root is None and code_root is not None:
+        roots = resolve_roots(code_root)
+        root = roots.trellis_root
+        effective_code_root = code_root
+    else:
+        assert repo_root is not None
+        root = repo_root
+        effective_code_root = code_root if code_root is not None else repo_root
     workflow_dir = root / DIR_WORKFLOW
     spec_root = workflow_dir / DIR_SPEC
 
@@ -1126,7 +1146,7 @@ def analyze_spec_health(
     dead_globs: list[DeadGlob] = []
     spec_matched_sets: dict[str, set[str]] = {}
     if (check_dead_globs or check_drift) and globs_to_check:
-        repo_files = _list_repo_files(root)
+        repo_files = _list_repo_files(effective_code_root)
         if repo_files:
             compiled_cache: dict[str, re.Pattern[str] | None] = {}
             for source_path, pattern in globs_to_check:
@@ -1153,14 +1173,18 @@ def analyze_spec_health(
         spec_matched_files = {
             spec_path: sorted(files) for spec_path, files in spec_matched_sets.items()
         }
-        top_dirs = _list_top_level_dirs(root)
+        code_root_resolved = effective_code_root.resolve()
+        top_dirs = _list_top_level_dirs(effective_code_root)
         stale_specs = _collect_stale_specs(
             root,
             spec_matched_files,
+            code_root=effective_code_root,
             commits_threshold=stale_commits_threshold,
             days_threshold=stale_days_threshold,
         )
-        dead_code_refs = _collect_dead_code_refs(root_resolved, spec_texts, top_dirs)
+        dead_code_refs = _collect_dead_code_refs(
+            code_root_resolved, spec_texts, top_dirs
+        )
         overlapping_globs = _collect_overlapping_globs(spec_matched_files, index_paths)
         placeholders = _collect_placeholders(spec_texts)
 
@@ -1245,6 +1269,7 @@ def cmd_spec_check(args: argparse.Namespace, /) -> int: ...
 def cmd_spec_check(
     repo_root: Path | None = None,
     *,
+    code_root: Path | None = None,
     as_json: bool = False,
     strict: bool = False,
     check_drift: bool = False,
@@ -1254,24 +1279,36 @@ def cmd_spec_check(
 def cmd_spec_check(
     repo_root: argparse.Namespace | Path | None = None,
     *,
+    code_root: Path | None = None,
     as_json: bool = False,
     strict: bool = False,
     check_drift: bool = False,
 ) -> int:
     """Run deterministic health (and optional drift) checks across `.trellis/spec/`."""
     if isinstance(repo_root, argparse.Namespace):
-        resolved_root = get_repo_root()
+        roots = resolve_roots()
+        resolved_root = roots.trellis_root
+        resolved_code = roots.code_root
         use_json = bool(getattr(repo_root, "json", as_json))
         use_strict = bool(getattr(repo_root, "strict", strict))
         use_drift = bool(getattr(repo_root, "drift", check_drift))
+    elif repo_root is None and code_root is None:
+        roots = resolve_roots()
+        resolved_root = roots.trellis_root
+        resolved_code = roots.code_root
+        use_json = as_json
+        use_strict = strict
+        use_drift = check_drift
     else:
         resolved_root = repo_root or get_repo_root()
+        resolved_code = code_root if code_root is not None else resolved_root
         use_json = as_json
         use_strict = strict
         use_drift = check_drift
 
     report = analyze_spec_health(
         resolved_root,
+        code_root=resolved_code,
         check_dead_globs=True,
         check_drift=use_drift,
     )

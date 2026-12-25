@@ -90,6 +90,10 @@ import {
   printShadowedLegacySkillsSummary,
   type ShadowedLegacySkillClassified,
 } from "./update-legacy-skills.js";
+import {
+  installWorktreeBootstrapHook,
+  syncLinkedWorktreeCustomizations,
+} from "../utils/worktree-bootstrap.js";
 
 export {
   cleanupEmptyDirs,
@@ -2813,6 +2817,10 @@ export async function update(options: UpdateOptions): Promise<void> {
     if (!options.dryRun && skippedAliases.length > 0) {
       pruneStaleAliasHashes(cwd, skippedAliases);
     }
+    if (!options.dryRun) {
+      installWorktreeBootstrapHook(cwd);
+      syncLinkedWorktreeCustomizations(cwd);
+    }
 
     if (isSameVersion) {
       console.log(chalk.green("✓ Already up to date!"));
@@ -3125,6 +3133,10 @@ export async function update(options: UpdateOptions): Promise<void> {
   }
   if (skippedAliases.length > 0) {
     pruneStaleAliasHashes(cwd, skippedAliases);
+  }
+  if (!options.dryRun) {
+    installWorktreeBootstrapHook(cwd);
+    syncLinkedWorktreeCustomizations(cwd);
   }
 
   // Prune older update backups once the update has succeeded cleanly.

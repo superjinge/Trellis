@@ -1188,4 +1188,679 @@ describe("Antigravity 2.0 & CLI integration", () => {
       "(in_progress)",
     );
   });
+
+  it("injects compact task pointers & guards on PreToolUse(swarm) and supports Workspace: share|branch on invoke_subagent", async () => {
+    await configurePlatform("antigravity", tmpDir);
+    const repoRoot = path.resolve(__dirname, "../../../..");
+    fs.cpSync(
+      path.join(repoRoot, "packages/cli/src/templates/trellis"),
+      path.join(tmpDir, ".trellis"),
+      { recursive: true },
+    );
+
+    // Verify .agents/hooks.json wires ^swarm$ matcher under trellis-subagent-context
+    const hooksJson = JSON.parse(
+      fs.readFileSync(path.join(tmpDir, ".agents", "hooks.json"), "utf-8"),
+    ) as {
+      "trellis-subagent-context"?: {
+        PreToolUse?: { matcher?: string; hooks?: { command?: string }[] }[];
+      };
+    };
+    const preMatchers = (
+      hooksJson["trellis-subagent-context"]?.PreToolUse ?? []
+    ).map((entry) => entry.matcher);
+    expect(preMatchers).toContain("^invoke_subagent$");
+    expect(preMatchers).toContain("^swarm$");
+
+    const subHook = path.join(
+      tmpDir,
+      ".agents",
+      "hooks",
+      "inject-subagent-context.py",
+    );
+    const coordConvId = "coord-swarm-test";
+    const sessionsDir = path.join(tmpDir, ".trellis", ".runtime", "sessions");
+    fs.mkdirSync(sessionsDir, { recursive: true });
+
+    const runSubHook = (
+      toolName: string,
+      args: Record<string, unknown>,
+      convId = coordConvId,
+    ): { decision?: string; overwrite?: Record<string, string> } =>
+      JSON.parse(
+        execFileSync(PYTHON_CMD, [subHook], {
+          cwd: path.join(tmpDir, ".agents"),
+          input: JSON.stringify({
+            conversationId: convId,
+            workspacePaths: [tmpDir],
+            cwd: tmpDir,
+            hookEventName: "PreToolUse",
+            toolCall: {
+              id: "tc-swarm",
+              name: toolName,
+              args,
+            },
+          }),
+          encoding: "utf-8",
+        }),
+      ) as { decision?: string; overwrite?: Record<string, string> };
+
+    // 1. Task-free swarm: injects worker guard only (no task context, never tells worker to stop)
+    const taskFreeBrief = "Investigate repository architecture";
+    const taskFreeOut = runSubHook("swarm", {
+      action: "add",
+      name: "scout",
+      brief: taskFreeBrief,
+    });
+    expect(taskFreeOut.decision).toBe("allow");
+    const taskFreeRewritten = taskFreeOut.overwrite?.brief ?? "";
+    expect(taskFreeRewritten).toContain("<!-- trellis-swarm-injected -->");
+    expect(taskFreeRewritten).toContain("<trellis-swarm-worker-guard>");
+    expect(taskFreeRewritten).not.toContain("<trellis-swarm-context>");
+    expect(taskFreeRewritten.toLowerCase()).not.toContain("stop immediately");
+
+    // 2. Active task setup with distinct implement.jsonl vs check.jsonl entries
+    const taskRel = ".trellis/tasks/12-25-swarm-feature";
+    const taskDir = path.join(tmpDir, taskRel);
+    fs.mkdirSync(taskDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(taskDir, "task.json"),
+      JSON.stringify({
+        id: "12-25-swarm-feature",
+        title: "Swarm Feature",
+        status: "in_progress",
+      }),
+    );
+    fs.writeFileSync(path.join(taskDir, "prd.md"), "# Swarm PRD\nShip swarm.\n");
+    fs.mkdirSync(path.join(tmpDir, ".trellis", "spec", "cli"), {
+      recursive: true,
+    });
+    fs.writeFileSync(
+      path.join(tmpDir, ".trellis", "spec", "cli", "impl-spec.md"),
+      "# Impl Spec\n",
+    );
+    fs.writeFileSync(
+      path.join(tmpDir, ".trellis", "spec", "cli", "check-spec.md"),
+      "# Check Spec\n",
+    );
+    fs.mkdirSync(path.join(tmpDir, "src"), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, "src", "feature.ts"), "export {};\n");
+    fs.writeFileSync(
+      path.join(taskDir, "implement.jsonl"),
+      [
+        JSON.stringify({
+          file: ".trellis/spec/cli/impl-spec.md",
+          reason: "implementation rules",
+        }),
+        JSON.stringify({ file: "src/feature.ts", reason: "target module" }),
+      ].join("\n") + "\n",
+    );
+    fs.writeFileSync(
+      path.join(taskDir, "check.jsonl"),
+      JSON.stringify({
+        file: ".trellis/spec/cli/check-spec.md",
+        reason: "verification checklist",
+      }) + "\n",
+    );
+    fs.writeFileSync(
+      path.join(sessionsDir, `antigravity_${coordConvId}.json`),
+      JSON.stringify({ current_task: taskRel }),
+    );
+
+    // 3. Single worker: <= 1.3 KB appended overhead, uses implement.jsonl
+    const origSingleBrief = "Implement feature.ts slice cleanly.";
+    const singleOut = runSubHook("swarm", {
+      action: "add",
+      name: "feature-author",
+      brief: origSingleBrief,
+    });
+    expect(singleOut.decision).toBe("allow");
+    const singleBrief = singleOut.overwrite?.brief ?? "";
+    const singleOverhead =
+      Buffer.byteLength(singleBrief, "utf-8") -
+      Buffer.byteLength(origSingleBrief, "utf-8");
+    expect(singleOverhead).toBeGreaterThan(0);
+    expect(singleOverhead).toBeLessThanOrEqual(1300);
+    expect(singleBrief).toContain("impl-spec.md");
+    expect(singleBrief).toContain("src/feature.ts");
+    expect(singleBrief).not.toContain("check-spec.md");
+
+    // Idempotency: already-injected brief is a no-op
+    expect(
+      runSubHook("swarm", {
+        action: "add",
+        name: "feature-author",
+        brief: singleBrief,
+      }),
+    ).toEqual({ decision: "ask" });
+
+    // 4. Sharded tasks: <= 500 B appended overhead
+    const origShardBrief = "Process assigned module shard.";
+    const shardOut = runSubHook("swarm", {
+      action: "add",
+      name: "shard",
+      tasks: ["mod-a.ts", "mod-b.ts", "mod-c.ts"],
+      brief: origShardBrief,
+    });
+    expect(shardOut.decision).toBe("allow");
+    const shardBrief = shardOut.overwrite?.brief ?? "";
+    const shardOverhead =
+      Buffer.byteLength(shardBrief, "utf-8") -
+      Buffer.byteLength(origShardBrief, "utf-8");
+    expect(shardOverhead).toBeGreaterThan(0);
+    expect(shardOverhead).toBeLessThanOrEqual(500);
+
+    // 5. Verifier role selects check.jsonl
+    const verifierOut = runSubHook("swarm", {
+      action: "add",
+      name: "verifier",
+      brief: "Audit implementation against specs.",
+    });
+    expect(verifierOut.decision).toBe("allow");
+    const verifierBrief = verifierOut.overwrite?.brief ?? "";
+    expect(verifierBrief).toContain("check-spec.md");
+    expect(verifierBrief).not.toContain("impl-spec.md");
+
+    // 6. monitor/narrator and non-add actions are no-ops
+    expect(
+      runSubHook("swarm", {
+        action: "add",
+        name: "monitor",
+        brief: "Watch board health",
+      }),
+    ).toEqual({ decision: "ask" });
+    expect(
+      runSubHook("swarm", {
+        action: "add",
+        name: "narrator-1",
+        brief: "Summarize progress",
+      }),
+    ).toEqual({ decision: "ask" });
+    expect(runSubHook("swarm", { action: "status" })).toEqual({
+      decision: "ask",
+    });
+
+    // 7. invoke_subagent with Workspace: "share" emits Isolated Workspace Mode & absolute .trellis paths
+    const isolatedSubOut = runSubHook("invoke_subagent", {
+      TypeName: "trellis-implement",
+      Role: "Isolated Implementer",
+      Workspace: "share",
+      Prompt: "Implement in isolated share workspace",
+    });
+    expect(isolatedSubOut.decision).toBe("allow");
+    const isolatedPrompt = isolatedSubOut.overwrite?.Prompt ?? "";
+    expect(isolatedPrompt).toContain("Isolated Workspace Mode");
+    expect(isolatedPrompt).toContain(
+      `${fs.realpathSync(tmpDir)}/.trellis/tasks/12-25-swarm-feature`,
+    );
+  });
+
+  it("suppresses SessionStart & PreInvocation on turn-1 AGY swarm children (including fork:coordinator & multi-hop helpers) and enforces shell guards + branch task bridging", async () => {
+    const mainDir = path.join(tmpDir, "main-repo");
+    fs.mkdirSync(mainDir, { recursive: true });
+    await configurePlatform("antigravity", mainDir);
+    const repoRoot = path.resolve(__dirname, "../../../..");
+    fs.cpSync(
+      path.join(repoRoot, "packages/cli/src/templates/trellis"),
+      path.join(mainDir, ".trellis"),
+      { recursive: true },
+    );
+    fs.writeFileSync(
+      path.join(mainDir, ".trellis", ".developer"),
+      "name=tester\n",
+    );
+
+    const git = (args: string[], cwd = mainDir): string =>
+      execFileSync("git", args, { cwd, encoding: "utf-8" });
+    git(["init", "-q", "-b", "main"]);
+    git(["config", "user.email", "test@example.com"]);
+    git(["config", "user.name", "Tester"]);
+    fs.writeFileSync(path.join(mainDir, ".gitignore"), ".trellis/\n.agents/\n");
+    fs.writeFileSync(path.join(mainDir, "app.ts"), "export const v = 1;\n");
+    git(["add", ".gitignore", "app.ts"]);
+    git(["commit", "-q", "-m", "initial commit"]);
+
+    const realMainDir = fs.realpathSync(mainDir);
+    const hooksDir = path.join(realMainDir, ".agents", "hooks");
+    const sessionStartHook = path.join(hooksDir, "session-start.py");
+    const workflowStateHook = path.join(hooksDir, "inject-workflow-state.py");
+    const shellHook = path.join(hooksDir, "inject-shell-session-context.py");
+    const subHook = path.join(hooksDir, "inject-subagent-context.py");
+    const taskPy = path.join(realMainDir, ".trellis", "scripts", "task.py");
+
+    // Bind active task to coordinator session
+    const coordId = "coord-root-001";
+    const workerInheritId = "worker-inherit-002";
+    const workerForkedId = "worker-forked-003";
+    const helperMultiHopId = "helper-hop2-004";
+    const workerBranchId = "worker-branch-005";
+
+    const taskRel = ".trellis/tasks/12-25-branch-bridge";
+    const taskDir = path.join(realMainDir, taskRel);
+    fs.mkdirSync(taskDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(taskDir, "task.json"),
+      JSON.stringify({
+        id: "12-25-branch-bridge",
+        name: "12-25-branch-bridge",
+        title: "Branch Bridge Task",
+        status: "in_progress",
+      }),
+    );
+    fs.writeFileSync(path.join(taskDir, "prd.md"), "# PRD\n");
+    fs.writeFileSync(
+      path.join(taskDir, "implement.jsonl"),
+      JSON.stringify({ file: ".trellis/workflow.md", reason: "wf" }) + "\n",
+    );
+    const sessionsDir = path.join(
+      realMainDir,
+      ".trellis",
+      ".runtime",
+      "sessions",
+    );
+    fs.mkdirSync(sessionsDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(sessionsDir, `antigravity_${coordId}.json`),
+      JSON.stringify({ current_task: taskRel }),
+    );
+
+    // Construct fake Antigravity <appDataDir>/{brain,worktrees}
+    const appDataDir = path.join(tmpDir, ".gemini", "antigravity");
+    const brainRoot = path.join(appDataDir, "brain");
+    const worktreesRoot = path.join(appDataDir, "worktrees");
+    fs.mkdirSync(brainRoot, { recursive: true });
+    fs.mkdirSync(worktreesRoot, { recursive: true });
+
+    // Isolated "branch" clone inside <appDataDir>/worktrees/ (no .trellis or .agents in clone!)
+    const branchCloneDir = path.join(worktreesRoot, "wt-branch-clone");
+    git(["clone", "-q", realMainDir, branchCloneDir], tmpDir);
+    const realBranchCloneDir = fs.realpathSync(branchCloneDir);
+    expect(fs.existsSync(path.join(realBranchCloneDir, ".trellis"))).toBe(
+      false,
+    );
+
+    const makeBrain = (convId: string, transcriptLines: string[]): string => {
+      const convDir = path.join(brainRoot, convId);
+      const logsDir = path.join(convDir, ".system_generated", "logs");
+      fs.mkdirSync(logsDir, { recursive: true });
+      const tp = path.join(logsDir, "transcript.jsonl");
+      fs.writeFileSync(tp, transcriptLines.join("\n") + "\n", "utf-8");
+      return tp;
+    };
+
+    const writeChildLink = (
+      parentId: string,
+      childId: string,
+      typeName: string,
+      role: string,
+      workspaceUris: string[],
+    ): void => {
+      const parentSubs = path.join(
+        brainRoot,
+        parentId,
+        ".system_generated",
+        "subagents",
+      );
+      fs.mkdirSync(parentSubs, { recursive: true });
+      fs.writeFileSync(
+        path.join(parentSubs, `${childId}.json`),
+        JSON.stringify({
+          conversationId: childId,
+          subagentDescriptor: { typeName, role },
+          state: "SUBAGENT_STATE_ALIVE",
+          workspaceUris,
+        }),
+      );
+      const undelivered = path.join(
+        brainRoot,
+        childId,
+        ".system_generated",
+        "messages",
+        "undelivered",
+      );
+      fs.mkdirSync(undelivered, { recursive: true });
+      fs.writeFileSync(
+        path.join(undelivered, "msg-0.json"),
+        JSON.stringify({
+          id: "msg-0",
+          recipient: childId,
+          sender: parentId,
+          content: `You have just started. Your assignment (recorded on the board as #1 for @${childId}): work`,
+          sourceMetadata: {
+            conversationId: parentId,
+            rootConversationId: coordId,
+          },
+        }),
+      );
+    };
+
+    makeBrain(coordId, [
+      JSON.stringify({ step_index: 0, type: "USER_INPUT", content: "/swarm go" }),
+    ]);
+    const inheritTp = makeBrain(workerInheritId, []);
+    // fork: "coordinator" copies coordinator's USER_INPUT history into child's transcript!
+    const forkedTp = makeBrain(workerForkedId, [
+      JSON.stringify({ step_index: 0, type: "USER_INPUT", content: "/swarm go" }),
+    ]);
+    const helperTp = makeBrain(helperMultiHopId, []);
+    const branchTp = makeBrain(workerBranchId, []);
+
+    const mainUri = `file://${realMainDir}`;
+    const branchUri = `file://${realBranchCloneDir}`;
+    writeChildLink(
+      coordId,
+      workerInheritId,
+      "worker",
+      "Swarm Worker (inherit-author)",
+      [mainUri],
+    );
+    writeChildLink(
+      coordId,
+      workerForkedId,
+      "worker",
+      "Swarm Worker (forked-author)",
+      [mainUri],
+    );
+    writeChildLink(
+      workerInheritId,
+      helperMultiHopId,
+      "worker",
+      "Swarm Worker (sub-helper)",
+      [mainUri],
+    );
+    writeChildLink(
+      coordId,
+      workerBranchId,
+      "worker",
+      "Swarm Worker (branch-author)",
+      [branchUri],
+    );
+
+    const swarmMetaDir = path.join(
+      brainRoot,
+      coordId,
+      ".system_generated",
+      "swarm",
+    );
+    fs.mkdirSync(swarmMetaDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(swarmMetaDir, "members.json"),
+      JSON.stringify({
+        title: "Test Swarm",
+        members: {
+          "inherit-author": {
+            conversation_id: workerInheritId,
+            role: "worker",
+            workspace_mode: "inherit",
+            workspace: realMainDir,
+          },
+          "forked-author": {
+            conversation_id: workerForkedId,
+            role: "worker",
+            workspace_mode: "inherit",
+            workspace: realMainDir,
+          },
+          "branch-author": {
+            conversation_id: workerBranchId,
+            role: "worker",
+            workspace_mode: "branch",
+            workspace: realBranchCloneDir,
+          },
+        },
+      }),
+    );
+
+    // 1. SessionStart & PreInvocation are suppressed ({}) for turn-1 worker, fork:coordinator worker, and multi-hop helper
+    for (const [cid, tp] of [
+      [workerInheritId, inheritTp],
+      [workerForkedId, forkedTp],
+      [helperMultiHopId, helperTp],
+    ] as const) {
+      const artifactDir = path.join(brainRoot, cid);
+      const ssRes = JSON.parse(
+        execFileSync(PYTHON_CMD, [sessionStartHook], {
+          cwd: path.join(realMainDir, ".agents"),
+          input: JSON.stringify({
+            conversationId: cid,
+            artifactDirectoryPath: artifactDir,
+            transcriptPath: tp,
+            workspacePaths: [realMainDir],
+            cwd: realMainDir,
+            hookEventName: "SessionStart",
+          }),
+          encoding: "utf-8",
+        }),
+      ) as Record<string, unknown>;
+      expect(ssRes).toEqual({});
+
+      const piRes = JSON.parse(
+        execFileSync(PYTHON_CMD, [workflowStateHook], {
+          cwd: path.join(realMainDir, ".agents"),
+          input: JSON.stringify({
+            conversationId: cid,
+            artifactDirectoryPath: artifactDir,
+            transcriptPath: tp,
+            workspacePaths: [realMainDir],
+            cwd: realMainDir,
+            hookEventName: "PreInvocation",
+            lastUserInput: "assigned work",
+          }),
+          encoding: "utf-8",
+        }),
+      ) as Record<string, unknown>;
+      expect(piRes).toEqual({});
+    }
+
+    // Multi-hop helper spawning from workerInheritId resolves coordinator's active task via root_conv_id
+    const workerSpawnOut = JSON.parse(
+      execFileSync(PYTHON_CMD, [subHook], {
+        cwd: path.join(realMainDir, ".agents"),
+        input: JSON.stringify({
+          conversationId: workerInheritId,
+          artifactDirectoryPath: path.join(brainRoot, workerInheritId),
+          transcriptPath: inheritTp,
+          workspacePaths: [realMainDir],
+          cwd: realMainDir,
+          hookEventName: "PreToolUse",
+          toolCall: {
+            id: "tc-hop",
+            name: "swarm",
+            args: {
+              action: "add",
+              name: "sub-helper",
+              brief: "Help with sub-slice",
+            },
+          },
+        }),
+        encoding: "utf-8",
+      }),
+    ) as { decision?: string; overwrite?: { brief?: string } };
+    expect(workerSpawnOut.decision).toBe("allow");
+    expect(workerSpawnOut.overwrite?.brief).toContain("12-25-branch-bridge");
+
+    // 2. Shell guards for inherit vs isolated branch worker
+    const runChildShell = (
+      cid: string,
+      tp: string,
+      cwdPath: string,
+      commandLine: string,
+    ): { decision?: string; reason?: string } =>
+      JSON.parse(
+        execFileSync(PYTHON_CMD, [shellHook], {
+          cwd: cwdPath,
+          input: JSON.stringify({
+            conversationId: cid,
+            artifactDirectoryPath: path.join(brainRoot, cid),
+            transcriptPath: tp,
+            workspacePaths: [cwdPath],
+            cwd: cwdPath,
+            hookEventName: "PreToolUse",
+            toolCall: {
+              id: "tc-sh",
+              name: "run_command",
+              args: { CommandLine: commandLine },
+            },
+          }),
+          encoding: "utf-8",
+        }),
+      ) as { decision?: string; reason?: string };
+
+    // Multi-line git commit/push/merge (plus comment, compound keyword, subshell -c, and python -c bypasses) denied in inherit worker
+    for (const bypassCmd of [
+      'echo "checking"\ngit commit -m "sneaky"',
+      "git status &&\ngit push origin main",
+      "git merge feature",
+      "echo hello # comment\ngit push origin main",
+      'echo foo#bar\ngit commit -m "midword-hash"',
+      "{ git push origin main; }",
+      'if true; then git commit -m "if-block"; fi',
+      "! git push origin main",
+      'bash -lc "git push origin main"',
+      `sh -c "python3 ${taskPy} start ${taskRel}"`,
+      `python3 -c "import os; os.system('python3 ${taskPy} start ${taskRel}')"`,
+    ]) {
+      expect(
+        runChildShell(workerInheritId, inheritTp, realMainDir, bypassCmd)
+          .decision,
+      ).toBe("deny");
+    }
+
+    // In isolated branch workspace (<appDataDir>/worktrees/wt-branch-clone):
+    // local git commit is allowed, while cd /abs/main && git commit, git push, and git merge are denied!
+    expect(
+      runChildShell(
+        workerBranchId,
+        branchTp,
+        realBranchCloneDir,
+        'git add . && git commit -m "isolated local commit"',
+      ),
+    ).toEqual({ decision: "ask" });
+    expect(
+      runChildShell(
+        workerBranchId,
+        branchTp,
+        realBranchCloneDir,
+        `cd ${realMainDir} && git commit -m "escape to main"`,
+      ).decision,
+    ).toBe("deny");
+    expect(
+      runChildShell(
+        workerBranchId,
+        branchTp,
+        realBranchCloneDir,
+        `git -C ${realMainDir} commit -m "escape via -C"`,
+      ).decision,
+    ).toBe("deny");
+    expect(
+      runChildShell(
+        workerBranchId,
+        branchTp,
+        realBranchCloneDir,
+        "git push origin HEAD",
+      ).decision,
+    ).toBe("deny");
+    expect(
+      runChildShell(
+        workerBranchId,
+        branchTp,
+        realBranchCloneDir,
+        "git merge main",
+      ).decision,
+    ).toBe("deny");
+
+    // Mutating task.py subcommands & add_session.py are denied for child workers
+    for (const badCmd of [
+      `python3 ${taskPy} create "Bad"`,
+      `python3 ${taskPy} start ${taskRel}`,
+      `python3 ${taskPy} finish`,
+      `python3 ${taskPy} archive 12-25-branch-bridge`,
+      `python3 ${taskPy} set-worktree ${taskRel} ${realBranchCloneDir}`,
+      `python3 ${path.join(realMainDir, ".trellis/scripts/add_session.py")} --title "Bad"`,
+    ]) {
+      expect(
+        runChildShell(workerBranchId, branchTp, realBranchCloneDir, badCmd)
+          .decision,
+      ).toBe("deny");
+    }
+
+    // Read-only `task.py current` is allowed AND bridges to coordinator's active task inside the isolated branch clone!
+    const currentCmd = `${PYTHON_CMD} ${taskPy} current`;
+    expect(
+      runChildShell(workerBranchId, branchTp, realBranchCloneDir, currentCmd),
+    ).toEqual({ decision: "ask" });
+
+    const strippedEnvKeys = new Set([
+      "TRELLIS_CONTEXT_ID",
+      "CLAUDE_CODE_SESSION_ID",
+      "CODEX_THREAD_ID",
+      "CURSOR_CONVERSATION_ID",
+      "CURSOR_CONVERSATIONID",
+      "DSH_SESSION_ID",
+      "SNOW_SESSION_ID",
+    ]);
+    const cleanEnv: NodeJS.ProcessEnv = Object.fromEntries(
+      Object.entries(process.env).filter(([k]) => !strippedEnvKeys.has(k)),
+    );
+    const currentStdout = execFileSync(PYTHON_CMD, [taskPy, "current"], {
+      cwd: realBranchCloneDir,
+      env: cleanEnv,
+      encoding: "utf-8",
+    });
+    expect(currentStdout.trim()).toContain("12-25-branch-bridge");
+  });
+
+  it("defers global ~/.gemini/config/hooks/session-start.py when workspace .agents/hooks.json is active and fires when absent", async () => {
+    const workspaceDir = path.join(tmpDir, "ws");
+    fs.mkdirSync(workspaceDir, { recursive: true });
+    await configurePlatform("antigravity", workspaceDir);
+    const repoRoot = path.resolve(__dirname, "../../../..");
+    fs.cpSync(
+      path.join(repoRoot, "packages/cli/src/templates/trellis"),
+      path.join(workspaceDir, ".trellis"),
+      { recursive: true },
+    );
+
+    const globalHookPath = path.join(
+      tmpDir,
+      "fake-home",
+      ".gemini",
+      "config",
+      "hooks",
+      "session-start.py",
+    );
+    fs.mkdirSync(path.dirname(globalHookPath), { recursive: true });
+    fs.copyFileSync(
+      path.join(workspaceDir, ".agents", "hooks", "session-start.py"),
+      globalHookPath,
+    );
+
+    const payload = JSON.stringify({
+      conversationId: "global-defer-conv",
+      workspacePaths: [workspaceDir],
+      cwd: workspaceDir,
+      hookEventName: "SessionStart",
+    });
+
+    // 1. Workspace .agents/hooks.json exists and enables trellis-session-start -> global hook defers ({})
+    const deferredOut = execFileSync(PYTHON_CMD, [globalHookPath], {
+      cwd: workspaceDir,
+      input: payload,
+      encoding: "utf-8",
+    });
+    expect(JSON.parse(deferredOut)).toEqual({});
+
+    // 2. Remove workspace .agents/hooks.json -> global hook fires normally
+    fs.unlinkSync(path.join(workspaceDir, ".agents", "hooks.json"));
+    const firedOut = execFileSync(PYTHON_CMD, [globalHookPath], {
+      cwd: workspaceDir,
+      input: payload,
+      encoding: "utf-8",
+    });
+    const firedJson = JSON.parse(firedOut) as {
+      injectSteps?: { systemMessage: { systemMessage: string } }[];
+    };
+    expect(firedJson.injectSteps?.[0]?.systemMessage.systemMessage).toContain(
+      "<session-context>",
+    );
+  });
 });

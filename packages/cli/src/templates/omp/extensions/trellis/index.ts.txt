@@ -5,18 +5,97 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 
 // ---------------------------------------------------------------------------
-// Project root detection
+// Project root detection (dual-root: codeRoot vs trellisRoot)
 // ---------------------------------------------------------------------------
 
-function findProjectRoot(startDir: string): string | null {
-   let current = startDir;
+interface TrellisRoots {
+   codeRoot: string;
+   trellisRoot: string;
+}
+
+const _ompMainWorktreeCache = new Map<string, string | null>();
+
+function isGitFile(dir: string): boolean {
+   try {
+      return lstatSync(join(dir, ".git")).isFile();
+   } catch {
+      return false;
+   }
+}
+
+function isUsableTrellisDir(dir: string): boolean {
+   const marker = join(dir, ".trellis");
+   try {
+      if (!existsSync(marker) || !statSync(marker).isDirectory()) return false;
+      if (isGitFile(dir)) return readdirSync(marker).length > 0;
+      return true;
+   } catch {
+      return false;
+   }
+}
+
+function probeLinkedMainWorktree(dir: string): string | null {
+   const key = resolve(dir);
+   if (_ompMainWorktreeCache.has(key)) return _ompMainWorktreeCache.get(key) ?? null;
+   let resolvedMain: string | null = null;
+   try {
+      const listRes = spawnSync(
+         "git",
+         ["-c", "i18n.logOutputEncoding=UTF-8", "worktree", "list", "--porcelain"],
+         { cwd: key, encoding: "utf-8", timeout: 2000, windowsHide: true },
+      );
+      const topRes = spawnSync(
+         "git",
+         ["-c", "i18n.logOutputEncoding=UTF-8", "rev-parse", "--show-toplevel"],
+         { cwd: key, encoding: "utf-8", timeout: 2000, windowsHide: true },
+      );
+      if (listRes.status === 0 && topRes.status === 0) {
+         const lines = (listRes.stdout ?? "").split(/\r?\n/);
+         if (lines.length > 0 && lines[0]?.startsWith("worktree ")) {
+            let isBare = false;
+            for (let i = 1; i < lines.length; i++) {
+               const line = (lines[i] ?? "").trim();
+               if (!line) break;
+               if (line === "bare") {
+                  isBare = true;
+                  break;
+               }
+            }
+            if (!isBare) {
+               const mainCandidate = realpathSync(lines[0].slice("worktree ".length).trim());
+               const curTop = realpathSync((topRes.stdout ?? "").trim());
+               if (mainCandidate !== curTop) resolvedMain = mainCandidate;
+            }
+         }
+      }
+   } catch {
+      resolvedMain = null;
+   }
+   _ompMainWorktreeCache.set(key, resolvedMain);
+   return resolvedMain;
+}
+
+function findTrellisRoots(startDir: string): TrellisRoots | null {
+   let current = resolve(startDir);
    while (true) {
-      if (existsSync(join(current, ".trellis"))) return current;
+      if (isUsableTrellisDir(current)) {
+         return { codeRoot: current, trellisRoot: current };
+      }
+      if (isGitFile(current)) {
+         const mainRoot = probeLinkedMainWorktree(current);
+         if (mainRoot && isUsableTrellisDir(mainRoot)) {
+            return { codeRoot: current, trellisRoot: mainRoot };
+         }
+      }
       const parent = dirname(current);
       if (parent === current) break;
       current = parent;
    }
    return null;
+}
+
+function findProjectRoot(startDir: string): string | null {
+   return findTrellisRoots(startDir)?.trellisRoot ?? null;
 }
 
 // ---------------------------------------------------------------------------
@@ -123,7 +202,7 @@ function parseChannelTrustSection(content: string): { trustedDirs: string[]; aut
    return { trustedDirs, autoTrustSymlinks };
 }
 
-function resolveTrustedRoots(projectRoot: string): string[] {
+function resolveTrustedRoots(projectRoot: string, codeRoot?: string | null): string[] {
    const configPath = join(projectRoot, ".trellis", "config.yaml");
    let config: { trustedDirs: string[]; autoTrustSymlinks?: boolean } = { trustedDirs: [] };
    if (existsSync(configPath)) {
@@ -135,6 +214,13 @@ function resolveTrustedRoots(projectRoot: string): string[] {
    }
 
    const roots: string[] = [];
+   if (codeRoot && codeRoot !== projectRoot) {
+      try {
+         roots.push(realpathSync(codeRoot));
+      } catch {
+         // ignore
+      }
+   }
    for (const entry of config.trustedDirs) {
       try {
          roots.push(realpathSync(resolve(projectRoot, entry)));
@@ -144,6 +230,14 @@ function resolveTrustedRoots(projectRoot: string): string[] {
    }
 
    if (config.autoTrustSymlinks !== false) {
+      try {
+         const trellisEntry = join(projectRoot, ".trellis");
+         if (lstatSync(trellisEntry).isSymbolicLink()) {
+            roots.push(realpathSync(trellisEntry));
+         }
+      } catch {
+         // ignore
+      }
       for (const entryName of AUTO_TRUST_ENTRIES) {
          const entryPath = join(projectRoot, ".trellis", entryName);
          try {
@@ -163,16 +257,25 @@ function resolveProjectFile(
    projectRoot: string,
    file: string,
    trustedRoots: string[],
+   codeRoot?: string | null,
 ): string | null {
-   try {
-      const rootReal = realpathSync(projectRoot);
-      const targetReal = realpathSync(resolve(projectRoot, file));
-      if (isInsideRoot(rootReal, targetReal)) return targetReal;
-      if (trustedRoots.some((root) => isInsideRoot(root, targetReal))) return targetReal;
-      return null;
-   } catch {
-      return null;
+   const norm = file.replace(/\\/g, "/").replace(/^(?:\.\/)+/, "");
+   const isTrellisEntry = norm === ".trellis" || norm.startsWith(".trellis/");
+   const bases =
+      !isTrellisEntry && codeRoot && codeRoot !== projectRoot
+         ? [codeRoot, projectRoot]
+         : [projectRoot];
+   for (const base of bases) {
+      try {
+         const rootReal = realpathSync(projectRoot);
+         const targetReal = realpathSync(resolve(base, file));
+         if (isInsideRoot(rootReal, targetReal)) return targetReal;
+         if (trustedRoots.some((root) => isInsideRoot(root, targetReal))) return targetReal;
+      } catch {
+         // try next base
+      }
    }
+   return null;
 }
 
 function displayProjectPath(projectRoot: string, filePath: string, taskDir?: string): string {
@@ -283,13 +386,17 @@ function resolveActiveTaskStatus(
 
 const SESSION_CONTEXT_TIMEOUT_MS = 5000;
 
-function buildSessionContext(projectRoot: string, contextKey: string | null): string {
+function buildSessionContext(
+   projectRoot: string,
+   contextKey: string | null,
+   codeRoot?: string | null,
+): string {
    const script = join(projectRoot, ".trellis", "scripts", "get_context.py");
    if (!existsSync(script)) return "";
 
    try {
       const result = spawnSync("python3", [script], {
-         cwd: projectRoot,
+         cwd: codeRoot ?? projectRoot,
          encoding: "utf-8",
          env: contextKey
             ? { ...process.env, TRELLIS_CONTEXT_ID: contextKey }
@@ -319,8 +426,14 @@ function taskContextJsonlNames(agentType?: AgentType): string[] {
    return ["implement.jsonl", "check.jsonl"];
 }
 
-function taskContextInputPaths(projectRoot: string, taskDir: string, agentType?: AgentType): string[] {
-   const trustedRoots = resolveTrustedRoots(projectRoot);
+function taskContextInputPaths(
+   projectRoot: string,
+   taskDir: string,
+   agentType?: AgentType,
+   codeRoot?: string | null,
+): string[] {
+   const trustedRoots = resolveTrustedRoots(projectRoot, codeRoot);
+   const activeCodeRoot = codeRoot ?? projectRoot;
    const paths = new Set<string>([
       join(projectRoot, ".trellis", "config.yaml"),
       join(taskDir, "prd.md"),
@@ -336,9 +449,13 @@ function taskContextInputPaths(projectRoot: string, taskDir: string, agentType?:
          try {
             const row = JSON.parse(line.trim()) as Record<string, unknown>;
             const file = typeof row.file === "string" ? row.file.trim() : "";
-            const candidatePath = file ? resolve(projectRoot, file) : "";
-            if (candidatePath && isInsideRoot(resolve(projectRoot), candidatePath)) paths.add(candidatePath);
-            const targetPath = file ? resolveProjectFile(projectRoot, file, trustedRoots) : null;
+            const candidatePath = file ? resolve(activeCodeRoot, file) : "";
+            if (candidatePath && isInsideRoot(resolve(activeCodeRoot), candidatePath)) paths.add(candidatePath);
+            const targetPath = file
+               ? (activeCodeRoot !== projectRoot
+                  ? resolveProjectFile(projectRoot, file, trustedRoots, activeCodeRoot)
+                  : resolveProjectFile(projectRoot, file, trustedRoots))
+               : null;
             if (targetPath) paths.add(targetPath);
          } catch {
             // Seed rows and malformed lines do not contribute referenced files.
@@ -348,8 +465,13 @@ function taskContextInputPaths(projectRoot: string, taskDir: string, agentType?:
    return [...paths];
 }
 
-function taskContextSignature(projectRoot: string, taskDir: string, agentType?: AgentType): string {
-   return taskContextInputPaths(projectRoot, taskDir, agentType).map((filePath) => {
+function taskContextSignature(
+   projectRoot: string,
+   taskDir: string,
+   agentType?: AgentType,
+   codeRoot?: string | null,
+): string {
+   return taskContextInputPaths(projectRoot, taskDir, agentType, codeRoot).map((filePath) => {
       try {
          const stat = statSync(filePath);
          return `${filePath}:${stat.mtimeMs}:${stat.ctimeMs}:${stat.size}`;
@@ -629,11 +751,16 @@ function readJsonlLines(jsonlPath: string, displayPath: string): { lines: string
    }
 }
 
-function buildTaskContext(projectRoot: string, taskDir: string, agentType?: AgentType): string {
+function buildTaskContext(
+   projectRoot: string,
+   taskDir: string,
+   agentType?: AgentType,
+   codeRoot?: string | null,
+): string {
    const parts: string[] = [];
    // Resolved once per call (not per referenced file) — avoids re-parsing
    // config.yaml for every jsonl row.
-   const trustedRoots = resolveTrustedRoots(projectRoot);
+   const trustedRoots = resolveTrustedRoots(projectRoot, codeRoot);
    const limits = readContextInjectionLimits(projectRoot);
    const prefix = "<task-context>\nContext is bounded by .trellis/config.yaml. Files marked [truncated] or [omitted] remain authoritative on disk; use their required_read path before relying on missing detail.\n\n";
    const suffix = "\n</task-context>";
@@ -691,7 +818,10 @@ function buildTaskContext(projectRoot: string, taskDir: string, agentType?: Agen
             const row = JSON.parse(trimmed) as Record<string, unknown>;
             const file = typeof row.file === "string" ? row.file.trim() : "";
             if (!file) continue;
-            const targetPath = resolveProjectFile(projectRoot, file, trustedRoots);
+            const targetPath =
+               codeRoot && codeRoot !== projectRoot
+                  ? resolveProjectFile(projectRoot, file, trustedRoots, codeRoot)
+                  : resolveProjectFile(projectRoot, file, trustedRoots);
             if (!targetPath) continue;
             if (includedPaths.has(targetPath)) continue;
             includedPaths.add(targetPath);
@@ -818,9 +948,13 @@ class TurnContextCache {
       this.key = null;
    }
 
-   get(projectRoot: string, contextKey: string | null): { workflowMsg: string } {
+   get(
+      projectRoot: string,
+      contextKey: string | null,
+      codeRoot?: string | null,
+   ): { workflowMsg: string } {
       const now = Date.now();
-      const cacheKey = `${projectRoot}:${contextKey ?? ""}`;
+      const cacheKey = `${codeRoot ?? projectRoot}:${projectRoot}:${contextKey ?? ""}`;
       if (
          this.key === cacheKey &&
          now - this.timestamp < TurnContextCache.TTL_MS
@@ -830,7 +964,7 @@ class TurnContextCache {
 
       const { status, taskDir } = resolveActiveTaskStatus(projectRoot, contextKey);
 
-      const workflowPath = resolveWorkflowMdPath(projectRoot, taskDir);
+      const workflowPath = resolveWorkflowMdPath(projectRoot, taskDir, codeRoot);
       let workflowMd = "";
       try { workflowMd = readFileSync(workflowPath, "utf-8"); } catch { }
 
@@ -874,14 +1008,32 @@ function workflowVariantPath(projectRoot: string, workflowId: string): string | 
    }
 }
 
-function readDeveloperWorkflowId(projectRoot: string): string {
+function readDeveloperWorkflowFromFile(devPath: string): string {
    try {
-      const text = readFileSync(join(projectRoot, ".trellis", ".developer"), "utf-8");
+      const text = readFileSync(devPath, "utf-8");
       for (const line of text.split(/\r?\n/)) {
          if (line.startsWith("workflow=")) return line.slice("workflow=".length).trim();
       }
    } catch {
       // No .developer file
+   }
+   return "";
+}
+
+function readDeveloperWorkflowId(projectRoot: string, codeRoot?: string | null): string {
+   if (codeRoot && codeRoot !== projectRoot) {
+      const localWf = readDeveloperWorkflowFromFile(join(codeRoot, ".trellis", ".developer"));
+      if (localWf) return localWf;
+   }
+   const trellisWf = readDeveloperWorkflowFromFile(join(projectRoot, ".trellis", ".developer"));
+   if (trellisWf) return trellisWf;
+   const wtBase = codeRoot ?? projectRoot;
+   if (isGitFile(wtBase)) {
+      const mainRoot = probeLinkedMainWorktree(wtBase);
+      if (mainRoot) {
+         const mainWf = readDeveloperWorkflowFromFile(join(mainRoot, ".trellis", ".developer"));
+         if (mainWf) return mainWf;
+      }
    }
    return "";
 }
@@ -904,7 +1056,11 @@ function readConfigDefaultWorkflowId(projectRoot: string): string {
  *   3. Team `.trellis/config.yaml` `default_workflow`
  *   4. Global `.trellis/workflow.md`
  */
-function resolveWorkflowMdPath(projectRoot: string, taskDir: string | null): string {
+function resolveWorkflowMdPath(
+   projectRoot: string,
+   taskDir: string | null,
+   codeRoot?: string | null,
+): string {
    if (taskDir) {
       let workflowId = "";
       try {
@@ -918,7 +1074,7 @@ function resolveWorkflowMdPath(projectRoot: string, taskDir: string | null): str
          if (pinned) return pinned;
       }
    }
-   const personal = workflowVariantPath(projectRoot, readDeveloperWorkflowId(projectRoot));
+   const personal = workflowVariantPath(projectRoot, readDeveloperWorkflowId(projectRoot, codeRoot));
    if (personal) return personal;
    const team = workflowVariantPath(projectRoot, readConfigDefaultWorkflowId(projectRoot));
    if (team) return team;
@@ -964,6 +1120,7 @@ function detectAgentType(): AgentType {
 
 interface TaskContextCache {
    projectRoot: string;
+   codeRoot: string;
    taskDir: string;
    agentType: AgentType;
    signature: string;
@@ -976,6 +1133,7 @@ interface TaskContextCache {
 
 export default function(pi: ExtensionAPI): void {
    let projectRoot: string | null = null;
+   let codeRoot: string | null = null;
    const turnCache = new TurnContextCache();
    const agentType = detectAgentType();
    const isSubAgent = agentType !== null;
@@ -986,24 +1144,37 @@ export default function(pi: ExtensionAPI): void {
    let lastCompactionTs = 0;
    let lastInjectionTs = 0;
 
+   const syncRoots = (cwd: string): void => {
+      const roots = findTrellisRoots(cwd);
+      projectRoot = roots?.trellisRoot ?? null;
+      codeRoot = roots?.codeRoot ?? null;
+   };
+
    const rememberContextKey = (ctx?: { sessionManager?: { getSessionId?: () => string | undefined; getSessionFile?: () => string | undefined } }): string | null => {
       const key = deriveContextKey(ctx);
       if (!key) return null;
       return key;
    };
 
-   const getTaskContext = (taskDir: string, root: string): string => {
-      const signature = taskContextSignature(root, taskDir, agentType);
-      if (taskContextCache?.projectRoot === root && taskContextCache.taskDir === taskDir && taskContextCache.agentType === agentType && taskContextCache.signature === signature) {
+   const getTaskContext = (taskDir: string, root: string, activeCodeRoot: string | null): string => {
+      const resolvedCode = activeCodeRoot ?? root;
+      const signature = taskContextSignature(root, taskDir, agentType, resolvedCode);
+      if (
+         taskContextCache?.projectRoot === root &&
+         taskContextCache.codeRoot === resolvedCode &&
+         taskContextCache.taskDir === taskDir &&
+         taskContextCache.agentType === agentType &&
+         taskContextCache.signature === signature
+      ) {
          return taskContextCache.content;
       }
-      const content = buildTaskContext(root, taskDir, agentType);
-      taskContextCache = { projectRoot: root, taskDir, agentType, signature, content };
+      const content = buildTaskContext(root, taskDir, agentType, resolvedCode);
+      taskContextCache = { projectRoot: root, codeRoot: resolvedCode, taskDir, agentType, signature, content };
       return content;
    };
 
    pi.on("session_start", async (_event, ctx) => {
-      projectRoot = findProjectRoot(ctx.cwd);
+      syncRoots(ctx.cwd);
       const contextKey = rememberContextKey(ctx);
 
       if (!projectRoot) return;
@@ -1012,7 +1183,7 @@ export default function(pi: ExtensionAPI): void {
          // Sub-agent: inject precise task context once
          const { taskDir } = resolveActiveTaskStatus(projectRoot, contextKey);
          if (taskDir) {
-            const taskContext = getTaskContext(taskDir, projectRoot);
+            const taskContext = getTaskContext(taskDir, projectRoot, codeRoot);
             if (taskContext) {
                await pi.sendMessage({
                   customType: "trellis-task-context",
@@ -1023,7 +1194,7 @@ export default function(pi: ExtensionAPI): void {
          }
       } else {
          // Main session: inject session context (global map) + task context
-         const sessionContext = buildSessionContext(projectRoot, contextKey);
+         const sessionContext = buildSessionContext(projectRoot, contextKey, codeRoot);
          if (sessionContext) {
             await pi.sendMessage({
                customType: "trellis-session-context",
@@ -1034,7 +1205,7 @@ export default function(pi: ExtensionAPI): void {
 
          const { taskDir } = resolveActiveTaskStatus(projectRoot, contextKey);
          if (taskDir) {
-            const taskContext = getTaskContext(taskDir, projectRoot);
+            const taskContext = getTaskContext(taskDir, projectRoot, codeRoot);
             if (taskContext) {
                await pi.sendMessage({
                   customType: "trellis-task-context",
@@ -1054,13 +1225,13 @@ export default function(pi: ExtensionAPI): void {
 
    pi.on("before_agent_start", async (_event, ctx) => {
       if (!projectRoot) {
-         projectRoot = findProjectRoot(ctx.cwd);
+         syncRoots(ctx.cwd);
       }
       if (!projectRoot) return;
       const contextKey = rememberContextKey(ctx);
 
       // Persistent injection: workflow state for this turn
-      const cached = turnCache.get(projectRoot, contextKey);
+      const cached = turnCache.get(projectRoot, contextKey, codeRoot);
       lastInjectionTs = Date.now();
 
       // Skip turn: inject nothing (escape hatch)
@@ -1084,7 +1255,7 @@ export default function(pi: ExtensionAPI): void {
 
       const messages = event.messages as { role?: string; customType?: string; content?: string }[];
       const { taskDir } = resolveActiveTaskStatus(projectRoot, contextKey);
-      const currentTaskContext = taskDir ? getTaskContext(taskDir, projectRoot) : "";
+      const currentTaskContext = taskDir ? getTaskContext(taskDir, projectRoot, codeRoot) : "";
       const taskContextIndexes = messages
          .map((message, index) => message.customType === "trellis-task-context" ? index : -1)
          .filter((index) => index >= 0);
@@ -1109,7 +1280,7 @@ export default function(pi: ExtensionAPI): void {
 
       // Resolve the turn state before the fast path: a skip turn must still
       // run breadcrumb cleanup even when nothing else changed.
-      const cached = turnCache.get(projectRoot, contextKey);
+      const cached = turnCache.get(projectRoot, contextKey, codeRoot);
       const skipping = !cached.workflowMsg;
 
       // Fast path: no task change, no compaction, not skipping — all persisted context is current.
@@ -1165,7 +1336,7 @@ export default function(pi: ExtensionAPI): void {
 
    pi.on("input", async (event, ctx) => {
       if (!projectRoot) {
-         projectRoot = findProjectRoot(ctx.cwd);
+         syncRoots(ctx.cwd);
       }
       // Resolve projectRoot on first input if session_start missed it
       if (!projectRoot) return;
@@ -1178,6 +1349,6 @@ export default function(pi: ExtensionAPI): void {
       // Record the turn's skip decision and pre-warm the cache so
       // before_agent_start and context can use it
       turnCache.beginTurn(skipThisTurn);
-      turnCache.get(projectRoot, contextKey);
+      turnCache.get(projectRoot, contextKey, codeRoot);
    });
 }
