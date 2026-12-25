@@ -41,6 +41,7 @@ import json
 import os
 import re
 import sys
+import time
 import queue
 import threading
 from pathlib import Path
@@ -242,19 +243,85 @@ def _resolve_workflow_md(root: Path, input_data: dict) -> Path:
         return root / ".trellis" / "workflow.md"
 
 
-def load_breadcrumbs(root: Path, input_data: dict) -> dict[str, str]:
+def _workflow_rel_path(root: Path, workflow_path: Path) -> str:
+    try:
+        return workflow_path.resolve().relative_to(root.resolve()).as_posix()
+    except (OSError, ValueError):
+        try:
+            return workflow_path.relative_to(root).as_posix()
+        except ValueError:
+            return ".trellis/workflow.md"
+
+
+def _workflow_id_from_rel(workflow_rel: str) -> str | None:
+    prefix = ".trellis/workflows/"
+    if workflow_rel.startswith(prefix) and workflow_rel.endswith(".md"):
+        candidate = workflow_rel[len(prefix):-len(".md")]
+        if candidate and "/" not in candidate:
+            return candidate
+    return None
+
+
+def _is_antigravity_script_path() -> bool:
+    return any(part in (".agents", ".agent") for part in Path(sys.argv[0]).parts)
+
+
+def _get_workflow_selection_warning(root: Path, task_dir: Path | None) -> str | None:
+    scripts_dir = root / ".trellis" / "scripts"
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    try:
+        from common.workflow_selection import get_workflow_selection_warning  # type: ignore[import-not-found]
+
+        warning = get_workflow_selection_warning(root, task_dir)
+        return warning if isinstance(warning, str) and warning.strip() else None
+    except Exception:
+        return None
+
+
+def _get_workflow_health_error(root: Path, workflow_path: Path) -> str | None:
+    scripts_dir = root / ".trellis" / "scripts"
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    try:
+        from common.workflow_check import get_cached_workflow_health  # type: ignore[import-not-found]
+
+        health = get_cached_workflow_health(root, workflow_path)
+        if not isinstance(health, dict) or health.get("ok", True):
+            return None
+        errors = health.get("errors")
+        if not isinstance(errors, list) or not errors:
+            return None
+        parts: list[str] = []
+        for err in errors[:3]:
+            if isinstance(err, dict):
+                code = str(err.get("code") or "ERR")
+                msg = str(err.get("message") or "").strip()
+                parts.append(f"{code}: {msg}" if msg else code)
+        extra = f" (+{len(errors) - 3} more)" if len(errors) > 3 else ""
+        return "; ".join(parts) + extra if parts else None
+    except (ImportError, AttributeError):
+        return None
+    except Exception:
+        return None
+
+
+def load_breadcrumbs(
+    root: Path, input_data: dict, workflow: Path | None = None
+) -> dict[str, str]:
     """Parse the resolved workflow file for [workflow-state:STATUS] blocks.
 
     Returns {status: body_text}. The workflow file is the single source of
     truth — there are no fallback dicts in this script. Missing tags
-    (or a missing/unreadable workflow file) fall back to a generic line
-    in build_breadcrumb so users see the broken state and fix
-    workflow.md, rather than the hook silently masking the issue.
+    (or a missing/unreadable workflow file) emit a loud contract diagnostic
+    in build_breadcrumb so users see the broken state and fix the active
+    workflow file, rather than the hook silently masking the issue.
     The active task's per-task workflow selection (task.json `workflow`
     field) is honored via _resolve_workflow_md; without a selection this
     reads the global .trellis/workflow.md exactly as before.
     """
-    workflow = _resolve_workflow_md(root, input_data)
+    if workflow is None:
+        workflow = _resolve_workflow_md(root, input_data)
     if not workflow.is_file():
         return {}
     try:
@@ -401,12 +468,15 @@ def build_breadcrumb(
     templates: dict[str, str],
     source: str | None = None,
     breadcrumb_key: str | None = None,
+    workflow_rel: str = ".trellis/workflow.md",
+    alerts: list[str] | None = None,
 ) -> str:
     """Build the <workflow-state>...</workflow-state> block.
 
-    - Known status (tag present in workflow.md) → detailed template body
-    - Unknown status (no tag, or workflow.md missing) → generic
-      "Refer to workflow.md for current step." line
+    - Known status (tag present in active workflow) → detailed template body
+    - Unknown status (no tag, or workflow file missing) → loud contract
+      diagnostic naming the active workflow path, missing status, and
+      `task.py workflow-check` command (plus generic fallback pointer)
     - `no_task` pseudo-status (task_id is None) → header omits task info
     """
     lookup_key = breadcrumb_key or status
@@ -414,9 +484,30 @@ def build_breadcrumb(
     if body is None and lookup_key != status:
         body = templates.get(status)
     if body is None:
-        body = "Refer to workflow.md for current step."
+        if status == "stale" or status.startswith("stale_"):
+            body = (
+                "Active task pointer is stale (task directory no longer exists). "
+                "Run `python3 ./.trellis/scripts/task.py finish` to clear the stale "
+                "session pointer before starting or creating a task."
+            )
+        else:
+            workflow_id = _workflow_id_from_rel(workflow_rel)
+            check_cmd = (
+                f"python3 ./.trellis/scripts/task.py workflow-check {workflow_id}"
+                if workflow_id
+                else "python3 ./.trellis/scripts/task.py workflow-check"
+            )
+            body = (
+                f"[WORKFLOW CONTRACT BROKEN] {workflow_rel} is missing "
+                f"[workflow-state:{lookup_key}] (or mismatched closing tag). "
+                f"Run: {check_cmd}\n"
+                "Refer to workflow.md for current step."
+            )
     header = f"Status: {status}" if task_id is None else f"Task: {task_id} ({status})"
-    return f"<workflow-state>\n{header}\n{body}\n</workflow-state>"
+    lines = list(alerts or [])
+    lines.append(header)
+    lines.append(body)
+    return "<workflow-state>\n" + "\n".join(lines) + "\n</workflow-state>"
 
 
 # ---------------------------------------------------------------------------
@@ -545,8 +636,10 @@ def _should_skip_antigravity_repeat(
     last_input_str = (
         last_input if isinstance(last_input, str) and last_input.strip() else None
     )
-    if user_turn_step is None and last_input_str is None:
-        return False
+    # Sub-agents / swarm workers have neither USER_INPUT in transcriptPath nor
+    # lastUserInput. Do NOT return False here — deduplicate on
+    # (conv_id, breadcrumbHash) so a tool loop injects at most once per
+    # distinct workflow state instead of firing on every single tool call.
 
     sig_payload = json.dumps(
         {
@@ -581,11 +674,45 @@ def _should_skip_antigravity_repeat(
             tmp_path.unlink()
         except OSError:
             pass  # Best-effort cleanup of temp dedup marker.
+
+    # Opportunistically prune expired agy-preinvocation-*.json markers (>7 days)
+    # in a bounded small batch so `.trellis/.runtime/` never grows unboundedly.
+    _prune_stale_antigravity_markers(marker_path.parent, exclude=marker_path.name)
     return False
+
+
+_AGY_MARKER_TTL_SECONDS = 7 * 24 * 60 * 60
+_AGY_MARKER_PRUNE_BATCH = 50
+
+
+def _prune_stale_antigravity_markers(
+    runtime_dir: Path,
+    *,
+    exclude: str | None = None,
+    ttl_seconds: int = _AGY_MARKER_TTL_SECONDS,
+) -> None:
+    try:
+        cutoff = time.time() - ttl_seconds
+        checked = 0
+        for candidate in runtime_dir.glob("agy-preinvocation-*.json"):
+            if checked >= _AGY_MARKER_PRUNE_BATCH:
+                break
+            if exclude and candidate.name == exclude:
+                continue
+            checked += 1
+            try:
+                if candidate.stat().st_mtime < cutoff:
+                    candidate.unlink()
+            except OSError:
+                continue
+    except OSError:
+        pass  # Best-effort pruning of stale dedup markers; never fail hook.
 
 
 def main() -> int:
     if os.environ.get("TRELLIS_HOOKS") == "0" or os.environ.get("TRELLIS_DISABLE_HOOKS") == "1":
+        if _is_antigravity_script_path():
+            print("{}")
         return 0
 
     data = _load_hook_input()
@@ -611,21 +738,60 @@ def main() -> int:
             print("{}")
         return 0  # user opted out of the per-turn breadcrumb for this turn
 
-    templates = load_breadcrumbs(root, data)
+    workflow_path = _resolve_workflow_md(root, data)
+    workflow_rel = _workflow_rel_path(root, workflow_path)
+    workflow_id = _workflow_id_from_rel(workflow_rel)
+    templates = load_breadcrumbs(root, data, workflow=workflow_path)
+    active_resolved = _resolve_active_task(root, data)
+    active_task_dir: Path | None = None
+    if active_resolved.task_path:
+        candidate_dir = Path(active_resolved.task_path)
+        active_task_dir = candidate_dir if candidate_dir.is_absolute() else (root / candidate_dir)
+
+    alerts: list[str] = []
+    selection_warning = _get_workflow_selection_warning(root, active_task_dir)
+    if selection_warning:
+        alerts.append(
+            f"[!WORKFLOW-CONFIG-ERROR] {selection_warning}. "
+            "Run: python3 ./.trellis/scripts/task.py workflow-check"
+        )
+    health_error = _get_workflow_health_error(root, workflow_path)
+    if health_error:
+        check_cmd = (
+            f"python3 ./.trellis/scripts/task.py workflow-check {workflow_id}"
+            if workflow_id
+            else "python3 ./.trellis/scripts/task.py workflow-check"
+        )
+        alerts.append(
+            f"[!WORKFLOW-CONTRACT-ERROR] {workflow_rel}: {health_error}. "
+            f"Run: {check_cmd}"
+        )
+
     task = get_active_task(root, data)
     if task is None:
         # No active task — still emit a breadcrumb nudging AI toward
         # trellis-brainstorm + task.py create when user describes real work.
         no_task_key = resolve_breadcrumb_key("no_task", platform, config)
         breadcrumb = build_breadcrumb(
-            None, "no_task", templates, breadcrumb_key=no_task_key
+            None,
+            "no_task",
+            templates,
+            breadcrumb_key=no_task_key,
+            workflow_rel=workflow_rel,
+            alerts=alerts,
         )
     else:
         task_id, status, source = task
         status_key = resolve_breadcrumb_key(status, platform, config)
         source_for_breadcrumb = None if platform == "codex" else source
         breadcrumb = build_breadcrumb(
-            task_id, status, templates, source_for_breadcrumb, breadcrumb_key=status_key
+            task_id,
+            status,
+            templates,
+            source_for_breadcrumb,
+            breadcrumb_key=status_key,
+            workflow_rel=workflow_rel,
+            alerts=alerts,
         )
     if platform == "codex":
         parts: list[str] = []

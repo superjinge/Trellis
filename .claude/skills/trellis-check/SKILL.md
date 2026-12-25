@@ -11,9 +11,15 @@ Comprehensive quality verification for recently written code. Combines spec comp
 
 ## Step 1: Identify What Changed
 
+Inspect every repository or linked worktree touched by this task (not only the main checkout CWD). If `task.json` records `worktree_path` or task artifacts list additional target repositories/worktrees, run the git commands against each target directory with `git -C <dir>`:
+
 ```bash
 git diff --name-only HEAD
-git status
+git status --short
+
+# For linked worktrees or additional target repositories:
+git -C <target-worktree-or-repo> diff --name-only HEAD
+git -C <target-worktree-or-repo> status --short
 ```
 
 ## Step 2: Read Task Artifacts and Applicable Specs
@@ -58,9 +64,9 @@ Run the project's lint, type-check, and test commands. Fix any failures before p
 
 ### Spec Sync
 
-- [ ] Does `.trellis/spec/` need updates? (new patterns, conventions, lessons learned)
+- [ ] Did this task surface durable patterns, conventions, or bug-fix lessons that belong in `.trellis/spec/`?
 
-> "If I fixed a bug or discovered something non-obvious, should I document it so future me won't hit the same issue?" → If YES, update the relevant spec doc.
+> Do **not** edit `.trellis/spec/` directly during check. Report concrete spec-update candidates (target spec path + one-line lesson) back to the main session so Phase 3 (`trellis-update-spec`) reviews and applies them cleanly.
 
 ### Scope Discipline
 

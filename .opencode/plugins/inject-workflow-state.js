@@ -17,8 +17,10 @@
  *
  * Silently skips when:
  *   - No .trellis/ directory
- *   - No active task in the session runtime context
- *   - task.json malformed or missing status
+ *
+ * When a session pointer resolves to a task directory whose task.json is
+ * missing, malformed, not a plain object, or missing a usable status, emits
+ * the `task_error` pseudo-status (matching inject-workflow-state.py).
  */
 
 import { existsSync, readFileSync } from "fs"
@@ -146,19 +148,27 @@ function getActiveTask(ctx, platformInput = null) {
   const taskRef = active.taskPath
   if (!taskRef) return null
   const taskDir = ctx.resolveTaskDir(taskRef)
+  const dirName = taskRef.split(/[\\/]/).pop()
   if (active.stale || !taskDir || !existsSync(taskDir)) {
-    return { id: taskRef.split("/").pop(), status: "stale", source: active.source }
+    return { id: dirName, status: "stale", source: active.source }
   }
   const taskJsonPath = join(taskDir, "task.json")
-  if (!existsSync(taskJsonPath)) return null
+  if (!existsSync(taskJsonPath)) {
+    return { id: dirName, status: "task_error", source: active.source }
+  }
   try {
     const data = JSON.parse(readFileSync(taskJsonPath, "utf-8"))
-    const status = typeof data.status === "string" ? data.status : ""
-    if (!status) return null
-    const id = data.id || taskRef.split("/").pop()
+    if (!data || typeof data !== "object" || Array.isArray(data)) {
+      return { id: dirName, status: "task_error", source: active.source }
+    }
+    const status = typeof data.status === "string" ? data.status.trim() : ""
+    if (!status) {
+      return { id: dirName, status: "task_error", source: active.source }
+    }
+    const id = data.id || dirName
     return { id, status, source: active.source }
   } catch {
-    return null
+    return { id: dirName, status: "task_error", source: active.source }
   }
 }
 

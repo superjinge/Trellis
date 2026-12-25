@@ -44,11 +44,11 @@ From Step 1 you know whether this session has a bound active task:
 - **No active task** → follow the Request Triage rules from Step 2. Classify first and ask for task-creation consent before creating any Trellis task; if the user declines, skip Trellis for this session.
 - **Active task bound** → load the active workflow's continuation contract:
   ```bash
-  python3 ./.trellis/scripts/get_context.py --mode continuation --platform codex
+  python3 ./.trellis/scripts/get_context.py --mode continuation
   ```
   Follow the returned continuation contract, and load step detail on demand with:
   ```bash
-  python3 ./.trellis/scripts/get_context.py --mode phase --step <X.Y> --platform codex
+  python3 ./.trellis/scripts/get_context.py --mode phase --step <X.Y>
   ```
   If `--mode continuation` exits non-zero with `invalid_continuation_contract`, stop and report the error rather than guessing a route.
 

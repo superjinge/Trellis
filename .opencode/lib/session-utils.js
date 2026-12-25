@@ -525,7 +525,18 @@ Trellis compact SessionStart context. Use it to orient the session; load details
     ? ctx.readFile(workflowPath)
     : ctx.readProjectFile(guideRel)
   if (workflowContent) {
-    const allLines = workflowContent.split("\n")
+    const rawLines = workflowContent.split("\n")
+    // Strip optional leading YAML frontmatter (`--- ... ---`)
+    let bodyStart = 0
+    if (rawLines.length > 0 && rawLines[0].trim() === "---") {
+      for (let i = 1; i < rawLines.length; i++) {
+        if (rawLines[i].trim() === "---") {
+          bodyStart = i + 1
+          break
+        }
+      }
+    }
+    const allLines = bodyStart > 0 ? rawLines.slice(bodyStart) : rawLines
     const overviewLines = [
       "# Development Workflow - Session Summary",
       `Full guide: ${guideRel}. Step detail: \`python3 ./.trellis/scripts/get_context.py --mode phase --step <X.Y>\`.`,
@@ -534,11 +545,33 @@ Trellis compact SessionStart context. Use it to orient the session; load details
 
     let rangeStart = -1
     let rangeEnd = allLines.length
+    let inFence = false
+    let fenceChar = ""
+    let fenceLen = 0
     for (let i = 0; i < allLines.length; i++) {
       const stripped = allLines[i].trim()
+      const fenceMatch = stripped.match(/^(`{3,}|~{3,})/)
+      if (fenceMatch) {
+        const marker = fenceMatch[1]
+        if (!inFence) {
+          inFence = true
+          fenceChar = marker[0]
+          fenceLen = marker.length
+        } else if (
+          marker[0] === fenceChar &&
+          marker.length >= fenceLen &&
+          !stripped.slice(marker.length).trim()
+        ) {
+          inFence = false
+          fenceChar = ""
+          fenceLen = 0
+        }
+        continue
+      }
+      if (inFence) continue
       if (rangeStart === -1 && stripped === "## Phase Index") {
         rangeStart = i
-      } else if (rangeStart !== -1 && stripped === "## Phase 1: Plan") {
+      } else if (rangeStart !== -1 && stripped.startsWith("## ")) {
         rangeEnd = i
         break
       }

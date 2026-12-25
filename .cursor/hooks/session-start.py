@@ -438,8 +438,13 @@ def _resolve_task_dir(trellis_dir: Path, task_ref: str) -> Path:
     return trellis_dir / "tasks" / path_obj
 
 
-def _get_task_status(trellis_dir: Path, input_data: dict) -> str:
+def _get_task_status(
+    trellis_dir: Path,
+    input_data: dict,
+    capabilities: tuple[bool, bool, bool] = (True, True, True),
+) -> str:
     """Return compact active-task status, artifact presence, and next action."""
+    require_context_manifests, require_branch_on_archive, subagents = capabilities
     active = _resolve_active_task(trellis_dir, input_data)
 
     if not active.task_path:
@@ -476,10 +481,17 @@ def _get_task_status(trellis_dir: Path, input_data: dict) -> str:
     present_line = ", ".join(present) if present else "(none)"
 
     if task_status == "completed":
+        if not require_branch_on_archive:
+            return (
+                f"Status: COMPLETED\nTask: {task_title}\n"
+                f"Present: {present_line}\n"
+                "Next-Action: Run the finish-work flow to archive the task and record the session."
+            )
         return (
             f"Status: COMPLETED\nTask: {task_title}\n"
             f"Present: {present_line}\n"
-            "Next-Action: Run `/trellis:finish-work`. If the working tree is dirty, return to Phase 3.4 first."
+            "Next-Action: Run the finish-work flow to archive and record the session. "
+            "If the working tree has uncommitted task changes, commit them first per the active workflow."
         )
 
     has_prd = (task_dir / "prd.md").is_file()
@@ -500,6 +512,13 @@ def _get_task_status(trellis_dir: Path, input_data: dict) -> str:
         )
 
     if task_status == "planning":
+        if not require_context_manifests:
+            return (
+                f"Status: PLANNING\nTask: {task_title}\n"
+                f"Present: {present_line}\n"
+                "Next-Action: Planning artifact (`prd.md`) is present; ask for review before `task.py start`. "
+                "Do not enter execution until the user confirms start."
+            )
         missing_complex = [
             name for name, exists in (
                 ("design.md", has_design),
@@ -515,12 +534,19 @@ def _get_task_status(trellis_dir: Path, input_data: dict) -> str:
             )
         else:
             next_bits.append("Planning artifacts are present; ask for review before `task.py start`")
-        if not jsonl_ready:
+        if subagents and not jsonl_ready:
             next_bits.append("curate `implement.jsonl` and `check.jsonl` before sub-agent mode start")
         return (
             f"Status: PLANNING\nTask: {task_title}\n"
             f"Present: {present_line}\n"
             f"Next-Action: {'; '.join(next_bits)}. Do not enter implementation until the user confirms start."
+        )
+
+    if not require_context_manifests:
+        return (
+            f"Status: {str(task_status).upper()}\nTask: {task_title}\n"
+            f"Present: {present_line}\n"
+            "Next-Action: Follow the matching per-turn workflow-state and active workflow steps."
         )
 
     return (
@@ -777,31 +803,6 @@ def _build_compact_current_state(
     return "\n".join(lines)
 
 
-def _extract_range(content: str, start_header: str, end_header: str) -> str:
-    """Extract lines starting at `## start_header` up to (but excluding) `## end_header`.
-
-    Both parameters are full header lines WITHOUT the `## ` prefix (e.g. "Phase Index").
-    Returns empty string if start header is not found.
-    End header missing → extracts to end of file.
-    """
-    lines = content.splitlines()
-    start: int | None = None
-    end: int = len(lines)
-    start_match = f"## {start_header}"
-    end_match = f"## {end_header}"
-    for i, line in enumerate(lines):
-        stripped = line.strip()
-        if start is None and stripped == start_match:
-            start = i
-            continue
-        if start is not None and stripped == end_match:
-            end = i
-            break
-    if start is None:
-        return ""
-    return "\n".join(lines[start:end]).rstrip()
-
-
 _BREADCRUMB_TAG_RE = re.compile(
     r"\[workflow-state:([A-Za-z0-9_-]+)\]\s*\n.*?\n\s*\[/workflow-state:\1\]",
     re.DOTALL,
@@ -880,14 +881,83 @@ def _resolve_workflow_md(root: Path, input_data: dict) -> Path:
         return root / ".trellis" / "workflow.md"
 
 
+def _workflow_id_from_rel(workflow_rel: str) -> str | None:
+    prefix = ".trellis/workflows/"
+    if workflow_rel.startswith(prefix) and workflow_rel.endswith(".md"):
+        candidate = workflow_rel[len(prefix) : -len(".md")]
+        if candidate and "/" not in candidate:
+            return candidate
+    return None
+
+
+def _get_workflow_selection_warning(
+    repo_root: Path, task_dir: Path | None
+) -> str | None:
+    scripts_dir = repo_root / ".trellis" / "scripts"
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    try:
+        from common.workflow_selection import get_workflow_selection_warning  # type: ignore[import-not-found]
+
+        warning = get_workflow_selection_warning(repo_root, task_dir)
+        return warning if isinstance(warning, str) and warning.strip() else None
+    except Exception:
+        return None
+
+
+def _get_workflow_health_error(repo_root: Path, workflow_path: Path) -> str | None:
+    scripts_dir = repo_root / ".trellis" / "scripts"
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    try:
+        from common.workflow_check import get_cached_workflow_health  # type: ignore[import-not-found]
+
+        health = get_cached_workflow_health(repo_root, workflow_path)
+        if not isinstance(health, dict) or health.get("ok", True):
+            return None
+        errors = health.get("errors")
+        if not isinstance(errors, list) or not errors:
+            return None
+        parts: list[str] = []
+        for err in errors[:3]:
+            if isinstance(err, dict):
+                code = str(err.get("code") or "ERR")
+                msg = str(err.get("message") or "").strip()
+                parts.append(f"{code}: {msg}" if msg else code)
+        extra = f" (+{len(errors) - 3} more)" if len(errors) > 3 else ""
+        return "; ".join(parts) + extra if parts else None
+    except Exception:
+        return None
+
+
+def _get_workflow_capabilities(
+    repo_root: Path,
+    workflow_path: Path,
+    task_dir: Path | None = None,
+) -> tuple[bool, bool, bool]:
+    scripts_dir = repo_root / ".trellis" / "scripts"
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    try:
+        from common.workflow_selection import get_active_workflow_capabilities  # type: ignore[import-not-found]
+
+        caps = get_active_workflow_capabilities(repo_root, task_dir)
+        return (
+            bool(getattr(caps, "require_context_manifests", True)),
+            bool(getattr(caps, "require_branch_on_archive", True)),
+            bool(getattr(caps, "subagents", True)),
+        )
+    except Exception:
+        return (True, True, True)
+
+
 def _build_workflow_overview(
     workflow_path: Path,
     repo_root: Path | None = None,
     platform: str | None = None,
 ) -> str:
     """Inject only the compact Phase Index summary for SessionStart."""
-    content = read_file(workflow_path)
-    if not content:
+    if not workflow_path.is_file():
         return "No workflow.md found"
 
     guide_rel = _repo_relative(repo_root, workflow_path) if repo_root else ".trellis/workflow.md"
@@ -897,7 +967,18 @@ def _build_workflow_overview(
         "",
     ]
 
-    phases = _extract_range(content, "Phase Index", "Phase 1: Plan")
+    phases = ""
+    if repo_root is not None:
+        scripts_dir = repo_root / ".trellis" / "scripts"
+        if str(scripts_dir) not in sys.path:
+            sys.path.insert(0, str(scripts_dir))
+        try:
+            from common.workflow_phase import get_phase_index  # type: ignore[import-not-found]
+
+            phases = get_phase_index(workflow_path)
+        except Exception:
+            phases = ""
+
     if phases:
         out_lines.append(
             _strip_breadcrumb_tag_blocks(
@@ -946,9 +1027,15 @@ def _load_hook_input() -> dict:
     return data if isinstance(data, dict) else {}
 
 
+def _is_antigravity_script_path() -> bool:
+    return any(part in (".agents", ".agent") for part in Path(sys.argv[0]).parts)
+
+
 def main():
     """Assemble and print the SessionStart additionalContext payload."""
     if should_skip_injection():
+        if _is_antigravity_script_path():
+            print("{}", flush=True)
         sys.exit(0)
 
     hook_input = _load_hook_input()
@@ -1005,11 +1092,50 @@ def main():
 
     spec_index_paths = _collect_spec_index_paths(trellis_dir, allowed_pkgs)
 
+    active_for_wf = _resolve_active_task(trellis_dir, hook_input)
+    active_task_dir: Path | None = (
+        _resolve_task_dir(trellis_dir, active_for_wf.task_path)
+        if active_for_wf.task_path
+        else None
+    )
+    resolved_workflow = _resolve_workflow_md(project_dir, hook_input)
+    resolved_workflow_rel = _repo_relative(project_dir, resolved_workflow)
+    resolved_workflow_id = _workflow_id_from_rel(resolved_workflow_rel)
+    capabilities = _get_workflow_capabilities(
+        project_dir, resolved_workflow, active_task_dir
+    )
+    require_context_manifests = capabilities[0]
+
+    workflow_alerts: list[str] = []
+    selection_warning = _get_workflow_selection_warning(project_dir, active_task_dir)
+    if selection_warning:
+        workflow_alerts.append(
+            f"[!WORKFLOW-CONFIG-ERROR] {selection_warning}. "
+            "Run: python3 ./.trellis/scripts/task.py workflow-check"
+        )
+    health_error = _get_workflow_health_error(project_dir, resolved_workflow)
+    if health_error:
+        check_cmd = (
+            f"python3 ./.trellis/scripts/task.py workflow-check {resolved_workflow_id}"
+            if resolved_workflow_id
+            else "python3 ./.trellis/scripts/task.py workflow-check"
+        )
+        workflow_alerts.append(
+            f"[!WORKFLOW-CONTRACT-ERROR] {resolved_workflow_rel}: {health_error}. "
+            f"Run: {check_cmd}"
+        )
+
     output.write("""<session-context>
 Trellis compact SessionStart context. Use it to orient the session; load details on demand.
 </session-context>
 
 """)
+    if workflow_alerts:
+        output.write(
+            "<workflow-alerts>\n"
+            + "\n".join(workflow_alerts)
+            + "\n</workflow-alerts>\n\n"
+        )
     output.write(_build_first_reply_notice(_resolve_update_hint(trellis_dir, context_key)))
     output.write("\n\n")
 
@@ -1026,7 +1152,7 @@ Trellis compact SessionStart context. Use it to orient the session; load details
     output.write("<trellis-workflow>\n")
     output.write(
         _build_workflow_overview(
-            _resolve_workflow_md(project_dir, hook_input),
+            resolved_workflow,
             project_dir,
             platform=platform,
         )
@@ -1034,11 +1160,17 @@ Trellis compact SessionStart context. Use it to orient the session; load details
     output.write("\n</trellis-workflow>\n\n")
 
     output.write("<guidelines>\n")
-    output.write(
-        "Task context order for implementation/check: jsonl entries -> `prd.md` -> "
-        "`design.md if present` -> `implement.md if present`. Missing optional artifacts "
-        "are skipped for lightweight tasks.\n\n"
-    )
+    if require_context_manifests:
+        output.write(
+            "Task context order for implementation/check: jsonl entries -> `prd.md` -> "
+            "`design.md if present` -> `implement.md if present`. Missing optional artifacts "
+            "are skipped for lightweight tasks.\n\n"
+        )
+    else:
+        output.write(
+            "Active workflow disables context manifests (`require_context_manifests: false`); "
+            "follow `prd.md` and the active workflow steps directly.\n\n"
+        )
 
     if spec_index_paths:
         output.write("## Available indexes (read on demand)\n")
@@ -1053,7 +1185,7 @@ Trellis compact SessionStart context. Use it to orient the session; load details
     output.write("</guidelines>\n\n")
 
     # Check task status and inject structured tag
-    task_status = _get_task_status(trellis_dir, hook_input)
+    task_status = _get_task_status(trellis_dir, hook_input, capabilities=capabilities)
     output.write(f"<task-status>\n{task_status}\n</task-status>\n\n")
 
     output.write("""<ready>

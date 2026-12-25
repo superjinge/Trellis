@@ -426,21 +426,59 @@ def _build_compact_current_state(
     return "\n".join(lines)
 
 
-def _extract_range(content: str, start_header: str, end_header: str) -> str:
-    """Extract lines starting at `## start_header` up to (but excluding) `## end_header`."""
+_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
+
+
+def _strip_frontmatter(content: str) -> str:
     lines = content.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return content
+    for i in range(1, len(lines)):
+        if lines[i].strip() == "---":
+            return "\n".join(lines[i + 1 :])
+    return content
+
+
+def _extract_range(content: str, start_header: str, end_header: "str | None" = None) -> str:
+    """Extract lines starting at `## start_header` up to `## end_header` or next `## ` heading."""
+    lines = _strip_frontmatter(content).splitlines()
     start: "int | None" = None
     end: int = len(lines)
     start_match = f"## {start_header}"
-    end_match = f"## {end_header}"
+    end_match = f"## {end_header}" if end_header is not None else None
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
     for i, line in enumerate(lines):
         stripped = line.strip()
+        fm = _FENCE_RE.match(line)
+        if fm:
+            marker = fm.group(1)
+            if not in_fence:
+                in_fence = True
+                fence_char = marker[0]
+                fence_len = len(marker)
+            elif (
+                marker[0] == fence_char
+                and len(marker) >= fence_len
+                and not line[fm.end() :].strip()
+            ):
+                in_fence = False
+                fence_char = ""
+                fence_len = 0
+            continue
+        if in_fence:
+            continue
         if start is None and stripped == start_match:
             start = i
             continue
-        if start is not None and stripped == end_match:
-            end = i
-            break
+        if start is not None:
+            if end_match is not None and stripped == end_match:
+                end = i
+                break
+            if end_match is None and stripped.startswith("## "):
+                end = i
+                break
     if start is None:
         return ""
     return "\n".join(lines[start:end]).rstrip()
@@ -524,7 +562,7 @@ def _build_workflow_toc(workflow_path: Path, repo_root: Path | None = None) -> s
         "",
     ]
 
-    phases = _extract_range(content, "Phase Index", "Phase 1: Plan")
+    phases = _extract_range(content, "Phase Index")
     if phases:
         out_lines.append(
             _strip_breadcrumb_tag_blocks(

@@ -29,7 +29,7 @@ Inspect `## CURRENT TASK` from Step 1:
 Once an active task is confirmed, load the continuation rules owned by the active workflow:
 
 ```bash
-python3 ./.trellis/scripts/get_context.py --mode continuation --platform codex
+python3 ./.trellis/scripts/get_context.py --mode continuation
 ```
 
 - If this command exits non-zero with `invalid_continuation_contract`, **stop and report the exact error**. Do not fall back to any built-in or guessed route table.
@@ -40,7 +40,7 @@ python3 ./.trellis/scripts/get_context.py --mode continuation --platform codex
 Follow the continuation contract returned in Step 3. When it directs you to a workflow step, load that step's detailed instructions on demand:
 
 ```bash
-python3 ./.trellis/scripts/get_context.py --mode phase --step <X.Y> --platform codex
+python3 ./.trellis/scripts/get_context.py --mode phase --step <X.Y>
 ```
 
 ---

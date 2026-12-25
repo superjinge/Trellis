@@ -5,7 +5,7 @@ description: "Wrap up the current session: verify quality gate passed, remind us
 
 # Finish Work
 
-Wrap up the current session: archive the active task (and any other completed-but-unarchived tasks the user wants to clean up) and record the session journal. Code commits are NOT done here — those happen in workflow Phase 3.4 before you invoke this command.
+Wrap up the current session: archive the active task (and any other completed-but-unarchived tasks the user wants to clean up) and record the session journal. Code commits are NOT done here — for workflows that include code changes, finish the active workflow's commit step before invoking this command.
 
 ## Step 1: Survey current state
 
@@ -42,9 +42,10 @@ For each remaining dirty path, decide whether it belongs to **the current task**
 Then route:
 
 - **Any remaining path looks like current-task work** — bail out with:
-  > "Working tree has uncommitted code changes from this task: `<list>`. Return to workflow Phase 3.4 to commit them before running ``finish-work` (Trellis command)`."
+  > "Working tree has uncommitted code changes from this task: `<list>`. Return to the active workflow's commit step to commit them before running ``finish-work` (Trellis command)`."
 
-  Do NOT run `git commit` here. Do NOT prompt the user to commit. The user goes back to Phase 3.4 and the AI drives the batched commit there.
+  Do NOT run `git commit` here. Do NOT prompt the user to commit. Return to the active workflow's commit step so the AI drives the batched commit there.
+  *(If the active workflow sets `require_branch_on_archive: false` and made no product code edits — such as a verification-only workflow — skip code-commit blocking when no product files are dirty.)*
 - **All remaining paths look unrelated** (other parallel-window work) — report them once and continue to Step 3:
   > "FYI, dirty files outside this task's scope — leaving them for the other window: `<list>`."
 - **Genuinely unsure** — ask the user once: "Are `<list>` this task's work I forgot to commit, or another window's? (commit / ignore)" — then route per their answer.
@@ -68,6 +69,6 @@ python3 ./.trellis/scripts/add_session.py \
   --summary "Brief summary"
 ```
 
-Use the work-commit hashes produced in Phase 3.4 (visible in Step 1's `Recent commits` list, or via `git log --oneline`) for `--commit`. Do not include the archive commit hashes from Step 3.
+Use the work-commit hashes produced during the active workflow's commit step (visible in Step 1's `Recent commits` list, or via `git log --oneline`) for `--commit` (omit `--commit` for non-code workflows with no code commits). Do not include the archive commit hashes from Step 3.
 
-When `session_auto_commit: true`, this produces a `chore: record journal` commit, yielding final git log order: `<work commits from 3.4>` → `chore(task): archive ...` (one or more) → `chore: record journal`. When `session_auto_commit: false`, archive and journal stay local-only without extra git commits.
+When `session_auto_commit: true`, this produces a `chore: record journal` commit, yielding final git log order: `<work commits>` → `chore(task): archive ...` (one or more) → `chore: record journal`. When `session_auto_commit: false`, archive and journal stay local-only without extra git commits.
