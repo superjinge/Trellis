@@ -713,4 +713,125 @@ describe("worktree-bootstrap deep module & worktree-sync", () => {
     }
     expect(fs.existsSync(hookPath)).toBe(false);
   });
+
+  it("#8 keeps git status clean under negated glob + trailing-slash rules (!.claude/skills/** + .claude/skills/trellis-*/) and self-heals existing symlinks", () => {
+    const mainDir = path.join(sandboxDir, "main-negated");
+    const wtExisting = path.join(sandboxDir, "wt-negated-existing");
+    const wtPostCheckout = path.join(sandboxDir, "wt-negated-hook");
+
+    fs.mkdirSync(mainDir, { recursive: true });
+    git(mainDir, ["init", "-q", "-b", "main"]);
+    git(mainDir, ["config", "user.email", "test@example.com"]);
+    git(mainDir, ["config", "user.name", "Tester"]);
+
+    fs.writeFileSync(
+      path.join(mainDir, ".gitignore"),
+      [
+        ".trellis/",
+        ".agents/",
+        ".claude/*",
+        "!.claude/rules/",
+        "!.claude/rules/**",
+        "!.claude/skills/",
+        "!.claude/skills/**",
+        ".claude/skills/trellis-*/",
+        "",
+      ].join("\n"),
+      "utf-8",
+    );
+    fs.mkdirSync(path.join(mainDir, ".trellis"), { recursive: true });
+    fs.writeFileSync(path.join(mainDir, ".trellis", "workflow.md"), "# W\n");
+    fs.mkdirSync(path.join(mainDir, ".claude", "rules"), { recursive: true });
+    fs.writeFileSync(path.join(mainDir, ".claude", "rules", "r.md"), "# R\n");
+    fs.mkdirSync(path.join(mainDir, ".claude", "skills", "team-custom"), {
+      recursive: true,
+    });
+    fs.writeFileSync(
+      path.join(mainDir, ".claude", "skills", "team-custom", "SKILL.md"),
+      "# Team\n",
+    );
+    fs.mkdirSync(
+      path.join(mainDir, ".claude", "skills", "trellis-brainstorm", "references"),
+      { recursive: true },
+    );
+    fs.writeFileSync(
+      path.join(mainDir, ".claude", "skills", "trellis-brainstorm", "SKILL.md"),
+      "# Brainstorm\n",
+    );
+    fs.writeFileSync(
+      path.join(
+        mainDir,
+        ".claude",
+        "skills",
+        "trellis-brainstorm",
+        "references",
+        "ref.md",
+      ),
+      "# Ref\n",
+    );
+
+    git(mainDir, [
+      "add",
+      ".gitignore",
+      ".claude/rules/r.md",
+      ".claude/skills/team-custom/SKILL.md",
+    ]);
+    git(mainDir, ["commit", "-q", "-m", "negated fixture"]);
+
+    // Simulate a pre-existing un-ignored directory symlink in wtExisting
+    git(mainDir, ["worktree", "add", "-q", wtExisting, "-b", "feat/neg-exist"]);
+    fs.symlinkSync(
+      path.join(mainDir, ".claude", "skills", "trellis-brainstorm"),
+      path.join(wtExisting, ".claude", "skills", "trellis-brainstorm"),
+      process.platform === "win32" ? "junction" : "dir",
+    );
+    expect(git(wtExisting, ["status", "--porcelain"])).toContain(
+      "?? .claude/skills/trellis-brainstorm",
+    );
+
+    // 1. syncLinkedWorktreeCustomizations self-heals wtExisting into real dir + child symlinks -> clean git status
+    syncLinkedWorktreeCustomizations(mainDir);
+    const healedDir = path.join(
+      wtExisting,
+      ".claude",
+      "skills",
+      "trellis-brainstorm",
+    );
+    expect(fs.lstatSync(healedDir).isDirectory()).toBe(true);
+    expect(fs.lstatSync(healedDir).isSymbolicLink()).toBe(false);
+    expect(
+      fs.lstatSync(path.join(healedDir, "SKILL.md")).isSymbolicLink(),
+    ).toBe(true);
+    expect(
+      fs.lstatSync(path.join(healedDir, "references")).isSymbolicLink(),
+    ).toBe(true);
+    expect(git(wtExisting, ["status", "--porcelain"])).toBe("");
+
+    // Idempotent second run creates 0 symlinks
+    expect(syncLinkedWorktreeCustomizations(mainDir).createdSymlinks).toEqual(
+      [],
+    );
+
+    // 2. post-checkout hook also produces a 100% clean git status on brand-new worktree
+    installWorktreeBootstrapHook(mainDir);
+    git(mainDir, [
+      "worktree",
+      "add",
+      "-q",
+      wtPostCheckout,
+      "-b",
+      "feat/neg-hook",
+    ]);
+    const hookSkillDir = path.join(
+      wtPostCheckout,
+      ".claude",
+      "skills",
+      "trellis-brainstorm",
+    );
+    expect(fs.lstatSync(hookSkillDir).isDirectory()).toBe(true);
+    expect(
+      fs.lstatSync(path.join(hookSkillDir, "SKILL.md")).isSymbolicLink(),
+    ).toBe(true);
+    expect(git(wtPostCheckout, ["status", "--porcelain"])).toBe("");
+  });
 });

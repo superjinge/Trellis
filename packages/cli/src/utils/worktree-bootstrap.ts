@@ -306,6 +306,7 @@ export function buildWorktreeBootstrapBlock(): string {
     '  [ "$worktree_real" != "$main_repo_root" ] || exit 0',
     "",
     '  needed_excludes=""',
+    '  dir_links=""',
     "  _trellis_link_rel() {",
     '    rel_path="$1"',
     '    src_path="$main_repo_root/$rel_path"',
@@ -322,6 +323,14 @@ export function buildWorktreeBootstrapBlock(): string {
     "      else",
     '        needed_excludes="$needed_excludes',
     '/$rel_path"',
+    "      fi",
+    '      if [ -d "$src_path" ]; then',
+    '        if [ -z "$dir_links" ]; then',
+    '          dir_links="$rel_path"',
+    "        else",
+    '          dir_links="$dir_links',
+    '$rel_path"',
+    "        fi",
     "      fi",
     "    fi",
     "    return 0",
@@ -398,6 +407,26 @@ export function buildWorktreeBootstrapBlock(): string {
     "    fi",
     '    printf \'%s\\n\' "$excl_end" >> "$excl_tmp"',
     '    mv "$excl_tmp" "$excl_file" 2>/dev/null || rm -f "$excl_tmp" 2>/dev/null || true',
+    "  fi",
+    "",
+    '  if [ -n "$dir_links" ]; then',
+    "    while IFS= read -r drel; do",
+    '      [ -n "$drel" ] || continue',
+    '      if [ -L "$worktree_real/$drel" ] && ! git -C "$worktree_real" check-ignore -q -- "$drel" 2>/dev/null; then',
+    '        rm -f "$worktree_real/$drel" 2>/dev/null || continue',
+    '        mkdir -p "$worktree_real/$drel" 2>/dev/null || continue',
+    '        if git -C "$worktree_real" check-ignore -q -- "$drel" 2>/dev/null; then',
+    '          for child_src in "$main_repo_root/$drel"/* "$main_repo_root/$drel"/.[!.]* "$main_repo_root/$drel"/..?*; do',
+    '            [ -e "$child_src" ] || [ -L "$child_src" ] || continue',
+    '            ln -s "$child_src" "$worktree_real/$drel/$(basename "$child_src")" 2>/dev/null || true',
+    "          done",
+    "        else",
+    '          rmdir "$worktree_real/$drel" 2>/dev/null || true',
+    "        fi",
+    "      fi",
+    "    done <<EOF",
+    "$dir_links",
+    "EOF",
     "  fi",
     ")",
     '_trellis_worktree_bootstrap "${1:-}" "${2:-}" "${3:-}" || true',
@@ -652,12 +681,153 @@ export function removeWorktreeBootstrapHook(
   return { removed: true, hookPath };
 }
 
+interface PendingDirLink {
+  wtRoot: string;
+  relPosixPath: string;
+  srcPath: string;
+  dstPath: string;
+}
+
+function syncDirectoryChildSymlinks(
+  srcDir: string,
+  dstDir: string,
+  wtRoot: string,
+  dryRun: boolean,
+): string[] {
+  let children: string[];
+  try {
+    children = fs.readdirSync(srcDir).sort();
+  } catch {
+    return [];
+  }
+
+  const dstReal = safeRealpath(dstDir);
+  if (!dryRun && (dstReal === null || !isWithinRoot(dstReal, wtRoot))) {
+    return [];
+  }
+
+  const created: string[] = [];
+  for (const childName of children) {
+    const childSrc = path.join(srcDir, childName);
+    const childStat = statOrNull(childSrc);
+    if (childStat === null) {
+      continue;
+    }
+    const childDst = path.join(dstDir, childName);
+    if (lstatOrNull(childDst) !== null) {
+      continue;
+    }
+    if (!dryRun) {
+      const linkType: fs.symlink.Type = childStat.isDirectory()
+        ? process.platform === "win32"
+          ? "junction"
+          : "dir"
+        : "file";
+      fs.symlinkSync(childSrc, childDst, linkType);
+    }
+    created.push(toPosix(childDst));
+  }
+  return created;
+}
+
+function recordExistingDirState(
+  mainRoot: string,
+  wtRoot: string,
+  relPosixPath: string,
+  dryRun: boolean,
+  neededExcludes: Set<string>,
+  pendingDirLinks: PendingDirLink[],
+  created: string[],
+): boolean {
+  const srcPath = path.join(mainRoot, ...relPosixPath.split("/"));
+  const srcStat = statOrNull(srcPath);
+  if (!srcStat?.isDirectory()) {
+    return false;
+  }
+
+  const dstPath = path.join(wtRoot, ...relPosixPath.split("/"));
+  const dstLstat = lstatOrNull(dstPath);
+  if (dstLstat === null) {
+    return false;
+  }
+
+  if (dstLstat.isSymbolicLink()) {
+    const srcReal = safeRealpath(srcPath);
+    const dstReal = safeRealpath(dstPath);
+    if (
+      !dryRun &&
+      srcReal !== null &&
+      srcReal === dstReal &&
+      !isGitIgnored(wtRoot, relPosixPath)
+    ) {
+      neededExcludes.add(`/${relPosixPath}`);
+      pendingDirLinks.push({ wtRoot, relPosixPath, srcPath, dstPath });
+    }
+    return true;
+  }
+
+  if (
+    dstLstat.isDirectory() &&
+    !hasSymlinkAtOrUnderRoot(wtRoot, relPosixPath) &&
+    isGitIgnored(wtRoot, relPosixPath)
+  ) {
+    created.push(
+      ...syncDirectoryChildSymlinks(srcPath, dstPath, wtRoot, dryRun),
+    );
+    return true;
+  }
+
+  return false;
+}
+
+function healUnignoredDirSymlinks(
+  pendingDirLinks: readonly PendingDirLink[],
+  createdSymlinks: string[],
+): void {
+  for (const item of pendingDirLinks) {
+    const lst = lstatOrNull(item.dstPath);
+    if (!lst?.isSymbolicLink()) {
+      continue;
+    }
+    if (isGitIgnored(item.wtRoot, item.relPosixPath)) {
+      continue;
+    }
+
+    // An in-tree negated glob + directory-only trailing-slash rule (such as
+    // `!.claude/skills/**` + `.claude/skills/trellis-*/`) outranks
+    // `$GIT_COMMON_DIR/info/exclude` and refuses to match a symlink (`S_IFLNK`).
+    // Materializing a real directory (`S_IFDIR`) lets the trailing-slash rule
+    // ignore the directory natively while symlinking its immediate children.
+    fs.unlinkSync(item.dstPath);
+    const normalizedOld = toPosix(item.dstPath);
+    const oldIdx = createdSymlinks.indexOf(normalizedOld);
+    if (oldIdx !== -1) {
+      createdSymlinks.splice(oldIdx, 1);
+    }
+
+    fs.mkdirSync(item.dstPath, { recursive: true });
+    if (!isGitIgnored(item.wtRoot, item.relPosixPath)) {
+      fs.rmSync(item.dstPath, { recursive: true, force: true });
+      continue;
+    }
+
+    const childLinks = syncDirectoryChildSymlinks(
+      item.srcPath,
+      item.dstPath,
+      item.wtRoot,
+      false,
+    );
+    createdSymlinks.push(...childLinks);
+  }
+}
+
 function createWorktreeSymlink(
   mainRoot: string,
   wtRoot: string,
   relPosixPath: string,
   dryRun: boolean,
   neededExcludes: Set<string>,
+  pendingDirLinks: PendingDirLink[],
 ): boolean {
   const srcPath = path.join(mainRoot, ...relPosixPath.split("/"));
   const srcStat = statOrNull(srcPath);
@@ -694,6 +864,9 @@ function createWorktreeSymlink(
 
   if (!isGitIgnored(wtRoot, relPosixPath)) {
     neededExcludes.add(`/${relPosixPath}`);
+    if (srcStat.isDirectory()) {
+      pendingDirLinks.push({ wtRoot, relPosixPath, srcPath, dstPath });
+    }
   }
   return true;
 }
@@ -703,6 +876,7 @@ function syncSingleWorktree(
   wtRoot: string,
   dryRun: boolean,
   neededExcludes: Set<string>,
+  pendingDirLinks: PendingDirLink[],
 ): string[] {
   const created: string[] = [];
 
@@ -713,17 +887,42 @@ function syncSingleWorktree(
       continue;
     }
 
-    if (hasSymlinkAtOrUnderRoot(wtRoot, dir)) {
-      continue;
+    const wtDir = path.join(wtRoot, ...dir.split("/"));
+    if (isGitIgnored(mainRoot, dir)) {
+      if (
+        recordExistingDirState(
+          mainRoot,
+          wtRoot,
+          dir,
+          dryRun,
+          neededExcludes,
+          pendingDirLinks,
+          created,
+        )
+      ) {
+        continue;
+      }
+      if (hasSymlinkAtOrUnderRoot(wtRoot, dir)) {
+        continue;
+      }
+      if (lstatOrNull(wtDir) === null) {
+        if (
+          createWorktreeSymlink(
+            mainRoot,
+            wtRoot,
+            dir,
+            dryRun,
+            neededExcludes,
+            pendingDirLinks,
+          )
+        ) {
+          created.push(toPosix(path.join(wtRoot, ...dir.split("/"))));
+        }
+        continue;
+      }
     }
 
-    const wtDir = path.join(wtRoot, ...dir.split("/"));
-    if (lstatOrNull(wtDir) === null && isGitIgnored(mainRoot, dir)) {
-      if (
-        createWorktreeSymlink(mainRoot, wtRoot, dir, dryRun, neededExcludes)
-      ) {
-        created.push(toPosix(path.join(wtRoot, ...dir.split("/"))));
-      }
+    if (hasSymlinkAtOrUnderRoot(wtRoot, dir)) {
       continue;
     }
 
@@ -735,23 +934,42 @@ function syncSingleWorktree(
         continue;
       }
 
-      if (hasSymlinkAtOrUnderRoot(wtRoot, relSub)) {
-        continue;
-      }
-
       const wtSub = path.join(wtRoot, ...relSub.split("/"));
-      if (lstatOrNull(wtSub) === null && isGitIgnored(mainRoot, relSub)) {
+      if (isGitIgnored(mainRoot, relSub)) {
         if (
-          createWorktreeSymlink(
+          recordExistingDirState(
             mainRoot,
             wtRoot,
             relSub,
             dryRun,
             neededExcludes,
+            pendingDirLinks,
+            created,
           )
         ) {
-          created.push(toPosix(path.join(wtRoot, ...relSub.split("/"))));
+          continue;
         }
+        if (hasSymlinkAtOrUnderRoot(wtRoot, relSub)) {
+          continue;
+        }
+        if (lstatOrNull(wtSub) === null) {
+          if (
+            createWorktreeSymlink(
+              mainRoot,
+              wtRoot,
+              relSub,
+              dryRun,
+              neededExcludes,
+              pendingDirLinks,
+            )
+          ) {
+            created.push(toPosix(path.join(wtRoot, ...relSub.split("/"))));
+          }
+          continue;
+        }
+      }
+
+      if (hasSymlinkAtOrUnderRoot(wtRoot, relSub)) {
         continue;
       }
 
@@ -771,14 +989,27 @@ function syncSingleWorktree(
           continue;
         }
         const relLeaf = `${relSub}/${leafName}`;
+        if (!isGitIgnored(mainRoot, relLeaf)) {
+          continue;
+        }
+        if (
+          recordExistingDirState(
+            mainRoot,
+            wtRoot,
+            relLeaf,
+            dryRun,
+            neededExcludes,
+            pendingDirLinks,
+            created,
+          )
+        ) {
+          continue;
+        }
         if (hasSymlinkAtOrUnderRoot(wtRoot, relLeaf)) {
           continue;
         }
         const wtLeaf = path.join(wtRoot, ...relLeaf.split("/"));
         if (lstatOrNull(wtLeaf) !== null) {
-          continue;
-        }
-        if (!isGitIgnored(mainRoot, relLeaf)) {
           continue;
         }
         if (
@@ -788,6 +1019,7 @@ function syncSingleWorktree(
             relLeaf,
             dryRun,
             neededExcludes,
+            pendingDirLinks,
           )
         ) {
           created.push(toPosix(path.join(wtRoot, ...relLeaf.split("/"))));
@@ -864,6 +1096,7 @@ export function syncLinkedWorktreeCustomizations(
 
   const createdSymlinks: string[] = [];
   const neededExcludes = new Set<string>();
+  const pendingDirLinks: PendingDirLink[] = [];
 
   for (const wtRoot of targets) {
     const created = syncSingleWorktree(
@@ -871,6 +1104,7 @@ export function syncLinkedWorktreeCustomizations(
       wtRoot,
       dryRun,
       neededExcludes,
+      pendingDirLinks,
     );
     createdSymlinks.push(...created);
   }
@@ -880,6 +1114,10 @@ export function syncLinkedWorktreeCustomizations(
     if (commonDir !== null) {
       updateCommonInfoExclude(commonDir, neededExcludes);
     }
+  }
+
+  if (!dryRun && pendingDirLinks.length > 0) {
+    healUnignoredDirSymlinks(pendingDirLinks, createdSymlinks);
   }
 
   return {
