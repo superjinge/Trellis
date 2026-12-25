@@ -207,6 +207,7 @@ Preserve existing task fields and artifacts. If the correct status cannot be det
 
 [workflow-state:planning]
 Load `trellis-brainstorm`; stay in planning.
+Ask frontier-batched questions (1 root fork or 2–4 orthogonal) + Default Assumptions; design deep modules & seams.
 Lightweight: `prd.md` can be enough. Complex: finish `prd.md`, `design.md`, and `implement.md`; ask for review before `task.py start`.
 Multi-deliverable scope: consider a parent task plus independently verifiable child tasks; dependencies must be written in child artifacts, not implied by tree position.
 Sub-agent mode: curate `implement.jsonl` and `check.jsonl` as spec/research manifests before start.
@@ -220,6 +221,7 @@ Sub-agent mode: curate `implement.jsonl` and `check.jsonl` as spec/research mani
 
 [workflow-state:planning-inline]
 Load `trellis-brainstorm`; stay in planning.
+Ask frontier-batched questions (1 root fork or 2–4 orthogonal) + Default Assumptions; design deep modules & seams.
 Lightweight: `prd.md` can be enough. Complex: finish `prd.md`, `design.md`, and `implement.md`; ask for review before `task.py start`.
 Multi-deliverable scope: consider a parent task plus independently verifiable child tasks; dependencies must be written in child artifacts, not implied by tree position.
 Inline mode: skip jsonl curation; Phase 2 reads artifacts/specs via `trellis-before-dev`.
@@ -371,13 +373,12 @@ Skip creation only when the intended task already exists; use its directory as t
 Load the `trellis-brainstorm` skill and explore requirements interactively with the user per the skill's guidance.
 
 The brainstorm skill will guide you to:
-- Ask one question at a time
-- Prefer researching over asking the user
-- Prefer offering options over open-ended questions
-- Update `prd.md` immediately after each user answer
-- Split large scopes into a parent task plus child tasks when the deliverables can be verified independently
-- Keep `prd.md` focused on requirements and acceptance criteria
-- For complex tasks, produce `design.md` and `implement.md` before implementation starts
+- Inspect repository evidence first (code, tests, configs, schemas, specs, session history) and **explicitly call out contradictions** when the user's phrasing conflicts with actual code behavior
+- Use **frontier-batched questioning**: ask 1 question alone only for a root branching fork, otherwise batch **2–4 orthogonal questions** per round with a recommendation and trade-off for each
+- List low-risk engineering defaults under **Default Assumptions** instead of spending extra question rounds
+- Update `prd.md` immediately after each user answer and run the lossless PRD convergence pass before final review
+- For complex tasks, pass the **Deep Module & Seam Gate** in `design.md` (owning **Module** & **Locality**, narrow **Interface** & **Deletion Test**, Sketch-2 comparison) and produce `implement.md` before implementation starts
+- Split large scopes into a parent task plus child tasks when deliverables can be verified independently — slice by foundational deep **Module** -> caller integration or vertical end-to-end slices (anti-button-slicing: never split parallel micro-tasks by individual UI buttons/endpoints onto the same class)
 
 When considering a parent/child split:
 - Use a parent task when one request contains several independently verifiable deliverables.
@@ -486,6 +487,8 @@ If another unfinished task is active, this command refuses without changing eith
 
 For lightweight tasks, `prd.md` can be enough. For complex tasks, `prd.md`, `design.md`, and `implement.md` must exist and be reviewed before start. On sub-agent-dispatch platforms, `implement.jsonl` and `check.jsonl` must both have real curated entries before start. Runtime consumers tolerate missing or seed-only manifests for compatibility, but that tolerance is not a planning-ready state.
 
+Sub-agent dispatch is the default so complex work stays inside the `<200K` context smart zone. Only trivial `prd.md`-only tasks touching 1–2 files may intentionally run `python3 ./.trellis/scripts/task.py start <task-dir> --allow-empty-context` for direct main-session edits after verifying the owning **Module** and change boundary.
+
 With session identity available, a successful start changes the breadcrumb to `[workflow-state:in_progress]`, and the rest of Phase 2 / 3 follows. If the command reports degraded mode, it has updated the task but cannot persist an active-task pointer; follow its session-identity hint before relying on automatic context injection.
 
 #### 1.5 Completion criteria
@@ -520,6 +523,7 @@ Spawn the implement sub-agent:
 - **Agent type**: `trellis-implement`
 - **Task description**: Implement the reviewed task artifacts, consulting materials under `{TASK_DIR}/research/`; finish by running project lint and type-check
 - **Dispatch prompt guard**: The prompt MUST start with `Active task: <task path>`, then tell the spawned agent it is already the `trellis-implement` sub-agent and must implement directly, not spawn another `trellis-implement` / `trellis-check`.
+- **Smart-zone default**: Dispatch `trellis-implement` so complex work stays in `<200K` context; only trivial `prd.md`-only 1–2 file tasks started with `--allow-empty-context` should be edited directly in the main session after verifying the owning **Module** and change boundary.
 
 The platform hook/plugin auto-handles:
 - Reads `implement.jsonl` and injects referenced spec/research files into the agent prompt
@@ -535,6 +539,7 @@ Spawn the implement sub-agent:
 - **Agent type**: `trellis-implement`
 - **Task description**: Implement the reviewed task artifacts, consulting materials under `{TASK_DIR}/research/`; finish by running project lint and type-check
 - **Dispatch prompt guard**: The prompt MUST start with `Active task: <task path>`, then explicitly say the spawned agent is already `trellis-implement` and must implement directly without spawning another `trellis-implement` / `trellis-check`.
+- **Smart-zone default**: Dispatch `trellis-implement` so complex work stays in `<200K` context; only trivial `prd.md`-only 1–2 file tasks started with `--allow-empty-context` should be edited directly in the main session after verifying the owning **Module** and change boundary.
 
 The pull-based sub-agent definition auto-handles the context load requirement:
 - Resolves the active task with `task.py current --source`, then reads `prd.md`, `design.md` if present, and `implement.md` if present
@@ -549,6 +554,7 @@ Spawn the implement sub-agent:
 - **Agent type**: `trellis-implement`
 - **Task description**: Implement the reviewed task artifacts, consulting materials under `{TASK_DIR}/research/`; finish by running project lint and type-check
 - **Dispatch prompt guard**: Tell the spawned agent it is already the `trellis-implement` sub-agent and must implement directly, not spawn another `trellis-implement` / `trellis-check`.
+- **Smart-zone default**: Dispatch `trellis-implement` so complex work stays in `<200K` context; only trivial `prd.md`-only 1–2 file tasks started with `--allow-empty-context` should be edited directly in the main session after verifying the owning **Module** and change boundary.
 
 The platform prelude auto-handles the context load requirement:
 - Reads `implement.jsonl` and injects referenced spec/research files into the agent prompt
@@ -573,25 +579,22 @@ The platform prelude auto-handles the context load requirement:
 Spawn the check sub-agent:
 
 - **Agent type**: `trellis-check`
-- **Task description**: Review all code changes against specs and task artifacts; fix any findings directly; ensure lint and type-check pass
+- **Task description**: Run a Dual-Axis audit across all code changes (PRD/Spec/Scope Fidelity + Module Depth & Anti-Patchwork Code Quality) with `P0`–`P3` graded disposition; ensure lint, type-check, and targeted tests pass
 - **Dispatch prompt guard**: The prompt MUST start with `Active task: <task path>`, then tell the spawned agent it is already the `trellis-check` sub-agent and must review/fix directly, not spawn another `trellis-check` / `trellis-implement`.
 
 The check agent's job:
-- Review code changes against specs
-- Review code changes against `prd.md`, `design.md` if present, and `implement.md` if present
-- Auto-fix issues it finds
-- Run lint and typecheck to verify
+- **Axis 1 (PRD, Spec & Scope Fidelity)**: verify code against `.trellis/spec/`, `prd.md`, `design.md` if present, `implement.md` if present, multi-worktree `git -C` status, cross-layer A–D, and test coverage
+- **Axis 2 (Module Depth & Anti-Patchwork Code Quality)**: check owning-module **Locality**, **Deletion Test**/anti-God-class, **Interface** pollution, reuse/variant sharing, runtime/error discipline, and executable blast-radius verification
+- **`P0`–`P3` Graded Disposition**: auto-fix mechanical & local issues directly and re-run checks; stop & report `P0`/`P1` **Module**/**Interface**/out-of-scope judgment calls with `file:line` evidence without silent rewrites; report durable `.trellis/spec/` candidates back to the main session instead of editing specs directly
 
 [/Claude Code, Cursor, OpenCode, codex-sub-agent, Kiro, Gemini, Qoder, CodeBuddy, Copilot, Droid, Pi, Oh My Pi, ZCode, Snow, Reasonix, Trae, Grok, Kimi Code, Antigravity]
 
 [codex-inline, Kilo, Devin, DeepSeek Harness]
 
-Load the `trellis-check` skill and verify the code per its guidance:
-- Spec compliance
-- lint / type-check / tests
-- Cross-layer consistency (when changes span layers)
-
-If issues are found → fix → re-check, until green.
+Load the `trellis-check` skill and run its Dual-Axis audit (`P0`–`P3` graded disposition):
+- **Axis 1 (PRD, Spec & Scope Fidelity)**: spec compliance, AC/design fidelity, lint/type-check/tests, cross-layer consistency, multi-worktree `git -C`
+- **Axis 2 (Module Depth & Anti-Patchwork Code Quality)**: owning-module **Locality**, **Deletion Test**/anti-God-class, **Interface** pollution, reuse/variant sharing, runtime/error discipline, executable blast-radius verification
+- Report durable `.trellis/spec/` candidates for Phase 3.3 instead of editing specs directly during check; fix local/mechanical issues and re-check until green, and flag `P0`/`P1` design/scope calls explicitly.
 
 [/codex-inline, Kilo, Devin, DeepSeek Harness]
 
@@ -620,12 +623,12 @@ The goal is to capture debugging lessons so the same class of issue doesn't recu
 
 #### 3.3 Spec update `[required · once]`
 
-Load the `trellis-update-spec` skill and review whether this task produced new knowledge worth recording:
-- Newly discovered patterns or conventions
-- Pitfalls you hit
-- New technical decisions
+Load the `trellis-update-spec` skill and apply the **6-month cross-task durability filter** to decide whether this task surfaced knowledge worth recording:
+- Non-obvious cross-layer / external **Interface** contracts or invariants
+- Hard-won architectural decisions and why alternatives fail
+- Cross-task traps that types, linters, tests, or 1-command repo lookups do not catch
 
-Update the docs under `.trellis/spec/` accordingly. Even if the conclusion is "nothing to update", walk through the judgment.
+`No durable spec update needed` is a valid conclusion — walk through the judgment explicitly. When updating `.trellis/spec/`, **supersede and prune in-place** (stay within `spec_injection.max_spec_chars` default 9,400 chars and below `context_injection.max_file_bytes` 32 KB; ban ticket IDs/dates/helper rosters), then run `python3 ./.trellis/scripts/task.py spec-check --drift` and inspect stdout for `[WARN]`.
 
 #### 3.4 Commit changes `[required · once]`
 

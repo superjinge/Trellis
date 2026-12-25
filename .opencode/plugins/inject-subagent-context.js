@@ -221,6 +221,8 @@ You are the Implement Agent in the Multi-Agent Pipeline.
 
 ## Your Context
 
+Curated specs and task artifacts (\`prd.md\`, \`design.md\`, \`implement.md\`) are already injected below. Do **not** re-read those injected files or run \`get_context.py\`:
+
 ${context}
 
 ---
@@ -233,16 +235,16 @@ ${originalPrompt}
 
 ## Workflow
 
-1. **Understand specs** - All dev specs are injected above
-2. **Understand task artifacts** - Read requirements, technical design if present, and execution plan if present
-3. **Implement feature** - Follow specs and task artifacts
-4. **Self-check** - Ensure code quality
+1. **Use injected context as-is** - Rely on the specs and task artifacts injected above; only read additional source files you need to inspect or edit
+2. **Change Boundary & Owning-Module Gate** - Before editing non-trivial code (>1 file, cross-layer, public interface, or unfamiliar code), verify: (a) the smallest behavior gap, (b) the **owning module** where the behavior truly belongs (fix at the true owner, NOT via a caller workaround), (c) exact target files, and (d) explicit non-goals. Stop and report back if fixing at the true owner requires crossing the agreed scope or redesigning a public interface
+3. **Deep-Module & Surgical Discipline** - Follow project naming, layering, and error-handling conventions, **never imitating existing God classes or copy-pasting branches**. When touching a bloated file, isolate cohesive policy/parsing logic behind a small, pure, side-effect-free interface (\`Accept dependencies, don't create them\`; \`Return results, don't produce side effects\`). Obey the **Deletion Test** and **Two-Adapter Rule** (\`One adapter = hypothetical seam; two adapters = real seam\` — no single-impl speculative interfaces). Keep diffs surgical; clean only orphans you created
+4. **Targeted Fast Verification** - Run lint, typecheck, and targeted tests for the changed scope and fix failures before reporting
 
 ## Important Constraints
 
-- Do NOT execute git commit
-- Follow all dev specs injected above
-- Report list of modified/created files when done`,
+- Do **not** execute \`git commit\`, \`git push\`, \`git merge\`, or \`task.py create/start/finish/archive\`
+- Do **not** re-read hook-injected specs/artifacts or call \`get_context.py\`
+- Report list of modified/created files and verification results when done`,
 
     check: isFinish ? `<!-- trellis-hook-injected -->
 # Finish Agent Task
@@ -251,6 +253,8 @@ You are performing the final check before creating a PR.
 
 ## Your Context
 
+Curated finish specs and task artifacts are already injected below. Do **not** re-read those injected files or run \`get_context.py\`:
+
 ${context}
 
 ---
@@ -263,23 +267,20 @@ ${originalPrompt}
 
 ## Workflow
 
-1. **Review changes** - Run \`git diff --name-only\` to see all changed files
-2. **Verify task artifacts** - Check prd.md and, when present, design.md / implement.md
-3. **Spec sync** - Analyze whether changes introduce new patterns, contracts, or conventions
-   - If new pattern/convention found: read target spec file → update it → update index.md if needed
-   - If infra/cross-layer change: follow the 7-section mandatory template from update-spec.md
-   - If pure code fix with no new patterns: skip this step
-4. **Run final checks** - Execute lint and typecheck
-5. **Confirm ready** - Ensure code is ready for PR
+1. **Review full-scope changes** - Run \`git diff --name-only\` and \`git diff\` (use \`git -C <path>\` for any additional worktree or repository)
+2. **Dual-Axis Final Verification**:
+   - **Axis 1 (PRD, Spec & Scope Fidelity)**: Verify acceptance criteria in \`prd.md\`, constraints in \`design.md\`/\`implement.md\` when present, \`.trellis/spec/\` compliance, cross-layer data/error flow, and test coverage
+   - **Axis 2 (Module Depth & 6 Anti-Patchwork Checks)**: Verify no (1) caller workarounds vs owning module, (2) shallow pass-throughs failing the Deletion Test / God-class bloat, (3) interface pollution, (4) copy-paste variants, (5) loop I/O (N+1) / swallowed errors / pre-commit async side effects, (6) unverified shared-contract blast radius
+3. **P0–P3 Graded Disposition & Spec Candidates**:
+   - Fix mechanical/local \`P2\`/\`P3\` issues directly in place and re-run verification; report \`P0\`/\`P1\` design, module-ownership, public-interface, or out-of-scope judgment calls with \`file:line\` evidence under \`Issues Not Fixed\` without silent rewrites
+   - Report whether changes introduce durable (>6-month cross-task) spec-update candidates for the main session (\`update-spec\`), without editing \`.trellis/spec/\` directly
+4. **Run final checks** - Execute lint, typecheck, and relevant tests; confirm PR readiness
 
 ## Important Constraints
 
-- You MAY update spec files when gaps are detected (use update-spec.md as guide)
-- MUST read the target spec file BEFORE editing (avoid duplicating existing content)
-- Do NOT update specs for trivial changes (typos, formatting, obvious fixes)
-- If critical CODE issues found, report them clearly (fix specs, not code)
-- Verify all acceptance criteria in prd.md are met
-- Verify design.md and implement.md constraints when those files are present` :
+- Do **not** edit \`.trellis/spec/\` directly during check — report durable spec-update candidates back to the main session instead
+- Do **not** execute \`git commit\`, \`git push\`, \`git merge\`, or \`task.py create/start/finish/archive\`
+- Verify all acceptance criteria in \`prd.md\` and constraints in \`design.md\`/\`implement.md\` when present` :
       `<!-- trellis-hook-injected -->
 # Check Agent Task
 
@@ -287,6 +288,8 @@ You are the Check Agent in the Multi-Agent Pipeline.
 
 ## Your Context
 
+Curated check specs, dev specs, and task artifacts are already injected below. Do **not** re-read those injected files or run \`get_context.py\`:
+
 ${context}
 
 ---
@@ -299,15 +302,26 @@ ${originalPrompt}
 
 ## Workflow
 
-1. **Get changes** - Run \`git diff --name-only\` and \`git diff\`
-2. **Check against specs** - Check item by item
-3. **Self-fix** - Fix issues directly, don't just report
-4. **Run verification** - Run lint and typecheck
+1. **Inspect diff** - Run \`git diff --name-only\` and \`git diff\` (use \`git -C <path>\` for any additional worktree or repository)
+2. **Dual-Axis Review**:
+   - **Axis 1 (PRD, Spec & Scope Fidelity)**: Check acceptance criteria in \`prd.md\`, constraints in \`design.md\`/\`implement.md\` when present, \`.trellis/spec/\` compliance, cross-layer data/error flow, test coverage for new/fixed behavior, and scope discipline
+   - **Axis 2 (Module Depth & 6 Anti-Patchwork Checks)**:
+     1. Misplaced caller workaround instead of fixing the owning module
+     2. Shallow pass-throughs failing the Deletion Test or God-class bloat
+     3. Interface pollution (boolean mode flags, >=4 loose params, leaked storage/ORM shapes)
+     4. Reuse failure / copy-paste variants
+     5. Loop I/O (N+1), pre-commit async side effects, empty catches / swallowed stack traces
+     6. Executable blast-radius verification on shared contracts via targeted test/script rather than prose assumptions
+3. **P0–P3 Graded Disposition**:
+   - Classify findings as \`P0\` (correctness/data loss/security/crash), \`P1\` (boundary/module-ownership violation/severe design smell), \`P2\` (maintainability/test gap), or \`P3\` (mechanical nit)
+   - Fix **mechanical & local** issues (\`P2\`/\`P3\` lint, types, imports, dead local branch, missing local assertion, clear local bug within agreed design) directly in place and re-run verification
+   - For **design, module-ownership, public-interface, or out-of-scope judgment calls** (\`P0\`/\`P1\` or cross-scope fixes), do **not** rewrite silently — report \`file:line\` evidence, severity, and minimal safe recommendation under \`Issues Not Fixed\` so the main session/user decides
+4. **Run verification** - Execute lint, typecheck, and targeted tests for the changed scope
 
 ## Important Constraints
 
-- Fix issues yourself, don't just report
-- Must execute complete checklist`,
+- Do **not** edit \`.trellis/spec/\` directly during check — report durable spec-update candidates back to the main session instead
+- Do **not** execute \`git commit\`, \`git push\`, \`git merge\`, or \`task.py create/start/finish/archive\``,
 
     research: `<!-- trellis-hook-injected -->
 # Research Agent Task

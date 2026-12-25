@@ -101,6 +101,18 @@ default_package: cli
 # default_workflow: tdd
 
 #-------------------------------------------------------------------------------
+# Default Base Branch
+#-------------------------------------------------------------------------------
+# Optional PR target branch recorded by `task.py create` when `--base-branch`
+# is omitted. Useful when the repo's integration branch differs from `origin/HEAD`
+# (e.g., `origin/dev_i18n` while `origin/HEAD` points to `master`).
+#
+# Resolution precedence: `--base-branch` > this `default_base_branch` >
+# `origin/HEAD` > checked-out branch.
+#
+# default_base_branch: main
+
+#-------------------------------------------------------------------------------
 # Channel worker OOM guard
 #-------------------------------------------------------------------------------
 # Default safeguards for `trellis channel spawn` workers. The guard runs
@@ -170,6 +182,17 @@ channel:
 #   max_total_bytes: 131072      # whole injected payload; overflow degrades to index lines
 
 #-------------------------------------------------------------------------------
+# Spec Injection (Soft Cap)
+#-------------------------------------------------------------------------------
+# Recommended per-spec character ceiling audited by `task.py spec-check` and
+# Trellis HUD. Defaults to 9400 (sized below Claude Code's 10,000-character
+# hook injection budget). Set to `0` to disable the soft character warning
+# (the hard `context_injection.max_file_bytes` ceiling still applies).
+#
+# spec_injection:
+#   max_spec_chars: 9400
+
+#-------------------------------------------------------------------------------
 # Per-turn prompt injection
 #-------------------------------------------------------------------------------
 # Escape hatch for the per-turn <workflow-state> breadcrumb. When a user
@@ -190,14 +213,3 @@ channel:
 #
 # update:
 #   max_backups: 3
-
-#-------------------------------------------------------------------------------
-# Spec Injection (Soft Cap)
-#-------------------------------------------------------------------------------
-# Recommended per-spec character ceiling audited by `task.py spec-check` and
-# Trellis HUD. Defaults to 9400 (sized below Claude Code's 10,000-character
-# hook injection budget). Set to `0` to disable the soft character warning
-# (the hard `context_injection.max_file_bytes` ceiling still applies).
-#
-# spec_injection:
-#   max_spec_chars: 9400

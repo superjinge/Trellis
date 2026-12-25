@@ -35,14 +35,16 @@ Execute these steps:
    cat .trellis/spec/guides/index.md
    ```
 
-7. **For a non-trivial task, state the change boundary before writing code.** Non-trivial means it touches more than one file, crosses a layer, changes a public interface, or edits code you did not just write. Write down:
+7. **For a non-trivial task, pass the Change Boundary & Owning-Module Gate before writing code.** Non-trivial means it touches more than one file, crosses a layer, changes a public **Interface**, or edits code you did not just write. Write down:
    - the smallest behavior gap between what happens now and what should happen
-   - where that behavior actually lives (not where it is easiest to intercept)
-   - which files you expect to change, and why each one is necessary
-   - what you are explicitly not doing in this task
-   - if a local refactor is needed, how you will show it did not change behavior
+   - which owning **Module** holds that concept (**Locality**: fix at the owning **Module**, not where it is easiest to intercept via a caller workaround)
+   - which files you expect to change, why each one is necessary, and what you are explicitly not doing in this task
+   - how the design preserves **Depth** & **Leverage**:
+     - Do **not** imitate bloated God classes or copy-paste conditional branches; isolate cohesive pure domain logic into a deep **Module** behind a narrow **Interface** (`Accept dependencies, don't create them`; `Return results, don't produce side effects`) so **The interface is the test surface**.
+     - Apply the **Deletion Test** (do not add pass-through wrappers where deleting the **Module** makes complexity vanish instead of leaking to callers) and the Two-Adapter Rule (**One adapter = hypothetical seam; two adapters = real seam** — introduce a new **Seam**/**Adapter** only when two concrete variants/implementations exist).
+     - Make surgical edits only; if a local refactor is needed, state the targeted fast verification (unit test / type-check / narrow lint) that proves behavior stayed unchanged.
 
-   A small, well-scoped change does not need this — do it directly.
+   A small, single-file, well-scoped change does not need this written gate — apply the same principles directly.
 
    If the real scope turns out to be clearly larger than this, say so and why before continuing. Do not widen the change on your own.
 

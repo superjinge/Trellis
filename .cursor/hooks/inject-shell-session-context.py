@@ -277,8 +277,8 @@ def _extract_task_subcommands(command: str) -> list[dict[str, str]]:
             ):
                 item["task_ref"] = tokens[index + 2]
             subcommands.append(item)
-        elif script_name == "get_context.py" and _is_script_invocation(tokens, index):
-            subcommands.append({"script": "get_context.py", "name": "get_context"})
+        elif script_name in {"get_context.py", "add_session.py"} and _is_script_invocation(tokens, index):
+            subcommands.append({"script": script_name, "name": script_name[:-3]})
     return subcommands
 
 
@@ -400,6 +400,15 @@ def _is_antigravity_script_path() -> bool:
     return any(part in (".agents", ".agent") for part in Path(sys.argv[0]).parts)
 
 
+def _mentions_trellis_session_script(command: str) -> bool:
+    """Fast-path pre-filter before shlex/root work: True if command mentions a session script."""
+    return (
+        "task.py" in command
+        or "get_context.py" in command
+        or "add_session.py" in command
+    )
+
+
 def _exit_noop(is_antigravity: bool) -> int:
     if is_antigravity:
         # Antigravity 1.4.1+ / 2.0 treats `{}` on PreToolUse as a fail-closed
@@ -418,6 +427,12 @@ def main() -> int:
     is_antigravity = _is_antigravity_payload(hook_input)
 
     command, response = _pending_shell_command(hook_input)
+    if not _mentions_trellis_session_script(command):
+        if response is not None:
+            print(json.dumps(response, ensure_ascii=False))
+            return 0
+        return _exit_noop(is_antigravity)
+
     subcommands = _extract_task_subcommands(command)
     if not subcommands:
         return _exit_noop(is_antigravity)
