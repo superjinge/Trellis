@@ -221,3 +221,18 @@ rsync -av --delete --exclude='__pycache__' .trellis/scripts/ packages/cli/src/te
 ```
 
 **Gotcha**: Running rsync with wrong source/destination paths can create nested garbage directories (e.g., `.trellis/scripts/packages/cli/...`). Always double-check paths before running.
+
+---
+
+## Dependency & Test Seam Classification (Anti-Pass-Through)
+
+Before introducing a wrapper, Port interface, or mock in tests, classify the dependency into one of four categories:
+
+| Category | Examples | Design & Test Boundary |
+| --- | --- | --- |
+| 1. In-process pure logic | Validators, calculators, reducers, mappers | Merge into the owning module and test through its public interface; never create a pass-through seam or mock internal helpers. |
+| 2. Local-substitutable infra | SQLite, temp filesystem, in-process bus, clock | Use a lightweight local seam (real temp dir, in-memory DB, injected clock) instead of mocking private calls. |
+| 3. Remote-but-owned service | Internal RPC/HTTP/DB boundary across processes | Define a Port + real Adapter + in-memory Adapter (two real implementations justify the seam). |
+| 4. True external third-party | Payment gateway, SaaS API, vendor webhook | Inject a Port at the boundary and mock/record only that boundary contract. |
+
+**Test hygiene — `Replace, don't layer`**: when deepening a module or deleting shallow helpers, replace obsolete helper-coupled unit tests with behavior tests at the new public interface. Do not leave redundant old tests layered beside new ones.

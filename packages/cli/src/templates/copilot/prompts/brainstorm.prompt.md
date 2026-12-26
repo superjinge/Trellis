@@ -90,6 +90,15 @@ When requirements are vague, solutions feel over-engineered, or you're about to 
 4. **Build Up from Truths**: Start with the minimum viable mechanism satisfying all truths; every added layer must cite the truth requiring it.
 5. **Validate**: Confirm it solves the original problem and verify risky assumptions before locking `design.md`.
 
+## Optional Scenario Skill Routing
+
+When a task hits a specialized planning scenario and the matching skill is installed, load it as a soft-routed helper (graceful no-op if unavailable):
+
+- **No UI mockup or ambiguous state transitions (`prototype`)**: write standalone logic/UI HTML prototypes to `{TASK_DIR}/research/<slug>-prototype.html` (or run route-mounted `?variant=A|B|C` UI prototypes inside an isolated `git worktree` on `prototype/<slug>` — never mutate product code in the main checkout while `status=planning`).
+- **Large multi-module scope (`>12` files or `>=3` modules, clear direction -> `trellis-decompose`)**: decompose into foundation seam + tracer-bullet vertical slices (or Expand-Contract batches) with `Blocked by` edges and `Consumes / Produces` interface contracts.
+- **Multi-session foggy epic (chained unknowns / black-box legacy -> `wayfinder`)**: maintain `<parent-task>/map.md` and clear frontier research/prototype/decision items before locking `design.md`.
+- **High-leverage new engine / God-class split (`codebase-design` `DESIGN-IT-TWICE`) & overloaded domain language (`domain-modeling`)**: run parallel multi-constraint interface sketches or maintain `GLOSSARY.md` / high-bar ADRs when warranted.
+
 ## Requirement Convergence Gate
 
 Before final review, verify all of the following:

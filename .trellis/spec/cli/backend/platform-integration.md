@@ -13,7 +13,7 @@ Platform support uses a **centralized registry pattern** (similar to Turborepo's
 - **Shared configurator utilities**: `src/configurators/shared.ts` — renderers (`resolvePlaceholders()`, `resolvePlaceholdersNeutral()`), resolvers (`resolveCommands()`, `resolveSkills()`, `resolveAllAsSkills()`, `resolveBundledSkills()`), map builders (`collectSkillTemplates()`, `collectBothTemplates()`, `collectSharedHooks()`), and the render/write pair (`renderTemplateMap()`, `writeTemplateMap()`). See `configurator-shared.md`
 - **Shared template utilities**: `src/templates/template-utils.ts` — `createTemplateReader()` factory that eliminates boilerplate across platform template modules
 - **Shared hooks**: `src/templates/shared-hooks/` — platform-independent Python hook scripts (session-start, inject-workflow-state, inject-subagent-context, inject-shell-session-context) written as-is to platform hook directories according to `SHARED_HOOKS_BY_PLATFORM`. Claude Code `statusLine` is not installed by default.
-- **Common templates**: `src/templates/common/` — single source of truth for commands (start, finish-work), single-file workflow skills (before-dev, brainstorm, check, break-loop, update-spec), and multi-file bundled skills (trellis-channel, trellis-meta, trellis-session-insight, trellis-spec-bootstrap) with `{{placeholder}}` resolution per platform
+- **Common templates**: `src/templates/common/` — single source of truth for commands (start, finish-work), single-file workflow skills (before-dev, brainstorm, check, break-loop, update-spec), and multi-file bundled skills (`trellis-channel`, `trellis-decompose`, `trellis-meta`, `trellis-session-insight`, `trellis-spec-bootstrap`) with `{{placeholder}}` resolution per platform (bundled skills use neutral rendering so shared `.agents/skills/` stays byte-identical)
 - **Shared utilities**: `src/utils/compare-versions.ts` — `compareVersions()` with full prerelease support (used by cli, update, migrations)
 - **Derived helpers**: `ALL_MANAGED_DIRS`, `getConfiguredPlatforms()`, etc. — consumed by update, init, hash tracking
 
@@ -271,7 +271,7 @@ Use bundled skills when a built-in skill needs files beyond `SKILL.md`, such as 
 | Helper                                                    | Contract                                                                                               |
 | --------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
 | `getBundledSkillTemplates()`                              | Recursively reads `bundled-skills/*/` and returns POSIX relative file paths under each skill directory |
-| `resolveBundledSkills(ctx)`                               | Resolves placeholders without adding frontmatter; bundled `SKILL.md` already owns frontmatter          |
+| `resolveBundledSkills(ctx)`                               | Resolves placeholders neutrally (`resolvePlaceholdersNeutral`, stripping `--platform {{CLI_FLAG}}`) without adding frontmatter; bundled `SKILL.md` already owns frontmatter |
 | `collectSkillTemplates(skillRoot, skills, bundledSkills)` | Returns single-file workflow skills **and** bundled skill files as map entries under `skillRoot`       |
 
 ##### 3. Contracts

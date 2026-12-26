@@ -33,6 +33,7 @@ independent of CLI rendering and process-control concerns.
 
 ## Pre-Development Checklist
 
+- Designing or modifying module interfaces, seams, or refactors → load and apply skill `codebase-design` (`DEEPENING.md` / `DESIGN-IT-TWICE.md` when reshaping seams)
 - Read `.trellis/spec/cli/backend/trellis-core-sdk.md` before editing
   `packages/core/**` or moving logic between CLI and core.
 - Read `.trellis/spec/cli/unit-test/conventions.md` before adding or changing
@@ -57,3 +58,5 @@ typecheck path so CLI declaration resolution is exercised:
 ```bash
 pnpm typecheck
 ```
+
+- Run skill `code-review-expert` in Headless Mode (merging matching `references/custom/INDEX.md` packs with `.trellis/spec/`) on all non-trivial / multi-file changes before Phase 3.4 commit.

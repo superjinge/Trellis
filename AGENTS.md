@@ -63,3 +63,10 @@ This project is indexed by GitNexus as **Trellis** (14336 symbols, 20870 relatio
 | Index, status, clean, wiki CLI commands | `.claude/skills/gitnexus/gitnexus-cli/SKILL.md` |
 
 <!-- gitnexus:end -->
+
+<!-- architecture-review-gates:start -->
+# Mandatory Architecture & Code Review Gates
+
+- **Before designing or modifying any module, interface, seam, or refactor**: MUST load and apply the `codebase-design` skill (`SKILL.md`, plus `DEEPENING.md` / `DESIGN-IT-TWICE.md` when reshaping interfaces or splitting modules) using its exact vocabulary (**Module**, **Interface**, **Implementation**, **Depth**, **Seam**, **Adapter**, **Leverage**, **Locality**, **Deletion Test**).
+- **After modifying code (before committing or reporting completion)**: MUST load and run `code-review-expert` (`Headless Mode` during `trellis-check` / Phase 2.2; `Interactive Mode` on direct/standalone edits) with 3-layer conditional reference loading (`references/core/` + matching `references/custom/INDEX.md` packs + `.trellis/spec/`).
+<!-- architecture-review-gates:end -->

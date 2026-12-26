@@ -493,8 +493,10 @@ export function resolveAllAsSkillsNeutral(
  * Resolve multi-file built-in skills.
  *
  * Unlike workflow skills, bundled skills already contain their own SKILL.md
- * frontmatter and may include references/assets. They are still rendered
- * through placeholder resolution so init and update get byte-identical output.
+ * frontmatter and may include references/assets. They are rendered through
+ * neutral placeholder resolution (and strip `--platform {{CLI_FLAG}}`) so
+ * every platform — including shared `.agents/skills/` writers — receives
+ * byte-identical output across init and update.
  */
 export function resolveBundledSkills(
   ctx: TemplateContext,
@@ -502,7 +504,10 @@ export function resolveBundledSkills(
   return getBundledSkillTemplates().flatMap((skill) =>
     skill.files.map((file) => ({
       relativePath: `${skill.name}/${file.relativePath}`,
-      content: resolvePlaceholders(file.content, ctx),
+      content: resolvePlaceholdersNeutral(
+        file.content.replace(/\s+--platform\s+\{\{CLI_FLAG\}\}/g, ""),
+        ctx,
+      ),
     })),
   );
 }

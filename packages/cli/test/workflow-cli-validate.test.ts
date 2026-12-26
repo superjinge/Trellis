@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 import {
   detectInstalledPlatforms,
@@ -807,5 +808,82 @@ describe("bundled templates & skills guardrail hygiene", () => {
     expect(check).toContain("Do **not** edit `.trellis/spec/` directly");
     expect(breakLoop).not.toContain("src/templates/markdown/spec/");
     expect(finishWork).not.toContain("Phase 3.4");
+  });
+
+  it("trellis-decompose bundled skill ships with DAG contract guardrails and {{PYTHON_CMD}}", () => {
+    const decompose = getBundledSkillTemplates().find(
+      (s) => s.name === "trellis-decompose",
+    );
+    expect(decompose).toBeDefined();
+
+    const skillMd = decompose?.files.find(
+      (f) => f.relativePath === "SKILL.md",
+    )?.content;
+    const patternsMd = decompose?.files.find(
+      (f) => f.relativePath === "references/decomposition-patterns.md",
+    )?.content;
+
+    expect(skillMd).toBeDefined();
+    expect(patternsMd).toBeDefined();
+    expect(skillMd).toContain("name: trellis-decompose");
+    expect(skillMd).toContain(
+      '{{PYTHON_CMD}} ./.trellis/scripts/task.py create "<child title>" --description "<one-line summary>" --slug <slug> --parent <parent-dir> --no-start',
+    );
+    expect(skillMd).toContain("Blocked by");
+    expect(skillMd).toContain("Interfaces — Produces");
+    expect(skillMd).toContain("Interfaces — Consumes");
+    expect(skillMd).toContain("references/decomposition-patterns.md");
+    expect(patternsMd).toContain("Master Task DAG");
+    expect(patternsMd).toContain("Blocked by");
+  });
+
+  it("brainstorm, check, and workflow templates include optional scenario skill soft-routing hooks", () => {
+    const skills = getSkillTemplates();
+    const brainstorm = skills.find((s) => s.name === "brainstorm")?.content ?? "";
+    const check = skills.find((s) => s.name === "check")?.content ?? "";
+
+    expect(brainstorm).toContain("## Optional Scenario Skill Routing");
+    expect(brainstorm).toContain("trellis-decompose");
+    expect(brainstorm).toContain("prototype");
+    expect(brainstorm).toContain("wayfinder");
+    expect(brainstorm).toContain("DESIGN-IT-TWICE");
+    expect(brainstorm).toContain("domain-modeling");
+
+    expect(check).toContain("## Optional Deep Stack Audit (Pre-Commit / Multi-File)");
+    expect(check).toContain("code-review-expert");
+    expect(check).toContain("references/custom/INDEX.md");
+    expect(check).toContain("Spec-Update Candidates");
+    expect(check).toContain("Custom-Reference Candidates");
+    expect(check).toContain("interrogate");
+
+    expect(workflowMdTemplate).toContain("trellis-decompose");
+    expect(workflowMdTemplate).toContain("Scenario skill: <name>");
+    expect(workflowMdTemplate).toContain("code-review-expert");
+    expect(workflowMdTemplate).not.toContain("hm-dev-self-test");
+
+    // Body parity between common/skills/{brainstorm,check}.md and copilot/prompts/{brainstorm,check}.prompt.md
+    const templatesRoot = path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      "..",
+      "src",
+      "templates",
+    );
+    for (const name of ["brainstorm", "check"] as const) {
+      const commonBody = stripFrontmatter(
+        fs.readFileSync(
+          path.join(templatesRoot, "common", "skills", `${name}.md`),
+          "utf-8",
+        ),
+      ).trim();
+      const copilotBody = stripFrontmatter(
+        fs.readFileSync(
+          path.join(templatesRoot, "copilot", "prompts", `${name}.prompt.md`),
+          "utf-8",
+        ),
+      ).trim();
+      expect(copilotBody, `${name}.prompt.md body must match common/skills/${name}.md`).toBe(
+        commonBody,
+      );
+    }
   });
 });

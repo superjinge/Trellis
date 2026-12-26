@@ -49,6 +49,7 @@ import {
 
 const BUNDLED_SKILL_NAMES = [
   "trellis-channel",
+  "trellis-decompose",
   "trellis-meta",
   "trellis-session-insight",
   "trellis-spec-bootstrap",
@@ -1729,5 +1730,19 @@ describe("configurePlatform", () => {
     expect(rawTemplate).toContain(
       "{{PYTHON_CMD}} .github/copilot/hooks/session-start.py",
     );
+  });
+
+  it("resolveBundledSkills produces byte-identical output across codex, gemini, pi, and claude contexts", () => {
+    const codexBundled = resolveBundledSkills(AI_TOOLS.codex.templateContext);
+    const geminiBundled = resolveBundledSkills(AI_TOOLS.gemini.templateContext);
+    const piBundled = resolveBundledSkills(AI_TOOLS.pi.templateContext);
+    const claudeBundled = resolveBundledSkills(
+      AI_TOOLS["claude-code"].templateContext,
+    );
+
+    expect(codexBundled.length).toBeGreaterThan(0);
+    expect(geminiBundled).toEqual(codexBundled);
+    expect(piBundled).toEqual(codexBundled);
+    expect(claudeBundled).toEqual(codexBundled);
   });
 });

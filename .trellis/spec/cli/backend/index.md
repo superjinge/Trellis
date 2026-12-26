@@ -41,6 +41,7 @@ This directory contains guidelines for backend development. Fill in each file wi
 
 Before writing backend code, read the relevant guidelines based on your task:
 
+- Designing or modifying module interfaces, seams, or refactors → load and apply skill `codebase-design` (`DEEPENING.md` / `DESIGN-IT-TWICE.md` when reshaping seams)
 - Error handling → [error-handling.md](./error-handling.md)
 - Logging → [logging-guidelines.md](./logging-guidelines.md)
 - Adding a platform → [platform-integration.md](./platform-integration.md)
@@ -81,6 +82,7 @@ After writing code, verify against these guidelines:
    ```bash
    pnpm lint && pnpm typecheck
    ```
+6. Run skill `code-review-expert` in Headless Mode (merging matching `references/custom/INDEX.md` packs with `.trellis/spec/`) on all non-trivial / multi-file changes before Phase 3.4 commit.
 
 ---
 
