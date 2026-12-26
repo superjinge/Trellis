@@ -306,6 +306,8 @@ When a user request matches one of these intents inside an active task, route fi
 
 [/codex-inline, Kilo, Devin, DeepSeek Harness]
 
+- Bundled large-scope decomposition (`>12` files or `>=3` modules) → `trellis-decompose`; phase skills (`trellis-brainstorm`, `trellis-check`) and step `1.3` soft-route optional installed scenario skills.
+
 ### Guardrails
 
 - Task creation approval is not implementation approval; implementation waits for `task.py start` after artifact review.
@@ -431,6 +433,7 @@ Curate `implement.jsonl` and `check.jsonl` so the Phase 2 sub-agents get the rig
 **What to put in**:
 - **Spec files** — `.trellis/spec/<package>/<layer>/index.md` and any specific guideline files (`error-handling.md`, `conventions.md`, etc.) relevant to this task
 - **Research files** — `{TASK_DIR}/research/*.md` that the sub-agent will need to consult
+- **Optional Phase 2 scenario skill** — when a task matches a specialized Phase 2 scenario skill (`diagnosing-bugs`, `blast-radius`, `tdd`, `frontend-design`, or a project verification skill `verify-<app>`) and that skill is installed, its `SKILL.md` path may be added to `implement.jsonl` (or named via `Scenario skill: <name>` in the 2.1 dispatch prompt); skip completely on routine tasks so `trellis-implement` stays fast.
 
 **What NOT to put in**:
 - Code files (`src/**`, `packages/**/*.ts`, etc.) — those are read by the sub-agent during implementation, not pre-registered here
@@ -598,7 +601,7 @@ Load the `trellis-check` skill and run its Dual-Axis audit (`P0`–`P3` graded d
 
 [/codex-inline, Kilo, Devin, DeepSeek Harness]
 
-**Final pass (before Phase 3.4 commit)**: the last 2.2 of a task must run full-scope, not just on the latest implement chunk. List all affected packages with `python3 ./.trellis/scripts/get_context.py --mode packages`, then load each package's spec index Quality Check section. This catches cross-layer / multi-package issues a mid-iteration local 2.2 cannot.
+**Final pass (before Phase 3.4 commit)**: the last 2.2 of a task must run full-scope, not just on the latest implement chunk. List all affected packages with `python3 ./.trellis/scripts/get_context.py --mode packages`, then load each package's spec index Quality Check section. This catches cross-layer / multi-package issues a mid-iteration local 2.2 cannot. Run `trellis-check` full-scope, including its optional pre-commit deep stack audit when `code-review-expert` is installed.
 
 #### 2.3 Rollback `[on demand]`
 

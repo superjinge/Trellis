@@ -16,7 +16,7 @@ A bundled skill is a directory under `packages/cli/src/templates/common/bundled-
 
 The Trellis CLI never touches anything that is not produced by one of its own template loaders. Anything a user drops into a platform skill root by hand is left alone.
 
-## Current Bundled Skills (v0.6.0)
+## Current Bundled Skills
 
 The set is discovered at runtime by listing directories under `templates/common/bundled-skills/`:
 
@@ -26,6 +26,7 @@ The set is discovered at runtime by listing directories under `templates/common/
 | `trellis-session-insight` | Wraps the `trellis mem` CLI so an AI knows when and how to reach into past Claude Code / Codex / Pi Agent conversation logs. |
 | `trellis-spec-bootstrap` | Platform-neutral workflow for creating or refreshing `.trellis/spec/` from the real codebase (with optional GitNexus / ABCoder integration). |
 | `trellis-channel` | Capability skill teaching an AI when to reach for `trellis channel` for multi-agent collaboration, forum/thread persistent boards, and dispatcher-wait patterns. |
+| `trellis-decompose` | Breaks down large multi-module epics or refactors into parent/child Trellis task DAGs with vertical tracer-bullet slices, Expand-Contract batches, and character-exact cross-task interface contracts. |
 
 The list is discovered at runtime, so adding a new directory under `bundled-skills/` is the only step required to register a new skill (see "Adding a New Bundled Skill" below).
 
@@ -109,7 +110,7 @@ The shape and dispatch wiring are already generic, so adding a skill requires on
 
    The `description` is what each platform's auto-trigger mechanism matches against, so it should describe the user-intent triggers, not the skill's internals.
 
-3. **Use placeholders where appropriate.** Bundled skill content runs through `resolvePlaceholders(file.content, ctx)`. Any `{{platform_name}}`, `{{python_cmd}}`, etc. token supported by `resolvePlaceholders` will be substituted per platform.
+3. **Use platform-neutral placeholders where appropriate.** Bundled skill content runs through `resolveBundledSkills(ctx)`, which strips `--platform` CLI-flag placeholders (`CLI_FLAG`) and renders via `resolvePlaceholdersNeutral(content, ctx)`. Use actual case-sensitive placeholder names such as `PYTHON_CMD` (wrapped in double braces; see `configurators/shared.ts`); avoid platform-specific flags or syntax so shared `.agents/skills/` copies stay byte-identical across Codex, Gemini CLI, Pi, Kimi, and DSH.
 
 4. **No dispatch wiring is required.** `listDirectories("bundled-skills")` discovers the new directory automatically, so all platforms receive it on the next `trellis init` or `trellis update`.
 

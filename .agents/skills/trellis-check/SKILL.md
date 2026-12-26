@@ -71,6 +71,14 @@ Run the project's lint, type-check, and test commands. Fix any failures before p
 5. **Runtime & Error Discipline**: Are there loop I/O calls (`N+1` queries/requests), pre-commit async side effects, or empty `catch` blocks / swallowed error stack traces?
 6. **Executable Blast-Radius Verification**: When changing a shared contract or **Seam**, did you run a targeted test or verification script exercising affected callers rather than relying on prose assumptions?
 
+## Optional Deep Stack Audit (Pre-Commit / Multi-File)
+
+On final pre-commit passes (`>3` files, security/concurrency/DB-sensitive changes, or PR review), if `code-review-expert` is installed, invoke its **Headless / Trellis Mode** (graceful no-op if absent):
+
+- Match changed file globs and diff tokens against `references/custom/INDEX.md` (Layer 2 cross-repo stack traps) alongside `.trellis/spec/` (Layer 3 repo rules), and enforce 100% file coverage accounting.
+- Separate discovered lessons into **Spec-Update Candidates** (repo-specific -> Phase 3.3 `.trellis/spec/`) vs **Custom-Reference Candidates** (cross-repo language/framework/DB pitfalls -> `code-review-expert/references/custom/`).
+- For critical billing, clinical, or concurrency invariants requiring executable proof, escalate to `interrogate` when installed.
+
 ---
 
 ## Step 5: `P0`–`P3` Severity Grading & Graded Disposition
