@@ -621,6 +621,30 @@ def cmd_workflow(args: argparse.Namespace) -> int:
     except ValueError:
         effective_display = str(effective)
     print(f"Effective workflow: {effective_display}")
+
+    if data.get("status") == "in_progress":
+        capabilities = get_active_workflow_capabilities(repo_root, task_dir)
+        if capabilities.require_context_manifests:
+            empty_manifests = [
+                name
+                for name in ("implement.jsonl", "check.jsonl")
+                if curated_entry_count(task_dir / name) == 0
+            ]
+            if empty_manifests:
+                try:
+                    task_rel = task_dir.relative_to(repo_root).as_posix()
+                except ValueError:
+                    task_rel = str(task_dir)
+                print(
+                    colored(
+                        f"[WARN] Active task is in_progress, target workflow requires context manifests, "
+                        f"and {' and '.join(empty_manifests)} "
+                        f"{'has' if len(empty_manifests) == 1 else 'have'} 0 curated entries. "
+                        f"Curate with `python3 ./{DIR_WORKFLOW}/scripts/task.py add-context {task_rel} implement <path> \"<why>\"` "
+                        f"and run `task.py validate {task_rel}` before dispatching sub-agents.",
+                        Colors.YELLOW,
+                    )
+                )
     return 0
 
 
