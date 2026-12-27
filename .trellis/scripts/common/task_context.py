@@ -26,6 +26,10 @@ import json
 from pathlib import Path
 
 from .config import get_context_injection_limits
+from .context_roots import (
+    resolve_allowed_context_roots,
+    resolve_context_path,
+)
 from .git import branch_exists_locally, main_worktree_root
 from .io import read_json
 from .log import Colors, colored
@@ -38,6 +42,7 @@ from .paths import (
     resolve_roots,
 )
 from .task_utils import resolve_task_dir
+from .workflow_selection import get_active_workflow_capabilities
 
 # Extensions that look like code rather than spec/research docs. Entries with
 # one of these extensions outside .trellis/spec/, docs/docs-site, or the
@@ -152,9 +157,26 @@ def cmd_add_context(args: argparse.Namespace) -> int:
         jsonl_name = f"{jsonl_name}.jsonl"
 
     jsonl_file = target_dir / jsonl_name
-    full_path = _resolve_product_or_trellis_path(
-        path, repo_root, code_root, target_dir
+    wt_dir = (
+        _validated_task_worktree_dir(repo_root, target_dir)
+        if code_root == repo_root
+        else None
     )
+    extra_roots = (wt_dir,) if wt_dir is not None else ()
+    full_path, containment_error = resolve_context_path(
+        path,
+        repo_root,
+        code_root,
+        extra_roots=extra_roots,
+    )
+    if containment_error is not None or full_path is None:
+        print(
+            colored(
+                f"Error: {containment_error or f'Disallowed context path: {path}'}",
+                Colors.RED,
+            )
+        )
+        return 1
 
     entry_type = "file"
     if full_path.is_dir():
@@ -250,11 +272,17 @@ def cmd_validate(args: argparse.Namespace) -> int:
             )
             print()
 
+    capabilities = get_active_workflow_capabilities(repo_root, target_dir)
+
     total_errors = 0
     for jsonl_name in ["implement.jsonl", "check.jsonl"]:
         jsonl_file = target_dir / jsonl_name
         errors = _validate_jsonl(
-            jsonl_file, repo_root, target_dir, code_root=code_root
+            jsonl_file,
+            repo_root,
+            target_dir,
+            code_root=code_root,
+            require_entries=capabilities.require_context_manifests,
         )
         total_errors += errors
 
@@ -283,33 +311,27 @@ def _is_exempt_from_code_file_warning(file_path: str, task_rel: str) -> bool:
     return False
 
 
-def _resolve_context_entry_path(
+def _resolve_archived_self_ref(
     file_path: str,
     repo_root: Path,
     task_dir: Path | None,
-    *,
-    code_root: Path | None = None,
-) -> Path | None:
-    """Resolve a JSONL entry, binding archived self-references to the archive copy.
+) -> tuple[bool, Path | None]:
+    """Remap an archived task's historical self-reference to its archive copy.
 
-    Exact historical self-references are remapped only for archived tasks.
-    ``None`` means the remapped path traversed or resolved outside that archive.
+    Returns ``(handled, resolved_path)``. ``(True, None)`` means the remapped
+    path traversed or resolved outside the archive directory.
     """
-    effective_code_root = code_root if code_root is not None else repo_root
-    repo_path = _resolve_product_or_trellis_path(
-        file_path, repo_root, effective_code_root, task_dir
-    )
     if task_dir is None:
-        return repo_path
+        return False, None
 
     try:
         task_parts = task_dir.resolve().relative_to(repo_root.resolve()).parts
     except ValueError:
-        return repo_path
+        return False, None
 
     archive_prefix = (DIR_WORKFLOW, DIR_TASKS, DIR_ARCHIVE)
     if len(task_parts) != 5 or task_parts[:3] != archive_prefix:
-        return repo_path
+        return False, None
 
     year_month = task_parts[3]
     if (
@@ -318,7 +340,7 @@ def _resolve_context_entry_path(
         or not year_month[:4].isdigit()
         or not year_month[5:].isdigit()
     ):
-        return repo_path
+        return False, None
 
     historical_root = f"{DIR_WORKFLOW}/{DIR_TASKS}/{task_dir.name}"
     posix_path = file_path.replace("\\", "/")
@@ -330,17 +352,41 @@ def _resolve_context_entry_path(
             relative_path = relative_path[:-1]
         relative_parts = tuple(relative_path.split("/")) if relative_path else ()
         if any(part in ("", ".", "..") for part in relative_parts):
-            return None
+            return True, None
     else:
-        return repo_path
+        return False, None
 
     try:
         archive_root = task_dir.resolve()
         resolved_path = task_dir.joinpath(*relative_parts).resolve()
         resolved_path.relative_to(archive_root)
     except (OSError, RuntimeError, ValueError):
-        return None
-    return resolved_path
+        return True, None
+    return True, resolved_path
+
+
+def _resolve_context_entry_path(
+    file_path: str,
+    repo_root: Path,
+    task_dir: Path | None,
+    *,
+    code_root: Path | None = None,
+    extra_roots: tuple[Path, ...] = (),
+    allowed_roots: tuple[str, ...] | None = None,
+) -> tuple[Path | None, str | None]:
+    """Resolve a JSONL entry with archive remapping and unified containment."""
+    handled, archived_path = _resolve_archived_self_ref(file_path, repo_root, task_dir)
+    if handled:
+        return archived_path, None
+
+    effective_code_root = code_root if code_root is not None else repo_root
+    return resolve_context_path(
+        file_path,
+        repo_root,
+        effective_code_root,
+        extra_roots=extra_roots,
+        allowed_roots=allowed_roots,
+    )
 
 
 def _validate_jsonl(
@@ -349,6 +395,7 @@ def _validate_jsonl(
     task_dir: Path | None = None,
     *,
     code_root: Path | None = None,
+    require_entries: bool = True,
 ) -> int:
     """Validate a single JSONL file.
 
@@ -357,11 +404,12 @@ def _validate_jsonl(
     accepting them here would pass locally and fail later. Other rows without
     a ``file`` field are skipped silently, matching what consumers do.
 
-    Beyond hard errors (missing file/dir, invalid JSON), this also prints
-    non-blocking hygiene warnings (never counted in ``errors``, never change
-    the exit code): entries that look like code files rather than
-    spec/research docs, and entries whose file size exceeds the configured
-    sub-agent context injection cap (``context_injection.max_file_bytes``).
+    Beyond hard errors (missing file/dir, disallowed external path, invalid
+    JSON), this also prints non-blocking hygiene warnings (never counted in
+    ``errors``, never change the exit code): entries that look like code files
+    rather than spec/research docs, and entries whose file size exceeds the
+    configured sub-agent context injection cap
+    (``context_injection.max_file_bytes``).
     """
     file_name = jsonl_file.name
     errors = 0
@@ -376,6 +424,19 @@ def _validate_jsonl(
             task_rel = task_dir.resolve().relative_to(repo_root.resolve()).as_posix()
         except ValueError:
             task_rel = ""
+
+    effective_code_root = code_root if code_root is not None else repo_root
+    wt_dir = (
+        _validated_task_worktree_dir(repo_root, task_dir)
+        if effective_code_root == repo_root
+        else None
+    )
+    extra_roots = (wt_dir,) if wt_dir is not None else ()
+    allowed_roots = resolve_allowed_context_roots(
+        repo_root,
+        effective_code_root,
+        extra_roots=extra_roots,
+    )
 
     max_file_bytes = get_context_injection_limits(repo_root).get("max_file_bytes", 0)
 
@@ -428,9 +489,21 @@ def _validate_jsonl(
             continue
 
         real_entries += 1
-        full_path = _resolve_context_entry_path(
-            file_path, repo_root, task_dir, code_root=code_root
+        full_path, containment_error = _resolve_context_entry_path(
+            file_path,
+            repo_root,
+            task_dir,
+            code_root=effective_code_root,
+            extra_roots=extra_roots,
+            allowed_roots=allowed_roots,
         )
+        if containment_error is not None:
+            print(
+                f"  {colored(f'{file_name}:{line_num}: {containment_error}', Colors.RED)}"
+            )
+            errors += 1
+            continue
+
         if entry_type == "directory":
             if full_path is None or not full_path.is_dir():
                 print(f"  {colored(f'{file_name}:{line_num}: Directory not found: {file_path}', Colors.RED)}")
@@ -470,6 +543,11 @@ def _validate_jsonl(
                 print(f"  {colored(warning_message, Colors.YELLOW)}")
 
     if errors == 0 and real_entries == 0:
+        if not require_entries:
+            print(
+                f"  {colored(f'{file_name}: ✓ (0 entries — empty manifest allowed by workflow)', Colors.GREEN)}"
+            )
+            return 0
         # Seed-only / empty manifest: sub-agents dispatched for this task
         # would run with zero spec context (#573). Silent-green here is how
         # more than half the tasks in the report ended up uncurated.

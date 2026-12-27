@@ -482,9 +482,11 @@ def truncate_utf8(data: bytes, cap: int) -> bytes:
             seq_len = 4
         else:
             seq_len = 1
-        # Drop the lead byte too if its full sequence didn't fit.
-        if (i - 1) + seq_len > len(truncated):
-            i -= 1
+        # If the multi-byte sequence completes cleanly within `cap`, keep all
+        # of `truncated`; otherwise drop the incomplete sequence (lead + tail).
+        if (i - 1) + seq_len <= len(truncated):
+            return truncated
+        return truncated[: i - 1]
 
     return truncated[:i]
 
@@ -505,6 +507,27 @@ class _Budget:
         self.used += size
 
 
+_FALLBACK_GLOBAL_SKILL_REL_PATHS: tuple[tuple[str, ...], ...] = (
+    (".gemini", "config", "skills"),
+    (".gemini", "antigravity", "skills"),
+    (".claude", "skills"),
+    (".cursor", "skills"),
+    (".agents", "skills"),
+    (".codex", "skills"),
+    (".pi", "agent", "skills"),
+    (".config", "opencode", "skills"),
+    ("Library", "Application Support", "com.ai-toolbox", "skills"),
+    (".config", "com.ai-toolbox", "skills"),
+    (".local", "share", "com.ai-toolbox", "skills"),
+)
+
+
+def _expand_user_path(raw_path: str) -> str:
+    if raw_path == "~" or raw_path.startswith("~/") or raw_path.startswith("~\\"):
+        return os.path.expanduser(raw_path)
+    return raw_path
+
+
 def _real_path_contained(base_real: str, target_real: str) -> bool:
     """Whether an already-realpath'd target sits under an already-realpath'd base.
 
@@ -517,28 +540,144 @@ def _real_path_contained(base_real: str, target_real: str) -> bool:
         return False
 
 
-def _read_file_bytes(base_path: str, file_path: str) -> bytes | None:
-    """Read raw file bytes, return None if file doesn't exist."""
-    full_path = os.path.join(base_path, file_path)
+def _fallback_parse_trusted_dirs(trellis_root: str) -> list[str]:
+    cfg_path = os.path.join(trellis_root, DIR_WORKFLOW, "config.yaml")
+    if not os.path.isfile(cfg_path):
+        return []
     try:
-        root_real = os.path.realpath(base_path)
-        # `.trellis` may itself be a symlink into a store outside the repo
-        # (#567); its real location is a second legitimate containment base.
-        workflow_real = os.path.realpath(os.path.join(base_path, ".trellis"))
-        full_real = os.path.realpath(full_path)
-        if not _real_path_contained(root_real, full_real) and not (
-            _real_path_contained(workflow_real, full_real)
-        ):
-            return None
+        content = Path(cfg_path).read_text(encoding="utf-8")
     except OSError:
-        return None
+        return []
+    dirs: list[str] = []
+    in_section = False
+    in_list = False
+    for raw in content.splitlines():
+        trimmed = raw.rstrip()
+        stripped = trimmed.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if not raw.startswith(" "):
+            in_section = bool(re.match(r"^(?:channel|context_injection)\s*:\s*(?:#.*)?$", stripped))
+            in_list = False
+            continue
+        if not in_section:
+            continue
+        if in_list:
+            m = re.match(r"^\s+-\s+(.+)$", trimmed)
+            if m:
+                val = re.sub(r"\s+#.*$", "", m.group(1)).strip().strip("'\"")
+                if val:
+                    dirs.append(val)
+                continue
+            in_list = False
+        if re.match(r"^\s+trusted_context_dirs\s*:\s*(?:#.*)?$", trimmed):
+            in_list = True
+    return dirs
+
+
+def _resolve_allowed_context_roots(
+    trellis_root: str,
+    code_root: str | None = None,
+) -> tuple[str, ...]:
+    scripts_dir = Path(trellis_root) / DIR_WORKFLOW / "scripts"
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    try:
+        from common.context_roots import resolve_allowed_context_roots  # type: ignore[import-not-found]
+
+        return resolve_allowed_context_roots(
+            Path(trellis_root),
+            Path(code_root) if code_root else None,
+        )
+    except Exception:
+        pass
+
+    roots: list[str] = []
+    seen: set[str] = set()
+
+    def _add(cand: str | Path) -> None:
+        try:
+            real = os.path.realpath(str(cand))
+        except OSError:
+            return
+        if real and real not in seen:
+            seen.add(real)
+            roots.append(real)
+
+    _add(trellis_root)
+    _add(os.path.join(trellis_root, DIR_WORKFLOW))
+    for sub in ("tasks", "workspace"):
+        sub_p = Path(trellis_root) / DIR_WORKFLOW / sub
+        try:
+            if sub_p.is_symlink():
+                _add(sub_p)
+        except OSError:
+            pass
+    if code_root:
+        _add(code_root)
+    for raw_dir in _fallback_parse_trusted_dirs(trellis_root):
+        expanded = _expand_user_path(raw_dir)
+        cand = expanded if os.path.isabs(expanded) else os.path.join(trellis_root, expanded)
+        _add(cand)
+    home = Path(os.path.expanduser("~"))
+    for parts in _FALLBACK_GLOBAL_SKILL_REL_PATHS:
+        _add(home.joinpath(*parts))
+    appdata = os.environ.get("APPDATA", "").strip()
+    if appdata:
+        _add(Path(appdata) / "com.ai-toolbox" / "skills")
+    return tuple(roots)
+
+
+def _is_contained_in_any(target_real: str, allowed_roots: tuple[str, ...]) -> bool:
+    return any(_real_path_contained(root, target_real) for root in allowed_roots)
+
+
+def _resolve_target_path(base_path: str, file_path: str) -> str:
+    expanded = _expand_user_path(file_path)
+    if os.path.isabs(expanded):
+        return expanded
+    return os.path.join(base_path, expanded)
+
+
+def _read_file_bytes_checked(
+    base_path: str,
+    file_path: str,
+    *,
+    allowed_roots: tuple[str, ...] | None = None,
+) -> tuple[bytes | None, str | None]:
+    """Read raw file bytes with unified containment; returns ``(bytes, error_reason)``."""
+    full_path = _resolve_target_path(base_path, file_path)
+    roots = (
+        allowed_roots
+        if allowed_roots is not None
+        else _resolve_allowed_context_roots(base_path)
+    )
+    try:
+        full_real = os.path.realpath(full_path)
+        if not _is_contained_in_any(full_real, roots):
+            return None, "outside allowed context roots"
+    except OSError as exc:
+        return None, f"unresolvable path ({exc})"
     if os.path.exists(full_path) and os.path.isfile(full_path):
         try:
             with open(full_path, "rb") as f:
-                return f.read()
-        except Exception:
-            return None
-    return None
+                return f.read(), None
+        except Exception as exc:
+            return None, f"unreadable ({exc})"
+    return None, "file not found"
+
+
+def _read_file_bytes(
+    base_path: str,
+    file_path: str,
+    *,
+    allowed_roots: tuple[str, ...] | None = None,
+) -> bytes | None:
+    """Read raw file bytes, return None if file doesn't exist or escapes allowed roots."""
+    data, _ = _read_file_bytes_checked(
+        base_path, file_path, allowed_roots=allowed_roots
+    )
+    return data
 
 
 def _truncate_notice(path: str, cap: int) -> str:
@@ -621,10 +760,22 @@ def _materialize_file(
     budget: _Budget,
     *,
     display_path: str | None = None,
+    allowed_roots: tuple[str, ...] | None = None,
+    warn_on_failure: bool = False,
 ) -> str | None:
     """Read a JSONL-referenced file, apply the per-file cap, then budget it."""
-    data = _read_file_bytes(base_path, file_path)
+    data, err_reason = _read_file_bytes_checked(
+        base_path,
+        file_path,
+        allowed_roots=allowed_roots,
+    )
     if data is None:
+        if warn_on_failure:
+            print(
+                f"[inject-subagent-context] WARN: skipping context entry '{file_path}': "
+                f"{err_reason or 'unreadable'}",
+                file=sys.stderr,
+            )
         return None
 
     shown_path = display_path or file_path
@@ -652,11 +803,42 @@ def _materialize_directory(
     max_files: int = 20,
     *,
     trellis_display_root: str | None = None,
+    allowed_roots: tuple[str, ...] | None = None,
+    warn_on_failure: bool = False,
 ) -> list[str]:
     """Read all .md files in a directory, applying the same per-file and
     total caps as a single-file JSONL entry."""
-    full_path = os.path.join(base_path, dir_path)
+    full_path = _resolve_target_path(base_path, dir_path)
+    roots = (
+        allowed_roots
+        if allowed_roots is not None
+        else _resolve_allowed_context_roots(base_path)
+    )
+    try:
+        full_real = os.path.realpath(full_path)
+    except OSError as exc:
+        if warn_on_failure:
+            print(
+                f"[inject-subagent-context] WARN: skipping context directory '{dir_path}': "
+                f"unresolvable path ({exc})",
+                file=sys.stderr,
+            )
+        return []
+    if not _is_contained_in_any(full_real, roots):
+        if warn_on_failure:
+            print(
+                f"[inject-subagent-context] WARN: skipping context directory '{dir_path}': "
+                "outside allowed context roots",
+                file=sys.stderr,
+            )
+        return []
     if not os.path.exists(full_path) or not os.path.isdir(full_path):
+        if warn_on_failure:
+            print(
+                f"[inject-subagent-context] WARN: skipping context directory '{dir_path}': "
+                "directory not found",
+                file=sys.stderr,
+            )
         return []
 
     blocks: list[str] = []
@@ -679,11 +861,18 @@ def _materialize_directory(
                 limits,
                 budget,
                 display_path=shown,
+                allowed_roots=roots,
+                warn_on_failure=warn_on_failure,
             )
             if block:
                 blocks.append(block)
-    except Exception:
-        pass  # Best-effort directory materialization; skip unreadable entries.
+    except Exception as exc:
+        if warn_on_failure:
+            print(
+                f"[inject-subagent-context] WARN: skipping context directory '{dir_path}': "
+                f"unreadable ({exc})",
+                file=sys.stderr,
+            )
 
     return blocks
 
@@ -771,13 +960,19 @@ def _materialize_jsonl_entries(
     `base_path`).
     """
     product_base = code_root or base_path
+    allowed_roots = _resolve_allowed_context_roots(base_path, product_base)
     blocks: list[str] = []
     for entry in read_jsonl_entries(base_path, jsonl_path):
         raw_file = entry["file"]
+        expanded_raw = _expand_user_path(raw_file)
         is_trellis_entry = _is_trellis_relative_path(raw_file)
         entry_base = base_path
-        if not is_trellis_entry and product_base != base_path:
-            if os.path.exists(os.path.join(product_base, raw_file)):
+        if (
+            not os.path.isabs(expanded_raw)
+            and not is_trellis_entry
+            and product_base != base_path
+        ):
+            if os.path.exists(os.path.join(product_base, expanded_raw)):
                 entry_base = product_base
         shown = _format_display_path(
             raw_file,
@@ -792,6 +987,8 @@ def _materialize_jsonl_entries(
                     limits,
                     budget,
                     trellis_display_root=trellis_display_root,
+                    allowed_roots=allowed_roots,
+                    warn_on_failure=True,
                 )
             )
         else:
@@ -802,6 +999,8 @@ def _materialize_jsonl_entries(
                 limits,
                 budget,
                 display_path=shown,
+                allowed_roots=allowed_roots,
+                warn_on_failure=True,
             )
             if block:
                 blocks.append(block)

@@ -14,16 +14,9 @@ which is why the only thing here that knows about payload variation is
 """
 from __future__ import annotations
 
-import hashlib
 import json
 import os
-import queue
-import re
-import shlex
-import subprocess
 import sys
-import threading
-import time
 from pathlib import Path
 from typing import Any
 
@@ -90,6 +83,8 @@ def _is_usable_trellis_dir(cur: Path) -> bool:
 
 
 def _probe_linked_main_worktree(cur: Path) -> Path | None:
+    import subprocess
+
     try:
         res_list = subprocess.run(
             ["git", "-c", "i18n.logOutputEncoding=UTF-8", "worktree", "list", "--porcelain"],
@@ -132,6 +127,8 @@ def _probe_linked_main_worktree(cur: Path) -> Path | None:
 
 
 def _decode_file_uri_or_local_path(raw: str, base_dir: Path) -> Path | None:
+    import re
+
     val = raw.strip()
     if not val:
         return None
@@ -569,6 +566,8 @@ def _is_script_invocation(tokens: list[str], index: int) -> bool:
 
 
 def _tokenize_shell_command(command: str) -> list[str]:
+    import shlex
+
     lexer = shlex.shlex(command, posix=os.name != "nt", punctuation_chars=True)
     lexer.whitespace_split = True
     lexer.whitespace = " \t"
@@ -653,6 +652,9 @@ def _write_ticket(
     *,
     code_root: Path | None = None,
 ) -> None:
+    import hashlib
+    import time
+
     now = time.time()
     ticket_dir = _runtime_ticket_dir(trellis_root)
     ticket_dir.mkdir(parents=True, exist_ok=True)
@@ -712,27 +714,51 @@ def _load_hook_input() -> dict:
 
     Kiro IDE `runCommand` and similar hook runners can leave stdin open while
     sending no payload. A plain `json.load(sys.stdin)` then blocks forever.
-    Normal hook runners write the complete JSON payload and close stdin, so the
-    short daemon read preserves that path while failing closed to `{}` for
-    non-piping hosts. The abandoned daemon thread is safe: interpreter
-    shutdown discards daemon threads outright (threading docs), so the
-    process exits without waiting for the pipe.
+    On POSIX we probe readability with `select` first (zero thread/queue import
+    overhead on the fast path), falling back to a short daemon-thread read on
+    Windows or non-selectable streams.
     """
-    result_queue: "queue.Queue[str | Exception]" = queue.Queue(maxsize=1)
-
-    def _read() -> None:
-        """Read all of stdin onto the queue; never raises."""
+    raw: str | Exception
+    if os.name != "nt":
         try:
-            result_queue.put(sys.stdin.read())
-        except Exception as exc:
-            result_queue.put(exc)
+            fd = sys.stdin.fileno()
+        except (AttributeError, OSError, ValueError):
+            try:
+                raw = sys.stdin.read()
+            except Exception as exc:
+                raw = exc
+        else:
+            import select
 
-    reader = threading.Thread(target=_read, daemon=True)
-    reader.start()
-    try:
-        raw = result_queue.get(timeout=0.2)
-    except queue.Empty:
-        return {}
+            try:
+                ready, _, _ = select.select([fd], [], [], 0.2)
+            except (OSError, ValueError):
+                ready = [fd]
+            if not ready:
+                return {}
+            try:
+                raw = sys.stdin.read()
+            except Exception as exc:
+                raw = exc
+    else:
+        import queue
+        import threading
+
+        result_queue: "queue.Queue[str | Exception]" = queue.Queue(maxsize=1)
+
+        def _read() -> None:
+            """Read all of stdin onto the queue; never raises."""
+            try:
+                result_queue.put(sys.stdin.read())
+            except Exception as exc:
+                result_queue.put(exc)
+
+        reader = threading.Thread(target=_read, daemon=True)
+        reader.start()
+        try:
+            raw = result_queue.get(timeout=0.2)
+        except queue.Empty:
+            return {}
 
     if isinstance(raw, Exception):
         return {}
@@ -783,11 +809,29 @@ def _mentions_trellis_session_script(command: str) -> bool:
 
 
 _GUARDED_GIT_VERBS = ("commit", "push", "merge")
+_GUARDED_INLINE_PYTHON_TOKENS = (
+    "common.task_store",
+    "common.active_task",
+    "task_store",
+    "active_task",
+    "-m task",
+    "-m add_session",
+    "-mtask",
+    "-madd_session",
+)
 
 
 def _mentions_guarded_git_command(command: str) -> bool:
     """Fast-path substring check (<0.05ms, shlex-free) for guarded child git verbs."""
     return "git" in command and any(verb in command for verb in _GUARDED_GIT_VERBS)
+
+
+def _mentions_guarded_python_command(command: str) -> bool:
+    """Fast-path substring check (<0.05ms, shlex-free) for guarded child Python commands."""
+    if any(tok in command for tok in _GUARDED_INLINE_PYTHON_TOKENS):
+        return True
+    lowered = command.lower()
+    return "python" in lowered or "pypy" in lowered
 
 
 def _ensure_scripts_on_path(trellis_root: Path | None) -> None:
@@ -880,8 +924,11 @@ def main() -> int:
 
     command, response = _pending_shell_command(hook_input)
     mentions_script = _mentions_trellis_session_script(command)
-    mentions_git_guard = is_antigravity and _mentions_guarded_git_command(command)
-    if not mentions_script and not mentions_git_guard:
+    mentions_agy_guard = is_antigravity and (
+        _mentions_guarded_git_command(command)
+        or _mentions_guarded_python_command(command)
+    )
+    if not mentions_script and not mentions_agy_guard:
         if response is not None:
             print(json.dumps(response, ensure_ascii=False))
             return 0

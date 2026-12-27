@@ -798,8 +798,10 @@ function truncateUtf8(buf: Buffer, cap: number): Buffer {
     if ((lead & 0xe0) === 0xc0) seqLen = 2;
     else if ((lead & 0xf0) === 0xe0) seqLen = 3;
     else if ((lead & 0xf8) === 0xf0) seqLen = 4;
-    // Drop the lead byte too if its full sequence didn't fit.
-    if (i - 1 + seqLen > cap) i--;
+    // Keep all `cap` bytes if the multi-byte sequence completes cleanly;
+    // otherwise drop the incomplete sequence (lead byte + continuation bytes).
+    if (i - 1 + seqLen <= cap) return buf.subarray(0, cap);
+    return buf.subarray(0, i - 1);
   }
   return buf.subarray(0, i);
 }
@@ -906,9 +908,127 @@ function budgetedBlock(
   budget.add(blockBytes);
   return block;
 }
-function readFileBytes(basePath: string, filePath: string): Buffer | null {
-  const full = join(basePath, filePath);
+const STANDARD_GLOBAL_SKILL_REL_PATHS: ReadonlyArray<readonly string[]> = [
+  [".gemini", "config", "skills"],
+  [".gemini", "antigravity", "skills"],
+  [".claude", "skills"],
+  [".cursor", "skills"],
+  [".agents", "skills"],
+  [".codex", "skills"],
+  [".pi", "agent", "skills"],
+  [".config", "opencode", "skills"],
+  ["Library", "Application Support", "com.ai-toolbox", "skills"],
+  [".config", "com.ai-toolbox", "skills"],
+  [".local", "share", "com.ai-toolbox", "skills"],
+];
+
+function expandUserPath(rawPath: string): string {
+  if (rawPath === "~") return homedir();
+  if (rawPath.startsWith("~/") || rawPath.startsWith("~\\")) {
+    return join(homedir(), rawPath.slice(2));
+  }
+  return rawPath;
+}
+
+function readTrustedContextDirs(trellisRoot: string): string[] {
+  const text = readText(join(trellisRoot, ".trellis", "config.yaml"));
+  if (!text) return [];
+  const dirs: string[] = [];
+  let inSection = false;
+  let inList = false;
+  for (const rawLine of text.split(/\r?\n/)) {
+    const trimmed = rawLine.trimEnd();
+    const stripped = trimmed.trim();
+    if (!stripped || stripped.startsWith("#")) continue;
+    if (!rawLine.startsWith(" ")) {
+      inSection = /^(?:channel|context_injection)\s*:\s*(?:#.*)?$/.test(stripped);
+      inList = false;
+      continue;
+    }
+    if (!inSection) continue;
+    if (inList) {
+      const item = trimmed.match(/^\s+-\s+(.+)$/);
+      if (item) {
+        const val = unquoteYaml(stripInlineComment(item[1]!).trim()).trim();
+        if (val) dirs.push(val);
+        continue;
+      }
+      inList = false;
+    }
+    if (/^\s+trusted_context_dirs\s*:\s*(?:#.*)?$/.test(trimmed)) {
+      inList = true;
+    }
+  }
+  return dirs;
+}
+
+function resolveAllowedContextRoots(
+  trellisRoot: string,
+  codeRoot?: string,
+): string[] {
+  const roots: string[] = [];
+  const seen = new Set<string>();
+  const addReal = (cand: string) => {
+    try {
+      const real = realpathSync(cand);
+      if (!seen.has(real)) {
+        seen.add(real);
+        roots.push(real);
+      }
+    } catch {
+      const resolved = resolve(cand);
+      if (!seen.has(resolved)) {
+        seen.add(resolved);
+        roots.push(resolved);
+      }
+    }
+  };
+  addReal(trellisRoot);
+  addReal(join(trellisRoot, ".trellis"));
+  for (const sub of ["tasks", "workspace"]) {
+    const subPath = join(trellisRoot, ".trellis", sub);
+    try {
+      if (lstatSync(subPath).isSymbolicLink()) addReal(subPath);
+    } catch {}
+  }
+  if (codeRoot) addReal(codeRoot);
+  for (const entry of readTrustedContextDirs(trellisRoot)) {
+    const expanded = expandUserPath(entry);
+    addReal(isAbsolute(expanded) ? expanded : resolve(trellisRoot, expanded));
+  }
+  const home = homedir();
+  for (const parts of STANDARD_GLOBAL_SKILL_REL_PATHS) {
+    addReal(join(home, ...parts));
+  }
+  const appData = process.env.APPDATA?.trim();
+  if (appData) addReal(join(appData, "com.ai-toolbox", "skills"));
+  return roots;
+}
+
+function isRealPathInAllowedRoots(
+  targetReal: string,
+  allowedRoots: readonly string[],
+): boolean {
+  for (const baseReal of allowedRoots) {
+    const rel = relative(baseReal, targetReal);
+    if (rel === "" || (!rel.startsWith("..") && !isAbsolute(rel))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function readFileBytes(
+  basePath: string,
+  filePath: string,
+  allowedRoots?: readonly string[],
+): Buffer | null {
+  const expanded = expandUserPath(filePath);
+  const full = isAbsolute(expanded) ? expanded : join(basePath, expanded);
+  const roots = allowedRoots ?? resolveAllowedContextRoots(basePath);
   try {
+    const fullReal = realpathSync(full);
+    if (!isRealPathInAllowedRoots(fullReal, roots)) return null;
     if (!statSync(full).isFile()) return null;
   } catch {
     return null;
@@ -925,8 +1045,9 @@ function materializeFile(
   reason: string,
   limits: ContextInjectionLimits,
   budget: ContextBudget,
+  allowedRoots?: readonly string[],
 ): string | null {
-  const data = readFileBytes(basePath, filePath);
+  const data = readFileBytes(basePath, filePath, allowedRoots);
   if (data === null) return null;
   const size = data.length;
   if (isBinaryContent(data)) {
@@ -947,8 +1068,9 @@ function materializeArtifact(
   reason: string,
   limits: ContextInjectionLimits,
   budget: ContextBudget,
+  allowedRoots?: readonly string[],
 ): string | null {
-  const data = readFileBytes(basePath, filePath);
+  const data = readFileBytes(basePath, filePath, allowedRoots);
   if (data === null) return null;
   const size = data.length;
   const cap = limits.max_artifact_bytes;
@@ -1528,17 +1650,20 @@ function buildContext(root: string, agent: string, key: string | null): string {
 
   // 1. Curated spec/research files from {agent}.jsonl (same order, budget
   //    processed first, matching Python's get_agent_context()).
+  const allowedRoots = resolveAllowedContextRoots(trellisRoot, codeRoot);
   const jsonlName = TRELLIS_AGENT_JSONL[agent] ?? "";
   const specBlocks: string[] = [];
   if (jsonlName) {
     for (const entry of readJsonlEntries(dir, jsonlName)) {
       if (entry.type === "directory") continue;
+      const expanded = expandUserPath(entry.file);
       const norm = entry.file.replace(/\\/g, "/").replace(/^(?:\.\/)+/, "");
       const isTrellisEntry = norm === ".trellis" || norm.startsWith(".trellis/");
       const entryBase =
+        !isAbsolute(expanded) &&
         !isTrellisEntry &&
         codeRoot !== trellisRoot &&
-        existsSync(join(codeRoot, entry.file))
+        existsSync(join(codeRoot, expanded))
           ? codeRoot
           : trellisRoot;
       const block = materializeFile(
@@ -1547,6 +1672,7 @@ function buildContext(root: string, agent: string, key: string | null): string {
         entry.reason,
         limits,
         budget,
+        allowedRoots,
       );
       if (block) specBlocks.push(block);
     }

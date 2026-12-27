@@ -7,7 +7,7 @@
 
 import { existsSync, lstatSync, readFileSync, appendFileSync, readdirSync, realpathSync, statSync } from "fs"
 import { dirname, isAbsolute, join, relative, resolve } from "path"
-import { platform } from "os"
+import { homedir, platform } from "os"
 import { execFileSync, execSync } from "child_process"
 import { createHash } from "crypto"
 import { Buffer, isUtf8 } from "buffer"
@@ -109,8 +109,10 @@ function truncateUtf8(buf, cap) {
     if ((lead & 0xe0) === 0xc0) seqLen = 2
     else if ((lead & 0xf0) === 0xe0) seqLen = 3
     else if ((lead & 0xf8) === 0xf0) seqLen = 4
-    // Drop the lead byte too if its full sequence didn't fit.
-    if (i - 1 + seqLen > cap) i--
+    // Keep all `cap` bytes if the multi-byte sequence completes cleanly;
+    // otherwise drop the incomplete sequence (lead byte + continuation bytes).
+    if (i - 1 + seqLen <= cap) return buf.subarray(0, cap)
+    return buf.subarray(0, i - 1)
   }
   return buf.subarray(0, i)
 }
@@ -236,10 +238,125 @@ function budgetedBlock(budget, header, plainPath, content, reason, sizeForIndex)
   return block
 }
 
-/** Read raw file bytes, return null if file doesn't exist. */
-function readFileBytes(basePath, filePath) {
-  const fullPath = isAbsolute(filePath) ? filePath : join(basePath, filePath)
+const STANDARD_GLOBAL_SKILL_REL_PATHS = [
+  [".gemini", "config", "skills"],
+  [".gemini", "antigravity", "skills"],
+  [".claude", "skills"],
+  [".cursor", "skills"],
+  [".agents", "skills"],
+  [".codex", "skills"],
+  [".pi", "agent", "skills"],
+  [".config", "opencode", "skills"],
+  ["Library", "Application Support", "com.ai-toolbox", "skills"],
+  [".config", "com.ai-toolbox", "skills"],
+  [".local", "share", "com.ai-toolbox", "skills"],
+]
+
+function expandUserPath(rawPath) {
+  if (rawPath === "~") return homedir()
+  if (rawPath.startsWith("~/") || rawPath.startsWith("~\\")) {
+    return join(homedir(), rawPath.slice(2))
+  }
+  return rawPath
+}
+
+function readTrustedContextDirs(trellisRoot) {
+  let text = null
   try {
+    text = readFileSync(join(trellisRoot, ".trellis", "config.yaml"), "utf-8")
+  } catch {
+    return []
+  }
+  if (!text) return []
+  const dirs = []
+  let inSection = false
+  let inList = false
+  for (const rawLine of text.split(/\r?\n/)) {
+    const trimmed = rawLine.trimEnd()
+    const stripped = trimmed.trim()
+    if (!stripped || stripped.startsWith("#")) continue
+    if (!rawLine.startsWith(" ")) {
+      inSection = /^(?:channel|context_injection)\s*:\s*(?:#.*)?$/.test(stripped)
+      inList = false
+      continue
+    }
+    if (!inSection) continue
+    if (inList) {
+      const item = trimmed.match(/^\s+-\s+(.+)$/)
+      if (item) {
+        const val = unquoteYaml(stripInlineComment(item[1]).trim()).trim()
+        if (val) dirs.push(val)
+        continue
+      }
+      inList = false
+    }
+    if (/^\s+trusted_context_dirs\s*:\s*(?:#.*)?$/.test(trimmed)) {
+      inList = true
+    }
+  }
+  return dirs
+}
+
+function resolveAllowedContextRoots(trellisRoot, codeRoot = null) {
+  const roots = []
+  const seen = new Set()
+  const addReal = cand => {
+    try {
+      const real = realpathSync(cand)
+      if (!seen.has(real)) {
+        seen.add(real)
+        roots.push(real)
+      }
+    } catch {
+      const resolved = resolve(cand)
+      if (!seen.has(resolved)) {
+        seen.add(resolved)
+        roots.push(resolved)
+      }
+    }
+  }
+  addReal(trellisRoot)
+  addReal(join(trellisRoot, ".trellis"))
+  for (const sub of ["tasks", "workspace"]) {
+    const subPath = join(trellisRoot, ".trellis", sub)
+    try {
+      if (lstatSync(subPath).isSymbolicLink()) addReal(subPath)
+    } catch {
+      // ignore
+    }
+  }
+  if (codeRoot) addReal(codeRoot)
+  for (const entry of readTrustedContextDirs(trellisRoot)) {
+    const expanded = expandUserPath(entry)
+    addReal(isAbsolute(expanded) ? expanded : resolve(trellisRoot, expanded))
+  }
+  const home = homedir()
+  for (const parts of STANDARD_GLOBAL_SKILL_REL_PATHS) {
+    addReal(join(home, ...parts))
+  }
+  const appData = process.env.APPDATA?.trim()
+  if (appData) addReal(join(appData, "com.ai-toolbox", "skills"))
+  return roots
+}
+
+function isRealPathInAllowedRoots(targetReal, allowedRoots) {
+  for (const baseReal of allowedRoots) {
+    const rel = relative(baseReal, targetReal)
+    if (rel === "" || (!rel.startsWith("..") && !isAbsolute(rel))) {
+      return true
+    }
+  }
+  return false
+}
+
+/** Read raw file bytes, return null if file doesn't exist or escapes allowed roots. */
+function readFileBytes(basePath, filePath, allowedRoots = null) {
+  const expanded = expandUserPath(filePath)
+  const fullPath = isAbsolute(expanded) ? expanded : join(basePath, expanded)
+  const roots = allowedRoots ?? resolveAllowedContextRoots(basePath)
+  try {
+    const fullReal = realpathSync(fullPath)
+    if (!isRealPathInAllowedRoots(fullReal, roots)) return null
     if (!statSync(fullPath).isFile()) return null
   } catch {
     return null
@@ -252,8 +369,8 @@ function readFileBytes(basePath, filePath) {
 }
 
 /** Read a JSONL-referenced file, apply the per-file cap, then budget it. */
-function materializeFile(basePath, filePath, reason, limits, budget) {
-  const data = readFileBytes(basePath, filePath)
+function materializeFile(basePath, filePath, reason, limits, budget, allowedRoots = null) {
+  const data = readFileBytes(basePath, filePath, allowedRoots)
   if (data === null) return null
 
   const size = data.length
@@ -274,12 +391,24 @@ function materializeFile(basePath, filePath, reason, limits, budget) {
  * Read all .md files in a directory, applying the same per-file and
  * total caps as a single-file JSONL entry.
  */
-function materializeDirectory(basePath, dirPath, reason, limits, budget, maxFiles = 20) {
+function materializeDirectory(
+  basePath,
+  dirPath,
+  reason,
+  limits,
+  budget,
+  maxFiles = 20,
+  allowedRoots = null,
+) {
   const blocks = []
-  const fullPath = isAbsolute(dirPath) ? dirPath : join(basePath, dirPath)
+  const expanded = expandUserPath(dirPath)
+  const fullPath = isAbsolute(expanded) ? expanded : join(basePath, expanded)
+  const roots = allowedRoots ?? resolveAllowedContextRoots(basePath)
 
   let files
   try {
+    const fullReal = realpathSync(fullPath)
+    if (!isRealPathInAllowedRoots(fullReal, roots)) return blocks
     if (!statSync(fullPath).isDirectory()) return blocks
     files = readdirSync(fullPath)
       .filter(f => f.endsWith(".md") && statSync(join(fullPath, f)).isFile())
@@ -290,7 +419,7 @@ function materializeDirectory(basePath, dirPath, reason, limits, budget, maxFile
 
   for (const filename of files.slice(0, maxFiles)) {
     const relativePath = join(dirPath, filename)
-    const block = materializeFile(basePath, relativePath, reason, limits, budget)
+    const block = materializeFile(basePath, relativePath, reason, limits, budget, roots)
     if (block) blocks.push(block)
   }
   return blocks
@@ -300,8 +429,8 @@ function materializeDirectory(basePath, dirPath, reason, limits, budget, maxFile
  * Read a task artifact (prd/design/implement.md), apply the per-artifact
  * cap, then budget it.
  */
-function materializeArtifact(basePath, filePath, headerLabel, reason, limits, budget) {
-  const data = readFileBytes(basePath, filePath)
+function materializeArtifact(basePath, filePath, headerLabel, reason, limits, budget, allowedRoots = null) {
+  const data = readFileBytes(basePath, filePath, allowedRoots)
   if (data === null) return null
 
   const size = data.length
@@ -660,6 +789,7 @@ export class TrellisContext {
     const blocks = []
     const content = this.readFile(jsonlPath)
     if (!content) return blocks
+    const allowedRoots = resolveAllowedContextRoots(this.trellisRoot, this.codeRoot)
 
     for (const line of content.split("\n")) {
       if (!line.trim()) continue
@@ -671,19 +801,21 @@ export class TrellisContext {
 
         if (!file) continue
 
+        const expanded = expandUserPath(String(file))
         const norm = String(file).replace(/\\/g, "/").replace(/^(?:\.\/)+/, "")
         const isTrellisEntry = norm === ".trellis" || norm.startsWith(".trellis/")
         const entryBase =
+          !isAbsolute(expanded) &&
           !isTrellisEntry &&
           this.codeRoot !== this.trellisRoot &&
-          existsSync(join(this.codeRoot, file))
+          existsSync(join(this.codeRoot, expanded))
             ? this.codeRoot
             : this.trellisRoot
 
         if (entryType === "directory") {
-          blocks.push(...materializeDirectory(entryBase, file, reason, limits, budget))
+          blocks.push(...materializeDirectory(entryBase, file, reason, limits, budget, 20, allowedRoots))
         } else {
-          const block = materializeFile(entryBase, file, reason, limits, budget)
+          const block = materializeFile(entryBase, file, reason, limits, budget, allowedRoots)
           if (block) blocks.push(block)
         }
       } catch {

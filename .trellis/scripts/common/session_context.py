@@ -24,12 +24,17 @@ from pathlib import Path
 
 from . import workflow_selection
 from .workflow_check import get_cached_workflow_health
-from .active_task import resolve_context_key
+from .active_task import resolve_active_task, resolve_context_key
 from .config import get_git_packages
 from .git import run_git
 from .packages_context import get_packages_section
 from .spec_check import get_spec_health_summary
-from .tasks import iter_active_tasks, load_task, get_all_statuses, children_progress
+from .tasks import (
+    iter_active_tasks,
+    load_task,
+    children_progress,
+    display_task_status,
+)
 from .paths import (
     DIR_SCRIPTS,
     DIR_SPEC,
@@ -768,9 +773,16 @@ def get_context_text(
         ),
     )
 
+    # Collect active tasks once so corrupt task.json warnings are emitted at most once
+    # and both CURRENT TASK and ACTIVE TASKS share the same status view.
+    tasks_dir = get_tasks_dir(repo_root)
+    all_tasks = {t.dir_name: t for t in iter_active_tasks(tasks_dir)}
+    all_statuses = {name: t.status for name, t in all_tasks.items()}
+
     # Current task
     lines.append("## CURRENT TASK")
-    current_task = get_current_task(repo_root)
+    active_task = resolve_active_task(repo_root)
+    current_task = active_task.task_path
     if current_task:
         current_task_dir = repo_root / current_task
         source_type, context_key, _ = get_current_task_source(repo_root)
@@ -779,44 +791,55 @@ def get_context_text(
             f"Source: {source_type}" + (f":{context_key}" if context_key else "")
         )
 
-        ct = load_task(current_task_dir)
-        if ct:
-            lines.append(f"Name: {ct.name}")
-            lines.append(f"Status: {ct.status}")
-            lines.append(f"Created: {ct.raw.get('createdAt', 'unknown')}")
-            wt_path = ct.raw.get("worktree_path")
-            if isinstance(wt_path, str) and wt_path.strip():
-                lines.append(f"Worktree: {wt_path.strip()}")
-                ct_branch = ct.raw.get("branch")
-                if isinstance(ct_branch, str) and ct_branch.strip():
-                    lines.append(f"Branch: {ct_branch.strip()}")
-            if ct.description:
-                lines.append(f"Description: {ct.description}")
+        if active_task.stale or not current_task_dir.is_dir():
+            lines.append("State: stale")
+        else:
+            try:
+                in_active_tasks = (
+                    current_task_dir.parent.resolve() == tasks_dir.resolve()
+                )
+            except OSError:
+                in_active_tasks = False
+            ct = (
+                all_tasks.get(current_task_dir.name)
+                if in_active_tasks
+                else load_task(current_task_dir)
+            )
+            if ct:
+                lines.append(f"Name: {ct.name}")
+                lines.append(f"Status: {display_task_status(ct, all_statuses)}")
+                lines.append(f"Created: {ct.raw.get('createdAt', 'unknown')}")
+                wt_path = ct.raw.get("worktree_path")
+                if isinstance(wt_path, str) and wt_path.strip():
+                    lines.append(f"Worktree: {wt_path.strip()}")
+                    ct_branch = ct.raw.get("branch")
+                    if isinstance(ct_branch, str) and ct_branch.strip():
+                        lines.append(f"Branch: {ct_branch.strip()}")
+                if ct.description:
+                    lines.append(f"Description: {ct.description}")
+            else:
+                lines.append("State: unreadable")
 
-        # Check for prd.md
-        prd_file = current_task_dir / "prd.md"
-        if prd_file.is_file():
-            lines.append("")
-            lines.append("[!] This task has prd.md - read it for task details")
+            # Check for prd.md
+            prd_file = current_task_dir / "prd.md"
+            if prd_file.is_file():
+                lines.append("")
+                lines.append("[!] This task has prd.md - read it for task details")
     else:
         lines.append("(none)")
     lines.append("")
 
     # Active tasks
     lines.append("## ACTIVE TASKS")
-    tasks_dir = get_tasks_dir(repo_root)
     task_count = 0
-
-    # Collect all task data for hierarchy display
-    all_tasks = {t.dir_name: t for t in iter_active_tasks(tasks_dir)}
-    all_statuses = {name: t.status for name, t in all_tasks.items()}
 
     def _print_task_tree(name: str, indent: int = 0) -> None:
         nonlocal task_count
         t = all_tasks[name]
         progress = children_progress(t.children, all_statuses)
+        status_label = display_task_status(t, all_statuses)
         prefix = "  " * indent
-        lines.append(f"{prefix}- {name}/ ({t.status}){progress} @{t.assignee or '-'}")
+        lines.append(f"{prefix}- {name}/ ({status_label}){progress} @{t.assignee or '-'}")
         task_count += 1
         for child in t.children:
             if child in all_tasks:
@@ -838,7 +861,8 @@ def get_context_text(
     for t in all_tasks.values():
         if t.assignee == developer and t.status != "done":
             progress = children_progress(t.children, all_statuses)
-            lines.append(f"- [{t.priority}] {t.title} ({t.status}){progress}")
+            status_label = display_task_status(t, all_statuses)
+            lines.append(f"- [{t.priority}] {t.title} ({status_label}){progress}")
             my_task_count += 1
 
     if my_task_count == 0:
@@ -933,11 +957,23 @@ def get_context_record_json(
             })
 
     # Current task
+    all_tasks_map = {t.dir_name: t for t in all_tasks_list}
     current_task_info = None
     current_task = get_current_task(repo_root)
     if current_task:
         source_type, context_key, _ = get_current_task_source(repo_root)
-        ct = load_task(repo_root / current_task)
+        current_task_dir = repo_root / current_task
+        try:
+            in_active_tasks = (
+                current_task_dir.parent.resolve() == tasks_dir.resolve()
+            )
+        except OSError:
+            in_active_tasks = False
+        ct = (
+            all_tasks_map.get(current_task_dir.name)
+            if in_active_tasks
+            else load_task(current_task_dir)
+        )
         if ct:
             current_task_info = {
                 "path": current_task,
@@ -1011,13 +1047,16 @@ def get_context_text_record(
     tasks_dir = get_tasks_dir(repo_root)
     my_task_count = 0
 
-    # Single pass — collect all tasks and filter by assignee
-    all_statuses = get_all_statuses(tasks_dir)
+    # Single pass — collect all tasks once so broken task.json warns at most once
+    all_tasks_list = list(iter_active_tasks(tasks_dir))
+    all_tasks_map = {t.dir_name: t for t in all_tasks_list}
+    all_statuses = {t.dir_name: t.status for t in all_tasks_list}
 
-    for t in iter_active_tasks(tasks_dir):
+    for t in all_tasks_list:
         if t.assignee == developer:
             progress = children_progress(t.children, all_statuses)
-            lines.append(f"- [{t.priority}] {t.title} ({t.status}){progress} — {t.dir_name}")
+            status_label = display_task_status(t, all_statuses)
+            lines.append(f"- [{t.priority}] {t.title} ({status_label}){progress} — {t.dir_name}")
             my_task_count += 1
 
     if my_task_count == 0:
@@ -1039,23 +1078,40 @@ def get_context_text_record(
 
     # CURRENT TASK
     lines.append("## CURRENT TASK")
-    current_task = get_current_task(repo_root)
+    active_task = resolve_active_task(repo_root)
+    current_task = active_task.task_path
     if current_task:
+        current_task_dir = repo_root / current_task
         source_type, context_key, _ = get_current_task_source(repo_root)
         lines.append(f"Path: {current_task}")
         lines.append(
             f"Source: {source_type}" + (f":{context_key}" if context_key else "")
         )
-        ct = load_task(repo_root / current_task)
-        if ct:
-            lines.append(f"Name: {ct.name}")
-            lines.append(f"Status: {ct.status}")
-            wt_path = ct.raw.get("worktree_path")
-            if isinstance(wt_path, str) and wt_path.strip():
-                lines.append(f"Worktree: {wt_path.strip()}")
-                ct_branch = ct.raw.get("branch")
-                if isinstance(ct_branch, str) and ct_branch.strip():
-                    lines.append(f"Branch: {ct_branch.strip()}")
+        if active_task.stale or not current_task_dir.is_dir():
+            lines.append("State: stale")
+        else:
+            try:
+                in_active_tasks = (
+                    current_task_dir.parent.resolve() == tasks_dir.resolve()
+                )
+            except OSError:
+                in_active_tasks = False
+            ct = (
+                all_tasks_map.get(current_task_dir.name)
+                if in_active_tasks
+                else load_task(current_task_dir)
+            )
+            if ct:
+                lines.append(f"Name: {ct.name}")
+                lines.append(f"Status: {display_task_status(ct, all_statuses)}")
+                wt_path = ct.raw.get("worktree_path")
+                if isinstance(wt_path, str) and wt_path.strip():
+                    lines.append(f"Worktree: {wt_path.strip()}")
+                    ct_branch = ct.raw.get("branch")
+                    if isinstance(ct_branch, str) and ct_branch.strip():
+                        lines.append(f"Branch: {ct_branch.strip()}")
+            else:
+                lines.append("State: unreadable")
     else:
         lines.append("(none)")
     lines.append("")

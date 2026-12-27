@@ -208,6 +208,38 @@ def _task_pin_variant(repo_root: Path, task_dir: Path | None) -> Path | None:
         return None
 
 
+def resolve_workflow_selection_detail(
+    repo_root: Path,
+    task_dir: Path | None = None,
+) -> tuple[str, str, Path]:
+    """Return ``(workflow_id, source, workflow_path)`` using the full precedence rule."""
+    if task_dir is not None:
+        task_wf_id = _read_task_workflow_id(task_dir)
+        pin = _task_pin_variant(repo_root, task_dir)
+        if pin is not None and task_wf_id:
+            return task_wf_id, f"task ({task_dir.name})", pin
+
+    dev_id = _developer_workflow_id(repo_root)
+    dev_variant, dev_warn = _diagnose_layer_id(
+        repo_root, f"{DIR_WORKFLOW}/.developer (workflow=)", dev_id
+    )
+    if dev_variant is not None and dev_id:
+        return dev_id, f"developer ({DIR_WORKFLOW}/.developer)", dev_variant
+    if dev_warn:
+        print(f"Warning: {dev_warn}", file=sys.stderr)
+
+    cfg_id = _config_default_id(repo_root)
+    cfg_variant, cfg_warn = _diagnose_layer_id(
+        repo_root, f"{DIR_WORKFLOW}/config.yaml (default_workflow)", cfg_id
+    )
+    if cfg_variant is not None and cfg_id:
+        return cfg_id, f"config ({DIR_WORKFLOW}/config.yaml)", cfg_variant
+    if cfg_warn:
+        print(f"Warning: {cfg_warn}", file=sys.stderr)
+
+    return "native", f"default ({DIR_WORKFLOW}/workflow.md)", _global_workflow_md(repo_root)
+
+
 def workflow_md_for_task(repo_root: Path, task_dir: Path | None) -> Path:
     """Return the workflow.md path for an already-resolved task dir (or None).
 

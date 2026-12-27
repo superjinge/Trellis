@@ -59,7 +59,7 @@ from common.io import (
     write_json,
 )
 from common.task_utils import active_task_conflict, resolve_task_dir, run_task_hooks
-from common.tasks import iter_active_tasks, children_progress
+from common.tasks import iter_active_tasks, children_progress, display_task_status
 from common.workflow_check import (
     check_workflow_file,
     cmd_workflow_check,
@@ -69,6 +69,7 @@ from common.workflow_selection import (
     DIR_WORKFLOWS,
     WORKFLOW_ID_RE,
     get_active_workflow_capabilities,
+    resolve_workflow_selection_detail,
     workflow_md_for_task,
     workflow_relative_path,
 )
@@ -408,7 +409,27 @@ def cmd_start(args: argparse.Namespace) -> int:
             _record_start_state(task_json_path, repo_root, code_root=code_root)
 
         print()
-        print(colored("The hook will now inject context from this task's jsonl files.", Colors.BLUE))
+        has_curated_entries = any(
+            (curated_entry_count(full_path / name) or 0) > 0
+            for name in ("implement.jsonl", "check.jsonl")
+        )
+        if not capabilities.require_context_manifests and not has_curated_entries:
+            print(
+                colored(
+                    "Active workflow does not require JSONL context manifests; "
+                    "task artifacts will be used directly.",
+                    Colors.BLUE,
+                )
+            )
+        elif getattr(args, "allow_empty_context", False) and not has_curated_entries:
+            print(
+                colored(
+                    "Task started with --allow-empty-context (no curated JSONL context entries).",
+                    Colors.BLUE,
+                )
+            )
+        else:
+            print(colored("The hook will now inject context from this task's jsonl files.", Colors.BLUE))
 
         run_task_hooks("after_start", task_json_path, repo_root)
         return 0
@@ -499,18 +520,33 @@ def cmd_current(args: argparse.Namespace) -> int:
 # =============================================================================
 
 def cmd_workflow(args: argparse.Namespace) -> int:
-    """Set or clear the workflow selection on an active or explicitly targeted task."""
+    """Show, set, or clear the workflow selection on an active or targeted task."""
     repo_root = get_repo_root()
 
     if args.clear and args.id:
         print(colored("Error: pass either <id> or --clear, not both", Colors.RED))
         return 1
-    if not args.clear and not args.id:
-        print(colored("Error: workflow id or --clear is required", Colors.RED))
-        print("Usage: python3 task.py workflow <id> | --clear [--task <dir>]")
-        return 1
 
     explicit_task: str | None = getattr(args, "task", None)
+
+    if not args.clear and not args.id:
+        task_dir: Path | None = None
+        if explicit_task:
+            task_dir = resolve_task_dir(explicit_task, repo_root)
+            if task_dir is None:
+                print(colored(f"Error: Task not found: {explicit_task}", Colors.RED))
+                return 1
+        else:
+            active = resolve_active_task(repo_root)
+            if active.task_path and not active.stale:
+                task_dir = repo_root / active.task_path
+        wf_id, wf_source, wf_path = resolve_workflow_selection_detail(repo_root, task_dir)
+        wf_display = workflow_relative_path(repo_root, wf_path)
+        print(f"Current workflow: {wf_id}")
+        print(f"Source: {wf_source}")
+        print(f"Path: {wf_display}")
+        return 0
+
     if explicit_task:
         task_dir = resolve_task_dir(explicit_task, repo_root)
         if task_dir is None:
@@ -593,21 +629,8 @@ def cmd_workflow(args: argparse.Namespace) -> int:
 # =============================================================================
 
 def _display_status(t, all_statuses: dict) -> str:
-    """Return the status label to show for a task in `list` output.
-
-    A parent task's stored status stays "planning" until someone runs
-    `task.py start` on the parent directly, even while its children are
-    actively being worked — a misleading label for anyone scanning the
-    list (#399 item 3). Show "active" instead when at least one child is
-    past planning; the stored status.json value is left untouched.
-    """
-    if t.status == "planning" and t.children:
-        child_in_flight = any(
-            all_statuses.get(c) not in (None, "planning") for c in t.children
-        )
-        if child_in_flight:
-            return "active"
-    return t.status
+    """Return the status label to show for a task in `list` output."""
+    return display_task_status(t, all_statuses)
 
 
 def cmd_list(args: argparse.Namespace) -> int:

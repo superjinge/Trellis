@@ -505,6 +505,7 @@ def _resolve_target(
         f"{DIR_WORKFLOW}/workflow.md",
         f"{DIR_WORKFLOW}/config.yaml",
         f"{DIR_WORKFLOW}/.developer",
+        f"{DIR_WORKFLOW}/.template-hashes.json",
     )
     is_workflow_lib = rel_posix.startswith(f"{DIR_WORKFLOW}/workflows/")
     if (is_protected_file or is_workflow_lib) and _has_symlink_inside_trellis(
@@ -621,7 +622,12 @@ def _is_workflow_md_hash_tracked(repo_root: Path) -> bool:
         return False
     if not isinstance(data, dict):
         return False
-    files_map = data.get("files") if isinstance(data.get("files"), dict) else data
+    if isinstance(data.get("hashes"), dict):
+        files_map = data["hashes"]
+    elif isinstance(data.get("files"), dict):
+        files_map = data["files"]
+    else:
+        files_map = data
     if not isinstance(files_map, dict):
         return False
     return ".trellis/workflow.md" in files_map
@@ -970,6 +976,14 @@ def evaluate_guard(
         return ("deny", symlink_deny)
     if rel_posix is None:
         return None
+
+    # 0. Auto-managed `.trellis/.template-hashes.json`
+    if rel_posix == ".trellis/.template-hashes.json":
+        return (
+            "deny",
+            "Blocked direct write to .trellis/.template-hashes.json — this file is "
+            "auto-managed by `trellis init` / `trellis update`. Do not edit it manually.",
+        )
 
     # 1. Global `.trellis/workflow.md`
     if rel_posix == ".trellis/workflow.md":
