@@ -134,18 +134,35 @@ export const PLATFORM_MANAGED_DIRS = PLATFORM_IDS.flatMap((id) =>
 /** All directories managed by Trellis (including .trellis itself) */
 export const ALL_MANAGED_DIRS = [".trellis", ...new Set(PLATFORM_MANAGED_DIRS)];
 
+function hasPlatformConfigDir(cwd: string, id: AITool): boolean {
+  if (id === "antigravity") {
+    return (
+      fs.existsSync(path.join(cwd, ".agent")) ||
+      fs.existsSync(path.join(cwd, ".agents"))
+    );
+  }
+  return fs.existsSync(path.join(cwd, AI_TOOLS[id].configDir));
+}
+
 /**
  * Detect platforms from Trellis-owned templates, not native config directories.
  *
  * A platform directory may predate Trellis. The template hash manifest records
  * only files Trellis actually wrote, while the platform template registry
  * supplies each platform's distinct file layout.
+ *
+ * When a user removes an entire platform directory (e.g. `.qoder/` or
+ * `.codex/`), omit that platform even if stale hashes remain so `trellis
+ * update` never resurrects new templates into deleted platform directories.
  */
 export function getConfiguredPlatforms(cwd: string): Set<AITool> {
   const platforms = new Set<AITool>();
   const hashes = loadHashes(cwd);
 
   for (const id of PLATFORM_IDS) {
+    if (!hasPlatformConfigDir(cwd, id)) {
+      continue;
+    }
     const configDir = AI_TOOLS[id].configDir;
     const templates = collectPlatformTemplates(id);
     const hasTrackedTemplate = [...(templates?.keys() ?? [])].some(
@@ -161,9 +178,11 @@ export function getConfiguredPlatforms(cwd: string): Set<AITool> {
   // Back-compat: Windsurf was renamed to Devin. Require Trellis ownership or
   // a Trellis-namespaced workflow so a native Windsurf directory is not enough.
   const legacyWindsurfRoot = ".windsurf/workflows";
-  const hasTrackedWindsurfTemplate = Object.keys(hashes).some((relativePath) =>
-    relativePath.startsWith(`${legacyWindsurfRoot}/trellis-`),
-  );
+  const hasTrackedWindsurfTemplate =
+    fs.existsSync(path.join(cwd, legacyWindsurfRoot)) &&
+    Object.keys(hashes).some((relativePath) =>
+      relativePath.startsWith(`${legacyWindsurfRoot}/trellis-`),
+    );
   let hasLegacyWindsurfTemplate = false;
   try {
     hasLegacyWindsurfTemplate = fs

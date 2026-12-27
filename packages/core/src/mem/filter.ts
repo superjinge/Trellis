@@ -6,8 +6,10 @@
  * needs exactly the same semantics.
  */
 
+import * as fs from "node:fs";
 import * as path from "node:path";
 
+import { resolveGitWorktreeFamily } from "./internal/paths.js";
 import type { MemFilter } from "./types.js";
 
 /** Single-point range check: `since ≤ t ≤ until`. Pass-through when `iso` is
@@ -54,16 +56,38 @@ export function inRangeOverlap(
   return true;
 }
 
+function canonicalizeForMatch(p: string): string {
+  const resolved = path.resolve(p);
+  try {
+    return fs.realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
 /** True iff `sessionCwd` is within `target` (exact match or descendant
- * directory). When `target` is undefined there is no scoping and everything
- * matches; sessions with an unknown cwd are dropped under scoping. */
+ * directory) or any linked git worktree in `target`'s worktree family.
+ * When `target` is undefined there is no scoping and everything matches;
+ * sessions with an unknown cwd are dropped under scoping. */
 export function sameProject(
   sessionCwd: string | undefined,
   target: string | undefined,
 ): boolean {
   if (!target) return true;
   if (!sessionCwd) return false;
-  const a = path.resolve(sessionCwd);
-  const b = path.resolve(target);
-  return a === b || a.startsWith(b + path.sep);
+  const sessionResolved = path.resolve(sessionCwd);
+  const sessionReal = canonicalizeForMatch(sessionCwd);
+  const family = resolveGitWorktreeFamily(target);
+  for (const root of family) {
+    const prefix = root.endsWith(path.sep) ? root : root + path.sep;
+    if (
+      sessionResolved === root ||
+      sessionResolved.startsWith(prefix) ||
+      sessionReal === root ||
+      sessionReal.startsWith(prefix)
+    ) {
+      return true;
+    }
+  }
+  return false;
 }

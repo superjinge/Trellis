@@ -79,6 +79,8 @@ _INLINE_PYTHON_FORBIDDEN_REFS: tuple[str, ...] = (
     "add_session.py",
     "common.task_store",
     "common.active_task",
+    "task_store",
+    "active_task",
 )
 
 # Git top-level options before `<verb>` that consume the following token as a value.
@@ -738,7 +740,9 @@ def find_ancestor_trellis_roots(
 
 
 def _mentions_lifecycle_script(command: str) -> bool:
-    return "task.py" in command or "add_session.py" in command
+    if any(ref in command for ref in _INLINE_PYTHON_FORBIDDEN_REFS):
+        return True
+    return "-m task" in command or "-m add_session" in command or "-mtask" in command or "-madd_session" in command
 
 
 def _mentions_guarded_git(command: str) -> bool:

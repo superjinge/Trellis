@@ -97,6 +97,26 @@ def get_all_statuses(tasks_dir: Path) -> dict[str, str]:
     return {t.dir_name: t.status for t in iter_active_tasks(tasks_dir)}
 
 
+def display_task_status(
+    task: TaskInfo,
+    all_statuses: dict[str, str],
+) -> str:
+    """Return the display status label for a task.
+
+    A parent task's stored status stays ``planning`` until someone runs
+    ``task.py start`` on the parent directly, even while its children are
+    actively being worked (#399 item 3). Show ``active`` instead when at least
+    one child is past ``planning``; the stored task.json status is untouched.
+    """
+    if task.status == "planning" and task.children:
+        child_in_flight = any(
+            all_statuses.get(c) not in (None, "planning") for c in task.children
+        )
+        if child_in_flight:
+            return "active"
+    return task.status
+
+
 def children_progress(
     children: tuple[str, ...] | list[str],
     all_statuses: dict[str, str],

@@ -835,21 +835,29 @@ def cmd_create(args: argparse.Namespace) -> int:
     print("  - Fill prd.md with requirements and acceptance criteria", file=sys.stderr)
     print("  - Lightweight task: PRD-only is valid", file=sys.stderr)
     print("  - Complex task: add design.md and implement.md before task.py start", file=sys.stderr)
+    capabilities = get_active_workflow_capabilities(repo_root, task_dir)
     if created_jsonl:
-        print(
-            "  - Curate implement.jsonl / check.jsonl (created empty) as spec/research "
-            "manifests before task.py start when sub-agents need context:",
-            file=sys.stderr,
-        )
-        print(
-            '      one JSON object per line — {"file": "<path>", "reason": "<why>"}; '
-            "spec/research docs only, no code paths",
-            file=sys.stderr,
-        )
-        print(
-            "      list available specs: python3 .trellis/scripts/get_context.py --mode packages",
-            file=sys.stderr,
-        )
+        if capabilities.require_context_manifests:
+            print(
+                "  - Curate implement.jsonl / check.jsonl (created empty) as spec/research "
+                "manifests before task.py start when sub-agents need context:",
+                file=sys.stderr,
+            )
+            print(
+                '      one JSON object per line — {"file": "<path>", "reason": "<why>"}; '
+                "spec/research docs only, no code paths",
+                file=sys.stderr,
+            )
+            print(
+                "      list available specs: python3 .trellis/scripts/get_context.py --mode packages",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                "  - Active workflow sets require_context_manifests: false "
+                "(empty implement.jsonl / check.jsonl are allowed; add entries only if needed)",
+                file=sys.stderr,
+            )
     print("  - Use /trellis:continue or phase context to decide the next step", file=sys.stderr)
     print("", file=sys.stderr)
 

@@ -1,6 +1,7 @@
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { closeSync, existsSync, fstatSync, lstatSync, openSync, readFileSync, readdirSync, realpathSync, statSync, readSync } from "node:fs";
 import { join, dirname, basename, isAbsolute, relative, resolve } from "node:path";
+import { homedir } from "node:os";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 
@@ -143,6 +144,27 @@ function isInsideRoot(root: string, candidate: string): boolean {
 // ---------------------------------------------------------------------------
 
 const AUTO_TRUST_ENTRIES = ["tasks", "workspace"];
+const STANDARD_GLOBAL_SKILL_REL_PATHS: ReadonlyArray<readonly string[]> = [
+   [".gemini", "config", "skills"],
+   [".gemini", "antigravity", "skills"],
+   [".claude", "skills"],
+   [".cursor", "skills"],
+   [".agents", "skills"],
+   [".codex", "skills"],
+   [".pi", "agent", "skills"],
+   [".config", "opencode", "skills"],
+   ["Library", "Application Support", "com.ai-toolbox", "skills"],
+   [".config", "com.ai-toolbox", "skills"],
+   [".local", "share", "com.ai-toolbox", "skills"],
+];
+
+function expandUserPath(rawPath: string): string {
+   if (rawPath === "~") return homedir();
+   if (rawPath.startsWith("~/") || rawPath.startsWith("~\\")) {
+      return join(homedir(), rawPath.slice(2));
+   }
+   return rawPath;
+}
 
 function stripTrustValue(s: string): string {
    return s.trim().replace(/\s*#.*$/, "").trim().replace(/^['"]|['"]$/g, "");
@@ -152,7 +174,7 @@ function parseChannelTrustSection(content: string): { trustedDirs: string[]; aut
    const lines = content.split("\n");
    const trustedDirs: string[] = [];
    let autoTrustSymlinks: boolean | undefined;
-   let inChannel = false;
+   let activeSection: "channel" | "context_injection" | null = null;
    let inList = false;
 
    for (const raw of lines) {
@@ -160,22 +182,27 @@ function parseChannelTrustSection(content: string): { trustedDirs: string[]; aut
       const trimmed = line.trimEnd();
       if (trimmed.trim().startsWith("#")) continue;
 
-      if (/^channel:\s*$/.test(trimmed)) {
-         inChannel = true;
+      if (/^channel:\s*(?:#.*)?$/.test(trimmed)) {
+         activeSection = "channel";
          inList = false;
          continue;
       }
-      if (!inChannel) continue;
+      if (/^context_injection:\s*(?:#.*)?$/.test(trimmed)) {
+         activeSection = "context_injection";
+         inList = false;
+         continue;
+      }
+      if (!activeSection) continue;
 
       if (trimmed.trim() !== "" && /^\S/.test(line)) {
-         inChannel = false;
+         activeSection = null;
          inList = false;
          continue;
       }
       if (trimmed.trim() === "") continue;
 
       if (inList) {
-         const item = trimmed.match(/^ {4}-\s*(.+)$/);
+         const item = trimmed.match(/^\s+-\s*(.+)$/);
          if (item) {
             const val = stripTrustValue(item[1]!);
             if (val) trustedDirs.push(val);
@@ -184,25 +211,31 @@ function parseChannelTrustSection(content: string): { trustedDirs: string[]; aut
          inList = false;
       }
 
-      if (/^ {2}trusted_context_dirs:\s*$/.test(trimmed)) {
+      if (/^ {2}trusted_context_dirs:\s*(?:#.*)?$/.test(trimmed)) {
          inList = true;
          continue;
       }
 
-      const boolMatch = trimmed.match(/^ {2}auto_trust_trellis_symlinks:\s*(.+)$/);
-      if (boolMatch) {
-         const val = stripTrustValue(boolMatch[1]!).toLowerCase();
-         if (val === "false") autoTrustSymlinks = false;
-         else if (val === "true") autoTrustSymlinks = true;
-         else process.stderr.write(`[channel] channel.auto_trust_trellis_symlinks: invalid value '${val}', ignoring\n`);
-         continue;
+      if (activeSection === "channel") {
+         const boolMatch = trimmed.match(/^ {2}auto_trust_trellis_symlinks:\s*(.+)$/);
+         if (boolMatch) {
+            const val = stripTrustValue(boolMatch[1]!).toLowerCase();
+            if (val === "false") autoTrustSymlinks = false;
+            else if (val === "true") autoTrustSymlinks = true;
+            else process.stderr.write(`[channel] channel.auto_trust_trellis_symlinks: invalid value '${val}', ignoring\n`);
+            continue;
+         }
       }
    }
 
    return { trustedDirs, autoTrustSymlinks };
 }
 
-function resolveTrustedRoots(projectRoot: string, codeRoot?: string | null): string[] {
+function resolveTrustedRoots(
+   projectRoot: string,
+   codeRoot?: string | null,
+   options?: { includeGlobalSkillRoots?: boolean },
+): string[] {
    const configPath = join(projectRoot, ".trellis", "config.yaml");
    let config: { trustedDirs: string[]; autoTrustSymlinks?: boolean } = { trustedDirs: [] };
    if (existsSync(configPath)) {
@@ -223,7 +256,8 @@ function resolveTrustedRoots(projectRoot: string, codeRoot?: string | null): str
    }
    for (const entry of config.trustedDirs) {
       try {
-         roots.push(realpathSync(resolve(projectRoot, entry)));
+         const expanded = expandUserPath(entry);
+         roots.push(realpathSync(isAbsolute(expanded) ? expanded : resolve(projectRoot, expanded)));
       } catch {
          // entry not found or invalid — skip
       }
@@ -250,6 +284,25 @@ function resolveTrustedRoots(projectRoot: string, codeRoot?: string | null): str
       }
    }
 
+   if (options?.includeGlobalSkillRoots) {
+      const home = homedir();
+      for (const parts of STANDARD_GLOBAL_SKILL_REL_PATHS) {
+         try {
+            roots.push(realpathSync(join(home, ...parts)));
+         } catch {
+            // optional global skill root does not exist on this machine
+         }
+      }
+      const appData = process.env.APPDATA?.trim();
+      if (appData) {
+         try {
+            roots.push(realpathSync(join(appData, "com.ai-toolbox", "skills")));
+         } catch {
+            // optional Windows AI Toolbox skill root
+         }
+      }
+   }
+
    return [...new Set(roots)];
 }
 
@@ -259,16 +312,17 @@ function resolveProjectFile(
    trustedRoots: string[],
    codeRoot?: string | null,
 ): string | null {
-   const norm = file.replace(/\\/g, "/").replace(/^(?:\.\/)+/, "");
+   const expanded = expandUserPath(file);
+   const norm = expanded.replace(/\\/g, "/").replace(/^(?:\.\/)+/, "");
    const isTrellisEntry = norm === ".trellis" || norm.startsWith(".trellis/");
    const bases =
-      !isTrellisEntry && codeRoot && codeRoot !== projectRoot
+      !isAbsolute(expanded) && !isTrellisEntry && codeRoot && codeRoot !== projectRoot
          ? [codeRoot, projectRoot]
          : [projectRoot];
    for (const base of bases) {
       try {
          const rootReal = realpathSync(projectRoot);
-         const targetReal = realpathSync(resolve(base, file));
+         const targetReal = realpathSync(isAbsolute(expanded) ? expanded : resolve(base, expanded));
          if (isInsideRoot(rootReal, targetReal)) return targetReal;
          if (trustedRoots.some((root) => isInsideRoot(root, targetReal))) return targetReal;
       } catch {
@@ -432,7 +486,9 @@ function taskContextInputPaths(
    agentType?: AgentType,
    codeRoot?: string | null,
 ): string[] {
-   const trustedRoots = resolveTrustedRoots(projectRoot, codeRoot);
+   const trustedRoots = resolveTrustedRoots(projectRoot, codeRoot, {
+      includeGlobalSkillRoots: true,
+   });
    const activeCodeRoot = codeRoot ?? projectRoot;
    const paths = new Set<string>([
       join(projectRoot, ".trellis", "config.yaml"),
@@ -760,7 +816,9 @@ function buildTaskContext(
    const parts: string[] = [];
    // Resolved once per call (not per referenced file) — avoids re-parsing
    // config.yaml for every jsonl row.
-   const trustedRoots = resolveTrustedRoots(projectRoot, codeRoot);
+   const trustedRoots = resolveTrustedRoots(projectRoot, codeRoot, {
+      includeGlobalSkillRoots: true,
+   });
    const limits = readContextInjectionLimits(projectRoot);
    const prefix = "<task-context>\nContext is bounded by .trellis/config.yaml. Files marked [truncated] or [omitted] remain authoritative on disk; use their required_read path before relying on missing detail.\n\n";
    const suffix = "\n</task-context>";

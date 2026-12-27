@@ -245,6 +245,188 @@ export function antigravityBrainRoots(): string[] {
   return out;
 }
 
+interface WorktreeFamilyCacheEntry {
+  dotGitPath: string;
+  dotGitMtimeMs: number;
+  worktreesDir: string | undefined;
+  worktreesMtimeMs: number | undefined;
+  roots: readonly string[];
+}
+
+const worktreeFamilyCache = new Map<string, WorktreeFamilyCacheEntry>();
+
+function safeStatMtime(target: string): number | undefined {
+  try {
+    return fs.statSync(target).mtimeMs;
+  } catch {
+    return undefined;
+  }
+}
+
+function addResolvedAndReal(
+  out: string[],
+  seen: Set<string>,
+  candidate: string,
+): void {
+  const resolved = path.resolve(candidate);
+  if (!seen.has(resolved)) {
+    seen.add(resolved);
+    out.push(resolved);
+  }
+  try {
+    const real = fs.realpathSync(resolved);
+    if (!seen.has(real)) {
+      seen.add(real);
+      out.push(real);
+    }
+  } catch {
+    // Path may not exist (e.g. pruned worktree or test fixture) — lexical path suffices.
+  }
+}
+
+function findEnclosingGitDir(
+  startDir: string,
+): { repoTop: string; dotGitPath: string; stat: fs.Stats } | undefined {
+  let cur = path.resolve(startDir);
+  while (true) {
+    const dotGitPath = path.join(cur, ".git");
+    try {
+      const stat = fs.lstatSync(dotGitPath);
+      if (stat.isDirectory() || stat.isFile()) {
+        return { repoTop: cur, dotGitPath, stat };
+      }
+    } catch {
+      // No .git at this level — walk up.
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) return undefined;
+    cur = parent;
+  }
+}
+
+/**
+ * Pure-FS linked git worktree family resolver (zero subprocess calls).
+ *
+ * Given any directory inside a git repository or linked worktree, returns the
+ * corresponding directory across the main checkout and every linked worktree
+ * belonging to the same git common dir. When `cwd` is a subdirectory of a
+ * checkout, the relative subdirectory offset is preserved so scoping never
+ * widens to unrelated sibling subdirectories.
+ *
+ * Non-git directories return `[path.resolve(cwd)]` (plus realpath if distinct).
+ */
+export function resolveGitWorktreeFamily(cwd: string): readonly string[] {
+  const resolved = path.resolve(cwd);
+  const cached = worktreeFamilyCache.get(resolved);
+  if (cached) {
+    const curDotGitMtime = safeStatMtime(cached.dotGitPath);
+    const curWtMtime = cached.worktreesDir
+      ? safeStatMtime(cached.worktreesDir)
+      : undefined;
+    if (
+      curDotGitMtime === cached.dotGitMtimeMs &&
+      curWtMtime === cached.worktreesMtimeMs
+    ) {
+      return cached.roots;
+    }
+    worktreeFamilyCache.delete(resolved);
+  }
+
+  const found = findEnclosingGitDir(resolved);
+  if (!found) {
+    const fallback: string[] = [];
+    addResolvedAndReal(fallback, new Set<string>(), resolved);
+    return fallback;
+  }
+
+  const { repoTop, dotGitPath, stat } = found;
+  const relSubpath = path.relative(repoTop, resolved);
+
+  let commonGitDir: string | undefined;
+  let mainRoot: string | undefined;
+
+  if (stat.isDirectory()) {
+    commonGitDir = dotGitPath;
+    mainRoot = repoTop;
+  } else if (stat.isFile()) {
+    try {
+      const content = fs.readFileSync(dotGitPath, "utf8");
+      const match = content.match(/^gitdir:\s*(.+)$/im);
+      if (match?.[1]) {
+        const wtGitDir = path.resolve(repoTop, match[1].trim());
+        const commondirFile = path.join(wtGitDir, "commondir");
+        if (fs.existsSync(commondirFile)) {
+          const commonRaw = fs.readFileSync(commondirFile, "utf8").trim();
+          if (commonRaw) {
+            commonGitDir = path.resolve(wtGitDir, commonRaw);
+          }
+        } else if (path.basename(path.dirname(wtGitDir)) === "worktrees") {
+          commonGitDir = path.dirname(path.dirname(wtGitDir));
+        }
+        if (commonGitDir && path.basename(commonGitDir) === ".git") {
+          mainRoot = path.dirname(commonGitDir);
+        }
+      }
+    } catch {
+      // Unreadable .git pointer — fall back to repoTop alone.
+    }
+  }
+
+  const repoRoots: string[] = [repoTop];
+  if (mainRoot) repoRoots.push(mainRoot);
+
+  const worktreesDir = commonGitDir
+    ? path.join(commonGitDir, "worktrees")
+    : undefined;
+  const worktreesMtimeMs = worktreesDir
+    ? safeStatMtime(worktreesDir)
+    : undefined;
+
+  if (worktreesDir && worktreesMtimeMs !== undefined) {
+    try {
+      const entries = fs.readdirSync(worktreesDir, { withFileTypes: true });
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue;
+        const wtEntryDir = path.join(worktreesDir, entry.name);
+        const gitdirFile = path.join(wtEntryDir, "gitdir");
+        try {
+          const raw = fs.readFileSync(gitdirFile, "utf8").trim();
+          if (!raw) continue;
+          const wtDotGit = path.resolve(wtEntryDir, raw);
+          if (path.basename(wtDotGit) === ".git") {
+            repoRoots.push(path.dirname(wtDotGit));
+          }
+        } catch {
+          // Skip malformed or transient worktree entry.
+        }
+      }
+    } catch {
+      // Unreadable worktrees directory — keep already-discovered roots.
+    }
+  }
+
+  const out: string[] = [];
+  const seen = new Set<string>();
+  addResolvedAndReal(out, seen, resolved);
+  for (const root of repoRoots) {
+    const member = relSubpath ? path.join(root, relSubpath) : root;
+    addResolvedAndReal(out, seen, member);
+  }
+
+  if (worktreeFamilyCache.size > 256) {
+    worktreeFamilyCache.clear();
+  }
+  worktreeFamilyCache.set(resolved, {
+    dotGitPath,
+    dotGitMtimeMs: stat.mtimeMs,
+    worktreesDir,
+    worktreesMtimeMs,
+    roots: out,
+  });
+
+  return out;
+}
+
 /** Lazy stack-based recursive file walk — yields every file path under
  * `root`. Missing roots and unreadable directories are skipped silently. */
 export function* walkDir(root: string): Generator<string> {

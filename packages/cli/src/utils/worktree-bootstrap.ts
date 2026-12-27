@@ -40,6 +40,18 @@ export const WORKTREE_CANDIDATE_DIRS: readonly string[] = [
 ];
 
 /**
+ * Root-level AI instruction files synced into linked worktrees when gitignored
+ * in the main checkout. Git-tracked root files are never touched.
+ */
+export const WORKTREE_CANDIDATE_ROOT_FILES: readonly string[] = [
+  "AGENTS.md",
+  "CLAUDE.md",
+  "CLAUDE.local.md",
+  "GEMINI.md",
+  ".github/copilot-instructions.md",
+];
+
+/**
  * Immediate Trellis-relevant subpaths under partially-tracked candidate dirs.
  * Deliberately excludes `worktrees` / `worktree` so nested worktree containers
  * (e.g. `.claude/worktrees/`, `.cursor/worktrees/`) are never symlinked.
@@ -255,6 +267,7 @@ function listWorktrees(cwd: string): WorktreeRecord[] | null {
  */
 export function buildWorktreeBootstrapBlock(): string {
   const candidateList = WORKTREE_CANDIDATE_DIRS.join(" ");
+  const rootFileList = WORKTREE_CANDIDATE_ROOT_FILES.join(" ");
   const tier2List = WORKTREE_TIER2_SUBPATHS.join(" ");
   const tier3CasePattern = [...WORKTREE_TIER3_CONTAINERS].join("|");
 
@@ -371,6 +384,15 @@ export function buildWorktreeBootstrapBlock(): string {
     "          ;;",
     "      esac",
     "    done",
+    "  done",
+    "",
+    `  for rfile in ${rootFileList}; do`,
+    '    [ -e "$main_repo_root/$rfile" ] || continue',
+    '    [ ! -d "$main_repo_root/$rfile" ] || continue',
+    '    [ ! -e "$worktree_real/$rfile" ] && [ ! -L "$worktree_real/$rfile" ] || continue',
+    '    if git -C "$main_repo_root" check-ignore -q -- "$rfile" 2>/dev/null; then',
+    '      _trellis_link_rel "$rfile"',
+    "    fi",
     "  done",
     "",
     '  if [ -n "$needed_excludes" ] && [ -d "$common_dir" ]; then',
@@ -639,6 +661,82 @@ export function installWorktreeBootstrapHook(
  * or whitespace remains; otherwise preserves user hook lines atomically with
  * `0o755`.
  */
+function removeManagedWorktreeRootFileSymlinks(
+  cwd: string,
+  dryRun: boolean,
+): void {
+  const records = listWorktrees(cwd);
+  const firstRecord = records?.[0];
+  if (!records || !firstRecord || firstRecord.bare) {
+    return;
+  }
+
+  const mainReal = safeRealpath(firstRecord.worktreePath);
+  const mainLexical = path.resolve(firstRecord.worktreePath);
+  if (mainReal === null) {
+    return;
+  }
+
+  for (const rec of records.slice(1)) {
+    if (rec.bare) {
+      continue;
+    }
+    const wtReal = safeRealpath(rec.worktreePath);
+    if (
+      wtReal === null ||
+      wtReal === mainReal ||
+      isEphemeralAppDataWorktree(rec.worktreePath) ||
+      isEphemeralAppDataWorktree(wtReal)
+    ) {
+      continue;
+    }
+
+    for (const relFile of WORKTREE_CANDIDATE_ROOT_FILES) {
+      const wtFile = path.join(wtReal, ...relFile.split("/"));
+      const wtLstat = lstatOrNull(wtFile);
+      if (!wtLstat?.isSymbolicLink()) {
+        continue;
+      }
+
+      const mainCandidates = new Set<string>([
+        path.join(mainReal, ...relFile.split("/")),
+        path.join(mainLexical, ...relFile.split("/")),
+      ]);
+      const mainFileReal = safeRealpath(
+        path.join(mainReal, ...relFile.split("/")),
+      );
+      if (mainFileReal !== null) {
+        mainCandidates.add(mainFileReal);
+      }
+
+      let pointsToMain = false;
+      try {
+        const rawTarget = fs.readlinkSync(wtFile);
+        const resolvedTarget = path.resolve(path.dirname(wtFile), rawTarget);
+        if (mainCandidates.has(resolvedTarget)) {
+          pointsToMain = true;
+        }
+      } catch {
+        // Ignore unreadable symlink
+      }
+      if (!pointsToMain) {
+        const wtFileReal = safeRealpath(wtFile);
+        if (wtFileReal !== null && mainCandidates.has(wtFileReal)) {
+          pointsToMain = true;
+        }
+      }
+
+      if (pointsToMain && !dryRun) {
+        try {
+          fs.unlinkSync(wtFile);
+        } catch {
+          // Best-effort cleanup of managed root-file symlink.
+        }
+      }
+    }
+  }
+}
+
 export function removeWorktreeBootstrapHook(
   cwd: string,
   options?: WorktreeHookOptions,
@@ -649,6 +747,7 @@ export function removeWorktreeBootstrapHook(
   }
 
   const dryRun = options?.dryRun === true;
+  removeManagedWorktreeRootFileSymlinks(cwd, dryRun);
   removeCommonInfoExcludeBlock(commonDir, dryRun);
 
   const hookPath = path.join(commonDir, "hooks", "post-checkout");
@@ -1025,6 +1124,51 @@ function syncSingleWorktree(
           created.push(toPosix(path.join(wtRoot, ...relLeaf.split("/"))));
         }
       }
+    }
+  }
+
+  for (const relFile of WORKTREE_CANDIDATE_ROOT_FILES) {
+    const mainFile = path.join(mainRoot, ...relFile.split("/"));
+    const mainFileStat = statOrNull(mainFile);
+    if (!mainFileStat?.isFile()) {
+      continue;
+    }
+    if (!isGitIgnored(mainRoot, relFile)) {
+      continue;
+    }
+
+    const wtFile = path.join(wtRoot, ...relFile.split("/"));
+    const wtLstat = lstatOrNull(wtFile);
+    if (wtLstat !== null) {
+      if (wtLstat.isSymbolicLink() && !dryRun) {
+        const srcReal = safeRealpath(mainFile);
+        const dstReal = safeRealpath(wtFile);
+        if (
+          srcReal !== null &&
+          srcReal === dstReal &&
+          !isGitIgnored(wtRoot, relFile)
+        ) {
+          neededExcludes.add(`/${relFile}`);
+        }
+      }
+      continue;
+    }
+
+    if (hasSymlinkAtOrUnderRoot(wtRoot, relFile)) {
+      continue;
+    }
+
+    if (
+      createWorktreeSymlink(
+        mainRoot,
+        wtRoot,
+        relFile,
+        dryRun,
+        neededExcludes,
+        pendingDirLinks,
+      )
+    ) {
+      created.push(toPosix(wtFile));
     }
   }
 

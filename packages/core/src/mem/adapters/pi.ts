@@ -26,6 +26,7 @@ import {
   PI_AGENT_DIR,
   piProjectDirFromCwd,
   piSessionRoots,
+  resolveGitWorktreeFamily,
   walkDir,
 } from "../internal/paths.js";
 import { parseTaskPyCommandsAll } from "../phase.js";
@@ -158,9 +159,21 @@ function candidateFiles(f: MemFilter): string[] {
     }
   };
 
-  for (const root of piSessionRoots(f.cwd)) {
+  const family = f.cwd ? resolveGitWorktreeFamily(f.cwd) : [];
+  const roots = new Set<string>();
+  if (family.length > 0) {
+    for (const member of family) {
+      for (const root of piSessionRoots(member)) roots.add(root);
+    }
+  } else {
+    for (const root of piSessionRoots(f.cwd)) roots.add(root);
+  }
+
+  for (const root of roots) {
     if (f.cwd && path.resolve(root) === path.resolve(defaultRoot)) {
-      pushJsonlFiles(piProjectDirFromCwd(f.cwd));
+      for (const member of family) {
+        pushJsonlFiles(piProjectDirFromCwd(member));
+      }
     } else {
       pushJsonlFiles(root);
     }

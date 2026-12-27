@@ -776,6 +776,18 @@ export function applyConfigSectionsAdded(
  * Returns true if upgrade is needed. Does NOT perform the upgrade —
  * caller should run configurePlatform("codex") after backup/confirm.
  */
+function pathExistsOrSymlink(targetPath: string): boolean {
+  if (fs.existsSync(targetPath)) {
+    return true;
+  }
+  try {
+    fs.lstatSync(targetPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function needsCodexUpgrade(cwd: string): boolean {
   if (fs.existsSync(path.join(cwd, ".codex"))) {
     return false;
@@ -787,6 +799,22 @@ function needsCodexUpgrade(cwd: string): boolean {
   // trigger the Codex backfill when a configured non-Codex platform declares
   // the marker paths in its templates.
   const hashes = loadHashes(cwd);
+
+  // Already upgraded/initialized with `.codex/` in hashes — if `.codex/` is
+  // now absent on disk, the user intentionally removed it; do not re-trigger.
+  if (Object.keys(hashes).some((key) => key.startsWith(".codex/"))) {
+    return false;
+  }
+
+  // Antigravity workspace with `.agents/hooks.json` alongside `.agents/skills`
+  // (including symlinked skills) is not a legacy Codex install.
+  if (
+    fs.existsSync(path.join(cwd, ".agents", "hooks.json")) &&
+    pathExistsOrSymlink(path.join(cwd, ".agents", "skills"))
+  ) {
+    return false;
+  }
+
   const legacyMarkers = [
     ".agents/skills/trellis-continue/SKILL.md",
     ".agents/skills/trellis-finish-work/SKILL.md",

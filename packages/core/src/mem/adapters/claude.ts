@@ -20,7 +20,11 @@ import {
   readJsonl,
   readJsonlFirst,
 } from "../internal/jsonl.js";
-import { CLAUDE_PROJECTS, claudeProjectDirFromCwd } from "../internal/paths.js";
+import {
+  CLAUDE_PROJECTS,
+  claudeProjectDirFromCwd,
+  resolveGitWorktreeFamily,
+} from "../internal/paths.js";
 import { parseTaskPyCommandsAll } from "../phase.js";
 import { searchInDialogue } from "../search.js";
 import type {
@@ -78,8 +82,11 @@ export function claudeListSessions(f: MemFilter): MemSessionInfo[] {
   // silently return 0.
   const projectDirs: string[] = f.cwd
     ? (() => {
-        const derived = claudeProjectDirFromCwd(f.cwd);
-        return fs.existsSync(derived) ? [derived] : allDirs();
+        const family = resolveGitWorktreeFamily(f.cwd);
+        const derivedDirs = [
+          ...new Set(family.map((root) => claudeProjectDirFromCwd(root))),
+        ].filter((dir) => fs.existsSync(dir));
+        return derivedDirs.length > 0 ? derivedDirs : allDirs();
       })()
     : allDirs();
 

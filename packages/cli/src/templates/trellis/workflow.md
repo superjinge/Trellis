@@ -145,8 +145,8 @@ python3 ./.trellis/scripts/get_context.py --mode continuation        # workflow-
     - Run `trellis update` after editing to push the updated template to
       downstream user projects (whole-file hash-tracked update for pristine
       native workflows)
-    - Full runtime contract:
-      .trellis/spec/cli/backend/workflow-state-contract.md
+    - Validate changes against the runtime parser contract:
+      python3 ./.trellis/scripts/task.py workflow-check
 -->
 
 ## Phase Index
@@ -424,16 +424,16 @@ Brainstorm and research can interleave freely — pause to research a technical 
 
 [Claude Code, Cursor, OpenCode, codex-sub-agent, Kiro, Gemini, Qoder, CodeBuddy, Copilot, Droid, Pi, Oh My Pi, ZCode, Snow, Reasonix, Trae, Grok, Kimi Code, Antigravity]
 
-Curate `implement.jsonl` and `check.jsonl` so the Phase 2 sub-agents get the right spec/research context. These files were seeded on `task create` with a single self-describing `_example` line; your job here is to fill in real entries.
+Curate `implement.jsonl` and `check.jsonl` so the Phase 2 sub-agents get the right spec/research context. These files are created empty on `task create`; your job here is to fill in real entries.
 
 **Location**: `{TASK_DIR}/implement.jsonl` and `{TASK_DIR}/check.jsonl` (already exist).
 
-**Format**: one JSON object per line — `{"file": "<path>", "reason": "<why>"}`. Paths are repo-root relative.
+**Format**: one JSON object per line — `{"file": "<path>", "reason": "<why>"}`. Paths are repo-root relative, or `~/...` / absolute paths inside configured `trusted_context_dirs` or standard global skill roots (e.g. `~/.gemini/config/skills/<name>/SKILL.md`, `~/.claude/skills/<name>/SKILL.md`).
 
 **What to put in**:
 - **Spec files** — `.trellis/spec/<package>/<layer>/index.md` and any specific guideline files (`error-handling.md`, `conventions.md`, etc.) relevant to this task
 - **Research files** — `{TASK_DIR}/research/*.md` that the sub-agent will need to consult
-- **Optional Phase 2 scenario skill** — when a task matches a specialized Phase 2 scenario skill (`diagnosing-bugs`, `blast-radius`, `tdd`, `frontend-design`, or a project verification skill `verify-<app>`) and that skill is installed, its `SKILL.md` path may be added to `implement.jsonl` (or named via `Scenario skill: <name>` in the 2.1 dispatch prompt); skip completely on routine tasks so `trellis-implement` stays fast.
+- **Optional Phase 2 scenario skill** — when a task matches a specialized Phase 2 scenario skill (`diagnosing-bugs`, `blast-radius`, `tdd`, `frontend-design`, or a project verification skill `verify-<app>`) and that skill is installed, its `SKILL.md` path (including `~/` global skill paths such as `~/.gemini/config/skills/<name>/SKILL.md` or `~/.claude/skills/<name>/SKILL.md`) may be added to `implement.jsonl` (or named via `Scenario skill: <name>` in the 2.1 dispatch prompt); skip completely on routine tasks so `trellis-implement` stays fast.
 
 **What NOT to put in**:
 - Code files (`src/**`, `packages/**/*.ts`, etc.) — those are read by the sub-agent during implementation, not pre-registered here
@@ -462,9 +462,7 @@ python3 ./.trellis/scripts/task.py add-context "$TASK_DIR" implement "<path>" "<
 python3 ./.trellis/scripts/task.py add-context "$TASK_DIR" check "<path>" "<reason>"
 ```
 
-Delete the seed `_example` line once real entries exist (optional — it's skipped automatically by consumers).
-
-Ready gate: both `implement.jsonl` and `check.jsonl` must contain at least one real `{"file": "...", "reason": "..."}` entry before `task.py start`. The seed `_example` row alone is not ready.
+Ready gate: both `implement.jsonl` and `check.jsonl` must contain at least one real `{"file": "...", "reason": "..."}` entry before `task.py start`. (Workflows declaring `require_context_manifests: false`, or passing `--allow-empty-context`, exempt this gate; legacy `_example` placeholder rows are rejected by `task.py validate`.)
 
 Skip this step only when both files already have real curated entries.
 
@@ -753,5 +751,5 @@ Supported events: `after_create / after_start / after_finish / after_archive`. N
 
 For the workflow state machine's runtime contract, the locations of all status writers, pseudo-statuses (`no_task` / `stale_<source_type>`), the hook reachability matrix, and other deep details, see:
 
-- `.trellis/spec/cli/backend/workflow-state-contract.md` — runtime contract + writer table + test invariants
+- `python3 ./.trellis/scripts/task.py workflow-check` — validates workflow contracts (`W01`–`W06`, `W08`) against the runtime parser
 - Platform per-turn hook `inject-workflow-state.py` (installed under the platform hook dir, e.g., `.claude/hooks/inject-workflow-state.py`, `.agents/hooks/inject-workflow-state.py`) or `.opencode/plugins/inject-workflow-state.js` — actual parser (reads the resolved workflow markdown only, no embedded text)
