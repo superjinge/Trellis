@@ -696,6 +696,24 @@ ${workflowMdTemplate}`;
       expect(wfShow.stdout).toContain("Source: task");
       expect(wfShow.stdout).toContain(".trellis/workflows/verify-only.md");
 
+      // Switching an in_progress verify-only task into a manifest-required workflow
+      // with empty manifests emits a non-blocking [WARN] (rc=0)
+      fs.writeFileSync(path.join(wfDir, "deep-craft.md"), workflowMdTemplate, "utf-8");
+      const wfSwitch = runPy(
+        repo,
+        ".trellis/scripts/task.py",
+        ["workflow", "deep-craft"],
+        { env },
+      );
+      expect(wfSwitch.status, wfSwitch.stdout + wfSwitch.stderr).toBe(0);
+      expect(wfSwitch.stdout).toContain("[WARN]");
+      expect(wfSwitch.stdout).toContain("implement.jsonl and check.jsonl");
+      expect(wfSwitch.stdout).toContain("task.py add-context");
+      // Switch back to verify-only so downstream assertions keep original fixture state
+      expect(
+        runPy(repo, ".trellis/scripts/task.py", ["workflow", "verify-only"], { env }).status,
+      ).toBe(0);
+
       // Parent task in planning with in_progress child displays (active) in get_context.py
       const parentCreate = runPy(
         repo,

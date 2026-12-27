@@ -1,0 +1,8 @@
+{
+  "version": "0.8.0-personal.5",
+  "description": "Deduplicate Pi extension turn-1 session-overview injection and warn on task.py workflow switch into manifest-required workflows with empty manifests",
+  "breaking": false,
+  "recommendMigrate": false,
+  "changelog": "**Pi Extension & Task Workflow Polish:**\n- Deduplicate `<session-overview>` on Turn 1 in the Pi extension (`before_agent_start`): seed `lastSentOv` from the startup snapshot already embedded in `systemPrompt`, saving ~1.4 KB on Turn 1 while still emitting incremental `<session-overview>` updates on later state changes or project switches without churning `systemPrompt`.\n- Emit a non-blocking `[WARN]` in `task.py workflow` when switching an already `in_progress` task into a workflow with `require_context_manifests: true` while `implement.jsonl` or `check.jsonl` still has 0 curated entries.",
+  "migrations": []
+}

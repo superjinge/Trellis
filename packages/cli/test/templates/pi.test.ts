@@ -126,6 +126,7 @@ function evaluateExtension<T>(
   Object.defineProperty(sandboxProcess, "env", { value: sandboxEnv });
   const sandbox = vm.createContext({
     Buffer,
+    Date,
     console,
     exports: moduleObject.exports,
     module: moduleObject,
@@ -386,7 +387,9 @@ describe("pi templates", () => {
     );
     expect(first.message.content).toContain("<workflow-state>");
     expect(first.message.content).toContain("Status: no_task");
-    expect(first.message.content).toContain("<session-overview>");
+    // Startup already embeds <session-overview> into systemPrompt, so turn 1
+    // must not duplicate it in the runtime message.
+    expect(first.message.content).not.toContain("<session-overview>");
 
     const second = beforeAgentStart?.(
       {
@@ -476,6 +479,31 @@ describe("pi templates", () => {
     const third = fire();
     expect(third.systemPrompt).toBe(first.systemPrompt);
     expect(third.message).toBeUndefined();
+
+    // Once turnCache expires and get_context.py reflects updated session state,
+    // <session-overview> is emitted incrementally without churning systemPrompt.
+    writeFileSync(
+      join(root, ".trellis", "scripts", "get_context.py"),
+      [
+        "#!/usr/bin/env python3",
+        "import sys",
+        "if '--mode' in sys.argv and 'phase' in sys.argv:",
+        "    print('## Phase Index\\nPhase 1: Plan')",
+        "else:",
+        "    print('SESSION CONTEXT\\nCurrent task: 07-07-cache-fix')",
+        "",
+      ].join("\n"),
+    );
+    const realNow = Date.now;
+    Date.now = () => realNow() + 2500;
+    try {
+      const fourth = fire();
+      expect(fourth.systemPrompt).toBe(first.systemPrompt);
+      expect(fourth.message?.content).toContain("<session-overview>");
+      expect(fourth.message?.content).toContain("07-07-cache-fix");
+    } finally {
+      Date.now = realNow;
+    }
   });
 
   it("keeps a native Pi session isolated from a foreign context key (#512)", () => {

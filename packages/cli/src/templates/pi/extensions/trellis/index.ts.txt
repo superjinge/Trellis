@@ -2456,6 +2456,8 @@ export default function trellisExtension(pi: {
   // key and stays byte-identical for the life of the process. Volatile state
   // travels through persisted custom messages instead (append-only history).
   const startupCtxCache = new Map<string, string>();
+  const lastSentWf = new Map<string, string>();
+  const lastSentOv = new Map<string, string>();
   const getStartupCtx = (
     k: string | null,
     turn: { ov: string },
@@ -2466,12 +2468,14 @@ export default function trellisExtension(pi: {
     if (startup === undefined) {
       startup = buildStartupContext(resolveRoot(ctx), k, turn.ov);
       startupCtxCache.set(key, startup);
+      // Startup already embeds turn.ov into systemPrompt; seed lastSentOv so
+      // turn 1 does not duplicate <session-overview> in the runtime message.
+      lastSentOv.set(key, turn.ov);
     }
     return startup;
   };
   const taskCtxSnapshot = new Map<string, string>();
   const lastSentTaskCtx = new Map<string, string>();
-  const lastSentRuntimeCtx = new Map<string, string>();
   // Session-level "most recently persisted" project root. The root-scoped
   // lastSent* maps suppress re-emission for an unchanged root, but when a
   // session switches projects (A -> B -> A) the latest persisted update
@@ -2714,19 +2718,24 @@ export default function trellisExtension(pi: {
       lastSentTaskCtx.set(key, freshTaskCtx);
     }
     const updates: string[] = [];
-    const runtimeContext = [turn.wf, turn.ov].filter(Boolean).join("\n\n");
     // Re-assert the current root's context on project switches: when the
     // session returns to an unchanged root, the root-scoped lastSent* maps
     // alone would leave the previous project's persisted update as the most
     // recent one in history.
     const prevRoot = lastPersistedRoot.get(k ?? "default");
     const switchedRoot = prevRoot !== undefined && prevRoot !== root;
-    if (
-      runtimeContext &&
-      (runtimeContext !== lastSentRuntimeCtx.get(key) || switchedRoot)
-    ) {
-      lastSentRuntimeCtx.set(key, runtimeContext);
-      updates.push(runtimeContext);
+    const wfChanged = Boolean(turn.wf) && (turn.wf !== lastSentWf.get(key) || switchedRoot);
+    const ovChanged = Boolean(turn.ov) && (turn.ov !== lastSentOv.get(key) || switchedRoot);
+    const runtimeDelta = [
+      wfChanged ? turn.wf : "",
+      ovChanged ? turn.ov : "",
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+    if (runtimeDelta) {
+      if (wfChanged) lastSentWf.set(key, turn.wf);
+      if (ovChanged) lastSentOv.set(key, turn.ov);
+      updates.push(runtimeDelta);
     }
     if (
       freshTaskCtx !== lastSentTaskCtx.get(key) ||
