@@ -1632,9 +1632,187 @@ def _format_manifest_entry(raw_entry: str, trellis_root_posix: str) -> str:
     return norm
 
 
+_BRIEF_TASK_MARKER = f"{DIR_WORKFLOW}/tasks/"
+_BRIEF_PREFIX_DELIMITERS: frozenset[str] = frozenset(
+    " \t\r\n`'\"<>()[]{},;=：，；「」【】（）"
+)
+_BRIEF_DIR_CHAR_RE = re.compile(r"[A-Za-z0-9._-]")
+_WINDOWS_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:/")
+
+
 def _read_task_json_data(task_path: Path) -> dict[str, Any]:
     data = read_json(task_path / FILE_TASK_JSON)
     return data if isinstance(data, dict) else {}
+
+
+def _extract_brief_prefix(normalized: str, marker_idx: int) -> str:
+    """Walk backward from `marker_idx` in O(k) to isolate any path prefix before `.trellis/tasks/`."""
+    if marker_idx <= 0:
+        return ""
+    if normalized[marker_idx - 1] != "/":
+        # Non-slash character immediately before `.trellis/tasks/`:
+        # delimiter -> clean relative ref; identifier char -> glued token (reject via non-empty sentinel).
+        prev = normalized[marker_idx - 1]
+        if prev in _BRIEF_PREFIX_DELIMITERS or prev == ":":
+            return ""
+        return prev
+
+    end = marker_idx - 1
+    start = end
+    while start > 0:
+        ch = normalized[start - 1]
+        if ch in _BRIEF_PREFIX_DELIMITERS:
+            break
+        if ch == ":":
+            # Allow Windows drive prefix (`C:/...`), stop on prose colon (`Task:/abs/...`).
+            if start - 2 >= 0 and normalized[start - 2].isalpha() and (
+                start - 2 == 0 or normalized[start - 3] in _BRIEF_PREFIX_DELIMITERS or normalized[start - 3] == ":"
+            ):
+                start -= 2
+            break
+        start -= 1
+    return normalized[start:end]
+
+
+def _brief_prefix_matches_root(
+    prefix: str,
+    trellis_root_real: str,
+    trellis_dir_real: str,
+) -> bool:
+    """Accept empty/`.`, or an absolute path resolving to `trellis_root` (or symlinked `.trellis`)."""
+    if not prefix or prefix == ".":
+        return True
+    if prefix.startswith("/") or _WINDOWS_DRIVE_PREFIX_RE.match(prefix):
+        try:
+            if os.path.realpath(prefix) == trellis_root_real:
+                return True
+            return os.path.realpath(os.path.join(prefix, DIR_WORKFLOW)) == trellis_dir_real
+        except OSError:
+            return False
+    return False
+
+
+def _extract_unique_brief_task_ref(
+    raw_brief: str,
+    trellis_root: Path,
+) -> str | None:
+    """Resolve an unambiguous active `.trellis/tasks/<dir>` referenced in `raw_brief`.
+
+    Scans literal `.trellis/tasks/` anchors in linear time (no regex backtracking).
+    When a brief mentions both a child task and its parent (e.g., citing a parent
+    research report), ancestor tasks are filtered out so the unique leaf child
+    wins. Ambiguous sibling mentions or cross-repo absolute paths return None.
+    """
+    normalized = raw_brief.replace("\\", "/")
+    if _BRIEF_TASK_MARKER not in normalized:
+        return None
+    try:
+        trellis_root_real = os.path.realpath(str(trellis_root))
+        trellis_dir_real = os.path.realpath(str(trellis_root / DIR_WORKFLOW))
+    except OSError:
+        return None
+
+    seen_refs: set[str] = set()
+    matches: list[tuple[str, str, dict[str, Any]]] = []
+    marker_len = len(_BRIEF_TASK_MARKER)
+    total_len = len(normalized)
+    pos = 0
+
+    while True:
+        idx = normalized.find(_BRIEF_TASK_MARKER, pos)
+        if idx == -1:
+            break
+        pos = idx + marker_len
+
+        prefix = _extract_brief_prefix(normalized, idx)
+        if not _brief_prefix_matches_root(prefix, trellis_root_real, trellis_dir_real):
+            continue
+
+        dir_end = pos
+        while dir_end < total_len and _BRIEF_DIR_CHAR_RE.match(normalized[dir_end]):
+            dir_end += 1
+        raw_dir = normalized[pos:dir_end]
+        if not raw_dir:
+            continue
+
+        candidates = [raw_dir]
+        stripped = raw_dir.rstrip(".")
+        if stripped and stripped != raw_dir:
+            candidates.append(stripped)
+
+        for dir_name in candidates:
+            if not dir_name or dir_name in (".", "..", "archive"):
+                continue
+            ref = f"{_BRIEF_TASK_MARKER}{dir_name}"
+            if ref in seen_refs:
+                break
+            resolved = resolve_task_ref(ref, trellis_root)
+            if resolved is None or not (resolved / FILE_TASK_JSON).is_file():
+                continue
+            seen_refs.add(ref)
+            matches.append((ref, dir_name, _read_task_json_data(resolved)))
+            break
+
+    if not matches:
+        return None
+    if len(matches) == 1:
+        return matches[0][0]
+
+    ancestor_names: set[str] = set()
+    for _, _, meta in matches:
+        parent_raw = _string_value(meta.get("parent"))
+        if parent_raw:
+            ancestor_names.add(Path(parent_raw.replace("\\", "/")).name)
+
+    leaves = [item for item in matches if item[1] not in ancestor_names]
+    if len(leaves) == 1:
+        return leaves[0][0]
+    return None
+
+
+def _is_archived_child_present(child_name: str, trellis_root: Path) -> bool:
+    if not child_name or "/" in child_name or "\\" in child_name or child_name in (".", ".."):
+        return False
+    archive_dir = trellis_root / DIR_WORKFLOW / "tasks" / "archive"
+    if not archive_dir.is_dir():
+        return False
+    try:
+        for month_dir in archive_dir.iterdir():
+            if not month_dir.is_dir():
+                continue
+            if (month_dir / child_name / FILE_TASK_JSON).is_file():
+                return True
+    except OSError:
+        return False
+    return False
+
+
+def _is_active_umbrella_parent(
+    task_meta: Mapping[str, Any],
+    trellis_root: Path,
+) -> bool:
+    """Return True when a planning parent has at least one in-flight or archived child."""
+    raw_children = task_meta.get("children")
+    if not isinstance(raw_children, list):
+        return False
+
+    for entry in raw_children:
+        child_ref = _string_value(entry)
+        if not child_ref:
+            continue
+        child_path = resolve_task_ref(child_ref, trellis_root)
+        if child_path is not None and (child_path / FILE_TASK_JSON).is_file():
+            child_meta = _read_task_json_data(child_path)
+            child_status = _string_value(child_meta.get("status"))
+            if child_status and child_status.lower() != "planning":
+                return True
+            continue
+
+        child_name = Path(child_ref.replace("\\", "/")).name
+        if _is_archived_child_present(child_name, trellis_root):
+            return True
+
+    return False
 
 
 def build_antigravity_swarm_brief(
@@ -1679,7 +1857,12 @@ def build_antigravity_swarm_brief(
     trellis_root_real = Path(os.path.realpath(str(trellis_root)))
     trellis_root_posix = trellis_root_real.as_posix()
 
-    task_dir_rel = normalize_task_ref(task_dir) if task_dir else ""
+    default_task_dir_rel = normalize_task_ref(task_dir) if task_dir else ""
+    brief_task_ref = _extract_unique_brief_task_ref(raw_brief, trellis_root)
+    using_brief_override = bool(
+        brief_task_ref and brief_task_ref != default_task_dir_rel
+    )
+    task_dir_rel = brief_task_ref if using_brief_override and brief_task_ref else default_task_dir_rel
     resolved_task_path = (
         resolve_task_ref(task_dir_rel, trellis_root) if task_dir_rel else None
     )
@@ -1691,11 +1874,24 @@ def build_antigravity_swarm_brief(
         if task_exists and resolved_task_path is not None
         else {}
     )
-    effective_status = (
-        _string_value(task_status)
-        or _string_value(task_meta.get("status"))
-        or ("unknown" if task_exists else None)
-    )
+    if using_brief_override:
+        effective_status = (
+            _string_value(task_meta.get("status"))
+            or ("unknown" if task_exists else None)
+        )
+    else:
+        effective_status = (
+            _string_value(task_status)
+            or _string_value(task_meta.get("status"))
+            or ("unknown" if task_exists else None)
+        )
+    if (
+        task_exists
+        and effective_status is not None
+        and effective_status.lower() == "planning"
+        and _is_active_umbrella_parent(task_meta, trellis_root)
+    ):
+        effective_status = "active"
 
     # 1. Build `<trellis-swarm-worker-guard>` first so we know exact remaining budget.
     if is_sharded:

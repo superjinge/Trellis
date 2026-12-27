@@ -241,6 +241,16 @@ def curated_entry_count(jsonl_file: Path) -> int | None:
     return count
 
 
+def _is_parent_umbrella_task(task_data: dict | None) -> bool:
+    """Return True when task_data represents a parent umbrella task with children."""
+    if not isinstance(task_data, dict):
+        return False
+    children = task_data.get("children")
+    if not isinstance(children, list):
+        return False
+    return any(isinstance(child, str) and bool(child.strip()) for child in children)
+
+
 def cmd_validate(args: argparse.Namespace) -> int:
     """Validate JSONL context files."""
     roots = resolve_roots()
@@ -259,20 +269,26 @@ def cmd_validate(args: argparse.Namespace) -> int:
     # Warn (don't fail validation) when the recorded branch is stale — it
     # was likely already merged and deleted (#399 item 2).
     task_json_path = target_dir / FILE_TASK_JSON
-    if task_json_path.is_file():
-        task_data = read_json(task_json_path)
-        stored_branch = task_data.get("branch") if task_data else None
-        if stored_branch and not branch_exists_locally(stored_branch, code_root):
-            print(
-                colored(
-                    f"Warning: recorded branch '{stored_branch}' no longer exists locally "
-                    "(likely merged and deleted).",
-                    Colors.YELLOW,
-                )
+    task_data = read_json(task_json_path) if task_json_path.is_file() else None
+    stored_branch = task_data.get("branch") if isinstance(task_data, dict) else None
+    if stored_branch and not branch_exists_locally(stored_branch, code_root):
+        print(
+            colored(
+                f"Warning: recorded branch '{stored_branch}' no longer exists locally "
+                "(likely merged and deleted).",
+                Colors.YELLOW,
             )
-            print()
+        )
+        print()
 
     capabilities = get_active_workflow_capabilities(repo_root, target_dir)
+    is_parent_umbrella = _is_parent_umbrella_task(task_data)
+    require_entries = capabilities.require_context_manifests and not is_parent_umbrella
+    empty_allowed_reason = (
+        "empty manifest allowed for parent task with children"
+        if (capabilities.require_context_manifests and is_parent_umbrella)
+        else None
+    )
 
     total_errors = 0
     for jsonl_name in ["implement.jsonl", "check.jsonl"]:
@@ -282,7 +298,8 @@ def cmd_validate(args: argparse.Namespace) -> int:
             repo_root,
             target_dir,
             code_root=code_root,
-            require_entries=capabilities.require_context_manifests,
+            require_entries=require_entries,
+            empty_allowed_reason=empty_allowed_reason,
         )
         total_errors += errors
 
@@ -396,6 +413,7 @@ def _validate_jsonl(
     *,
     code_root: Path | None = None,
     require_entries: bool = True,
+    empty_allowed_reason: str | None = None,
 ) -> int:
     """Validate a single JSONL file.
 
@@ -544,8 +562,9 @@ def _validate_jsonl(
 
     if errors == 0 and real_entries == 0:
         if not require_entries:
+            reason = empty_allowed_reason or "empty manifest allowed by workflow"
             print(
-                f"  {colored(f'{file_name}: ✓ (0 entries — empty manifest allowed by workflow)', Colors.GREEN)}"
+                f"  {colored(f'{file_name}: ✓ (0 entries — {reason})', Colors.GREEN)}"
             )
             return 0
         # Seed-only / empty manifest: sub-agents dispatched for this task

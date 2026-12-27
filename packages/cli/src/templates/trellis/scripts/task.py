@@ -52,7 +52,7 @@ from common.active_task import (
     resolve_context_key,
     set_active_task,
 )
-from common.git import current_branch_name, main_worktree_root
+from common.git import current_branch_name, current_head_commit, main_worktree_root
 from common.io import (
     describe_json_read_failure,
     read_json_checked,
@@ -142,21 +142,21 @@ def _record_start_state(
         data["worktree_path"] = wt_resolved
         applied.append(f"✓ Worktree recorded: {wt_resolved}{label}")
 
-    # Only fill an empty field: an explicit `set-branch` must survive a later
-    # `start` (re-starting a task after a checkout is a normal thing to do).
-    # When the task already records a linked `worktree_path`, read its checked-out
-    # branch first so main-checkout tasks working in a worktree record the
-    # worktree's branch instead of the main checkout's branch.
+    # Only fill empty fields: an explicit `set-branch` or an already-recorded
+    # `start_commit` must survive a later `start` (re-starting a task after a
+    # checkout is a normal thing to do). Resolve `effective_git_dir` once so a
+    # linked-worktree task records the worktree's branch and HEAD commit rather
+    # than the main checkout's.
+    effective_git_dir = effective_code_root
+    wt_raw = data.get("worktree_path")
+    if isinstance(wt_raw, str) and wt_raw.strip():
+        wt_dir = Path(normalize_worktree_path(wt_raw, effective_code_root))
+        if wt_dir.is_dir():
+            effective_git_dir = wt_dir
+
     base_branch_conflict: str | None = None
     if not data.get("branch"):
-        branch: str | None = None
-        wt_raw = data.get("worktree_path")
-        if isinstance(wt_raw, str) and wt_raw.strip():
-            wt_dir = Path(normalize_worktree_path(wt_raw, effective_code_root))
-            if wt_dir.is_dir():
-                branch = current_branch_name(wt_dir)
-        if not branch:
-            branch = current_branch_name(effective_code_root)
+        branch = current_branch_name(effective_git_dir)
         if branch:
             data["branch"] = branch
             applied.append(f"✓ Branch recorded: {branch}{label}")
@@ -171,6 +171,12 @@ def _record_start_state(
                 ),
                 file=sys.stderr,
             )
+
+    if not data.get("start_commit"):
+        head_sha = current_head_commit(effective_git_dir)
+        if head_sha:
+            data["start_commit"] = head_sha
+            applied.append(f"✓ Start commit recorded: {head_sha[:10]}{label}")
 
     if not applied:
         return

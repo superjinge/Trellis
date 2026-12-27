@@ -1,0 +1,8 @@
+{
+  "version": "0.8.0-personal.6",
+  "description": "Record start_commit on task.py start, allow empty manifests on umbrella parents in task.py validate, and resolve explicit child task refs on Antigravity PreToolUse(swarm)",
+  "breaking": false,
+  "recommendMigrate": false,
+  "changelog": "**Task Hierarchy & Antigravity Swarm Polish:**\n- Stamp optional `start_commit` (current HEAD SHA) in `task.py start` (and validate/preserve it in `@mindfoldhq/trellis-core` `taskRecordSchema` / `writeTaskRecord`) so tasks sharing a long-lived feature branch track only commits created after start.\n- Exempt umbrella parent tasks with `children` from the empty-manifest error in `task.py validate` while still failing malformed, placeholder, missing, or out-of-root non-empty rows.\n- Resolve unambiguous `.trellis/tasks/<child-dir>` references in `swarm{action:\"add\"}` briefs (filtering parent ancestors and rejecting cross-repo paths) and treat planning umbrella parents with in-flight/archived children as `active` so parallel child workers get their own context without false read-only planning guards.\n- Document the same-session `/swarm` parallel frontier sequence in `trellis-decompose`.",
+  "migrations": []
+}

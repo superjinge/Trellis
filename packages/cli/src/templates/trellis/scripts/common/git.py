@@ -6,9 +6,12 @@ Single source of truth for running git commands across all Trellis scripts.
 
 from __future__ import annotations
 
+import re
 import subprocess
 import time
 from pathlib import Path
+
+_HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 
 
 # Bounded retry for transient `.git/index.lock` contention. Another process
@@ -132,6 +135,21 @@ def current_branch_name(repo_root: Path) -> str | None:
     if rc != 0:
         return None
     return out.strip() or None
+
+
+def current_head_commit(repo_root: Path) -> str | None:
+    """Return the checked-out HEAD commit SHA (7-40 hex chars), or None.
+
+    Returns None on unborn branches, non-git directories, or any git failure.
+    Never raises.
+    """
+    rc, out, _ = run_git(["rev-parse", "--verify", "HEAD"], cwd=repo_root)
+    if rc != 0:
+        return None
+    sha = out.strip()
+    if not sha or not _HEX_SHA_RE.match(sha):
+        return None
+    return sha
 
 
 def has_git_remote(repo_root: Path) -> bool:

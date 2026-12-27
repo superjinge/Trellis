@@ -162,4 +162,38 @@ describe("taskRecordSchema", () => {
       }),
     ).toThrow(/task.workflow must match/);
   });
+
+  it("parses optional start_commit SHA or null and rejects invalid values", () => {
+    const base = emptyTaskRecord({ id: "s", name: "s", title: "S" });
+    expect("start_commit" in taskRecordSchema.parse(base)).toBe(false);
+
+    const withShortSha = taskRecordSchema.parse({
+      ...base,
+      start_commit: "a1b2c3d",
+    });
+    expect(withShortSha.start_commit).toBe("a1b2c3d");
+
+    const fullSha = "0123456789abcdef0123456789ABCDEF01234567";
+    const withFullSha = taskRecordSchema.parse({
+      ...base,
+      start_commit: fullSha,
+    });
+    expect(withFullSha.start_commit).toBe(fullSha);
+
+    const withNull = taskRecordSchema.parse({
+      ...base,
+      start_commit: null,
+    });
+    expect(withNull.start_commit).toBeNull();
+
+    expect(() =>
+      taskRecordSchema.parse({ ...base, start_commit: 1234567 }),
+    ).toThrow(/task\.start_commit must be a string or null/);
+
+    for (const invalid of ["", "abc123", "g".repeat(7), "a".repeat(41), "not-hex!"]) {
+      expect(() =>
+        taskRecordSchema.parse({ ...base, start_commit: invalid }),
+      ).toThrow(/task\.start_commit must be a 7-40 character hex SHA/);
+    }
+  });
 });

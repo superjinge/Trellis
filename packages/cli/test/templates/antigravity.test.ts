@@ -1395,6 +1395,206 @@ describe("Antigravity 2.0 & CLI integration", () => {
     );
   });
 
+  it("resolves explicit brief child task over coordinator current_task and treats active umbrella parents as active on PreToolUse(swarm)", async () => {
+    await configurePlatform("antigravity", tmpDir);
+    const repoRoot = path.resolve(__dirname, "../../../..");
+    fs.cpSync(
+      path.join(repoRoot, "packages/cli/src/templates/trellis"),
+      path.join(tmpDir, ".trellis"),
+      { recursive: true },
+    );
+
+    const subHook = path.join(
+      tmpDir,
+      ".agents",
+      "hooks",
+      "inject-subagent-context.py",
+    );
+    const coordConvId = "coord-multi-child";
+    const sessionsDir = path.join(tmpDir, ".trellis", ".runtime", "sessions");
+    fs.mkdirSync(sessionsDir, { recursive: true });
+    const sessionFile = path.join(sessionsDir, `antigravity_${coordConvId}.json`);
+
+    const runSubHook = (
+      args: Record<string, unknown>,
+    ): { decision?: string; overwrite?: Record<string, string> } =>
+      JSON.parse(
+        execFileSync(PYTHON_CMD, [subHook], {
+          cwd: path.join(tmpDir, ".agents"),
+          input: JSON.stringify({
+            conversationId: coordConvId,
+            workspacePaths: [tmpDir],
+            cwd: tmpDir,
+            hookEventName: "PreToolUse",
+            toolCall: {
+              id: "tc-swarm-multi",
+              name: "swarm",
+              args,
+            },
+          }),
+          encoding: "utf-8",
+        }),
+      ) as { decision?: string; overwrite?: Record<string, string> };
+
+    const parentRel = ".trellis/tasks/12-27-epic-parent";
+    const childARel = ".trellis/tasks/12-27-child-a";
+    const childBRel = ".trellis/tasks/12-27-child-b";
+    const parentDir = path.join(tmpDir, parentRel);
+    const childADir = path.join(tmpDir, childARel);
+    const childBDir = path.join(tmpDir, childBRel);
+    fs.mkdirSync(path.join(parentDir, "research"), { recursive: true });
+    fs.mkdirSync(childADir, { recursive: true });
+    fs.mkdirSync(childBDir, { recursive: true });
+    fs.mkdirSync(path.join(tmpDir, ".trellis", "spec", "cli"), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, ".trellis", "spec", "cli", "child-a-spec.md"), "# A\n");
+    fs.writeFileSync(path.join(tmpDir, ".trellis", "spec", "cli", "child-b-spec.md"), "# B\n");
+    fs.writeFileSync(path.join(parentDir, "research", "audit.md"), "# Audit\n");
+
+    const writeTaskJson = (dir: string, payload: Record<string, unknown>) =>
+      fs.writeFileSync(path.join(dir, "task.json"), JSON.stringify(payload));
+
+    writeTaskJson(parentDir, {
+      id: "epic-parent",
+      title: "Epic Parent",
+      status: "planning",
+      parent: null,
+      children: ["12-27-child-a", "12-27-child-b"],
+    });
+    writeTaskJson(childADir, {
+      id: "child-a",
+      title: "Child A",
+      status: "in_progress",
+      parent: "12-27-epic-parent",
+      children: [],
+    });
+    writeTaskJson(childBDir, {
+      id: "child-b",
+      title: "Child B",
+      status: "in_progress",
+      parent: "12-27-epic-parent",
+      children: [],
+    });
+    fs.writeFileSync(
+      path.join(childADir, "implement.jsonl"),
+      JSON.stringify({ file: ".trellis/spec/cli/child-a-spec.md", reason: "A spec" }) + "\n",
+    );
+    fs.writeFileSync(
+      path.join(childBDir, "implement.jsonl"),
+      JSON.stringify({ file: ".trellis/spec/cli/child-b-spec.md", reason: "B spec" }) + "\n",
+    );
+
+    // 1. Coordinator active on child-b; brief explicitly targets child-a -> injects child-a context, NOT child-b
+    fs.writeFileSync(sessionFile, JSON.stringify({ current_task: childBRel }));
+    const childAOrig = `Own ${childARel}/prd.md and implement Child A.`;
+    const childAOut = runSubHook({
+      action: "add",
+      name: "worker-a",
+      workspace: "share",
+      brief: childAOrig,
+    });
+    expect(childAOut.decision).toBe("allow");
+    const childABrief = childAOut.overwrite?.brief ?? "";
+    expect(childABrief).toContain("12-27-child-a");
+    expect(childABrief).toContain("child-a-spec.md");
+    expect(childABrief).not.toContain("child-b-spec.md");
+    expect(childABrief).toContain("(status: in_progress)");
+    expect(
+      Buffer.byteLength(childABrief, "utf-8") - Buffer.byteLength(childAOrig, "utf-8"),
+    ).toBeLessThanOrEqual(1300);
+
+    // 2. Brief mentions both child-a AND parent research doc -> narrows to child-a (drops ancestor parent)
+    const childWithParentOut = runSubHook({
+      action: "add",
+      name: "worker-a-ref",
+      workspace: "share",
+      brief: `Own ${childARel} and consult ${parentRel}/research/audit.md.`,
+    });
+    const childWithParentBrief = childWithParentOut.overwrite?.brief ?? "";
+    expect(childWithParentBrief).toContain("child-a-spec.md");
+    expect(childWithParentBrief).not.toContain("child-b-spec.md");
+
+    // 3. Ambiguous mention of two sibling tasks -> falls back safely to coordinator current_task (child-b)
+    const ambiguousOut = runSubHook({
+      action: "add",
+      name: "cross-worker",
+      brief: `Coordinate ${childARel} and ${childBRel}.`,
+    });
+    expect(ambiguousOut.overwrite?.brief ?? "").toContain("child-b-spec.md");
+
+    // 4. Outside-repo absolute path mentioning child-a -> rejected, falls back to coordinator current_task (child-b)
+    const crossRepoOut = runSubHook({
+      action: "add",
+      name: "worker-other",
+      brief: `Ignore /other-unrelated-repo/${childARel} and focus on current repo.`,
+    });
+    expect(crossRepoOut.overwrite?.brief ?? "").toContain("child-b-spec.md");
+    expect(crossRepoOut.overwrite?.brief ?? "").not.toContain("child-a-spec.md");
+
+    // 4b. Chinese punctuation adjacent to an in-repo absolute task path still resolves cleanly
+    const cjkPunctOut = runSubHook({
+      action: "add",
+      name: "worker-cjk",
+      workspace: "share",
+      brief: `负责任务：${tmpDir}/${childARel}/prd.md，仅修改归属目录。`,
+    });
+    expect(cjkPunctOut.overwrite?.brief ?? "").toContain("child-a-spec.md");
+    expect(cjkPunctOut.overwrite?.brief ?? "").not.toContain("child-b-spec.md");
+
+    // 5. Coordinator active on umbrella parent (stored planning, children in_progress) -> status: active, NO planning read-only guard
+    fs.writeFileSync(sessionFile, JSON.stringify({ current_task: parentRel }));
+    const activeParentOut = runSubHook({
+      action: "add",
+      name: "integrator",
+      brief: "Run parent integration check.",
+    });
+    const activeParentBrief = activeParentOut.overwrite?.brief ?? "";
+    expect(activeParentBrief).toContain("(status: active)");
+    expect(activeParentBrief).not.toContain("Active task is in planning");
+
+    // 5b. When all children are still planning -> umbrella parent stays planning and keeps read-only guard
+    writeTaskJson(childADir, {
+      id: "child-a",
+      title: "Child A",
+      status: "planning",
+      parent: "12-27-epic-parent",
+      children: [],
+    });
+    writeTaskJson(childBDir, {
+      id: "child-b",
+      title: "Child B",
+      status: "planning",
+      parent: "12-27-epic-parent",
+      children: [],
+    });
+    const planningParentOut = runSubHook({
+      action: "add",
+      name: "researcher",
+      brief: "Audit requirements before start.",
+    });
+    const planningParentBrief = planningParentOut.overwrite?.brief ?? "";
+    expect(planningParentBrief).toContain("(status: planning)");
+    expect(planningParentBrief).toContain("Active task is in planning");
+
+    // 6. Coordinator has no current_task, brief names child-a (back to in_progress) -> injects child-a cleanly
+    writeTaskJson(childADir, {
+      id: "child-a",
+      title: "Child A",
+      status: "in_progress",
+      parent: "12-27-epic-parent",
+      children: [],
+    });
+    fs.rmSync(sessionFile, { force: true });
+    const noCurrentOut = runSubHook({
+      action: "add",
+      name: "worker-a-direct",
+      workspace: "share",
+      brief: `Execute ${childARel} in isolated share workspace.`,
+    });
+    const noCurrentBrief = noCurrentOut.overwrite?.brief ?? "";
+    expect(noCurrentBrief).toContain("child-a-spec.md");
+    expect(noCurrentBrief).toContain("(status: in_progress)");
+  });
+
   it("suppresses SessionStart & PreInvocation on turn-1 AGY swarm children (including fork:coordinator & multi-hop helpers) and enforces shell guards + branch task bridging", async () => {
     const mainDir = path.join(tmpDir, "main-repo");
     fs.mkdirSync(mainDir, { recursive: true });

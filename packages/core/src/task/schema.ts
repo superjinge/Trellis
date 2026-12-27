@@ -26,6 +26,7 @@ export interface TrellisTaskRecord {
   branch: string | null;
   base_branch: string | null;
   worktree_path: string | null;
+  start_commit?: string | null;
   commit: string | null;
   pr_url: string | null;
   subtasks: string[];
@@ -103,6 +104,7 @@ const STRING_ARRAY_FIELDS: ReadonlySet<TaskRecordField> = new Set([
 ]);
 
 const WORKFLOW_ID_RE = /^[A-Za-z0-9_-]+$/;
+const START_COMMIT_RE = /^[0-9a-fA-F]{7,40}$/;
 
 /**
  * Lightweight runtime schema for {@link TrellisTaskRecord}. Zero-dep on
@@ -157,6 +159,16 @@ function parseTaskRecord(input: unknown): TrellisTaskRecord {
       throw new Error("task.workflow must match [A-Za-z0-9_-]+");
     }
     out.workflow = workflow;
+  }
+  if ("start_commit" in input) {
+    const startCommit = input.start_commit;
+    if (startCommit !== null && typeof startCommit !== "string") {
+      throw new Error("task.start_commit must be a string or null");
+    }
+    if (typeof startCommit === "string" && !START_COMMIT_RE.test(startCommit)) {
+      throw new Error("task.start_commit must be a 7-40 character hex SHA");
+    }
+    out.start_commit = startCommit;
   }
   return out;
 }

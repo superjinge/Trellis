@@ -79,6 +79,9 @@ export function writeTaskRecord(options: WriteTaskRecordOptions): void {
   if (record.workflow !== undefined) {
     out.workflow = record.workflow;
   }
+  if (record.start_commit !== undefined) {
+    out.start_commit = record.start_commit;
+  }
   if (existing) {
     for (const key of Object.keys(existing)) {
       if (!(key in out)) {

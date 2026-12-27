@@ -92,7 +92,8 @@ python3 ./.trellis/scripts/task.py add-subtask <parent-dir> <child-dir>
 ```
 
 3. Populate each child's `<child>/prd.md` with its mandatory 5-field contract header (and create `<child>/design.md` / `<child>/implement.md` referencing `<child>/prd.md` when complex).
-4. **Never run `task.py start` on all children at once.** Keep children in `planning` and start only the next unblocked child (or approved parallel frontier) after its Phase 1 review gate.
+4. **Never run `task.py start` on all children at once.** Keep blocked children in `planning` and start only the next unblocked child (or approved parallel frontier) after its Phase 1 review gate.
+   - **Same-session `/swarm` parallel frontier**: the main coordinator starts each child in the approved frontier sequentially (`python3 ./.trellis/scripts/task.py start <child-A>`, then `python3 ./.trellis/scripts/task.py start <child-B> --switch`) so every child flips to `in_progress` with its own `start_commit`, then spawns one `/swarm` author per child with `workspace: "share"` and names `.trellis/tasks/<child-dir>` explicitly in each worker's `brief` (workers never run mutating `task.py` commands).
 
 ## Done Criteria
 

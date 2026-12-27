@@ -270,4 +270,54 @@ describe("loadTaskRecord / writeTaskRecord", () => {
     ) as Record<string, unknown>;
     expect("workflow" in rawPlain).toBe(false);
   });
+
+  it("round-trips optional start_commit and preserves on-disk start_commit when omitted", () => {
+    const sha = "0123456789abcdef0123456789abcdef01234567";
+    const withCommitDir = path.join(tmp, "05-13-with-commit");
+    writeTaskRecord({
+      taskDir: withCommitDir,
+      record: emptyTaskRecord({
+        id: "sc",
+        name: "sc",
+        title: "With Commit",
+        start_commit: sha,
+      }),
+    });
+    expect(loadTaskRecord({ taskDir: withCommitDir }).start_commit).toBe(sha);
+
+    // Updating the record without specifying start_commit preserves the on-disk value.
+    writeTaskRecord({
+      taskDir: withCommitDir,
+      record: emptyTaskRecord({
+        id: "sc",
+        name: "sc",
+        title: "Updated Title",
+      }),
+    });
+    expect(loadTaskRecord({ taskDir: withCommitDir }).start_commit).toBe(sha);
+
+    // Explicit null is also preserved.
+    const withNullDir = path.join(tmp, "05-13-null-commit");
+    writeTaskRecord({
+      taskDir: withNullDir,
+      record: emptyTaskRecord({
+        id: "sc-null",
+        name: "sc-null",
+        title: "Null Commit",
+        start_commit: null,
+      }),
+    });
+    expect(loadTaskRecord({ taskDir: withNullDir }).start_commit).toBeNull();
+
+    // Omitted when unset on a fresh write.
+    const plainDir = path.join(tmp, "05-13-plain-commit");
+    writeTaskRecord({
+      taskDir: plainDir,
+      record: emptyTaskRecord({ id: "p", name: "p", title: "Plain" }),
+    });
+    const rawPlain = JSON.parse(
+      fs.readFileSync(path.join(plainDir, "task.json"), "utf-8"),
+    ) as Record<string, unknown>;
+    expect("start_commit" in rawPlain).toBe(false);
+  });
 });

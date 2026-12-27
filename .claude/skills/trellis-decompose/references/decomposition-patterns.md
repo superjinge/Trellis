@@ -93,6 +93,11 @@ Goal: Support S3, GCS, and local filesystem artifact storage behind one deep sea
 - **Hard file ownership**: copy each child's `Owned Files / Boundary` verbatim into the worker brief as both owned paths and forbidden paths for peers.
 - **Isolated workspaces**: give parallel writing workers separate working copies (`workspace: "share"` / `"branch"` in `/swarm`, or dedicated git worktrees for `trellis channel` workers).
 - **Main-session lifecycle ownership**: workers edit code and run their `Observable Verification` command; only the main coordinator runs `task.py start` / `task.py finish` / `task.py archive` and integrates completed frontiers into the parent check.
+- **Same-session `/swarm` parallel frontier sequence**:
+  1. Main coordinator starts each approved frontier child sequentially (`task.py start <child-A>`, then `task.py start <child-B> --switch`) so every child's `task.json` enters `in_progress` and stamps its own `start_commit`.
+  2. Spawn one `/swarm` author per child with `workspace: "share"`, naming its exact `.trellis/tasks/<child-dir>` path and `Owned Files` in `brief` so the PreToolUse hook injects that child's own `implement.jsonl` / `check.jsonl` instead of a sibling's.
+  3. Each worker edits, verifies, and commits locally on its isolated branch and reports branch + SHA (never running mutating `task.py` commands).
+  4. Main coordinator merges completed worktree branches into the feature branch, runs cross-slice verification, and archives each finished child via `task.py archive <child-dir>`.
 
 ---
 
