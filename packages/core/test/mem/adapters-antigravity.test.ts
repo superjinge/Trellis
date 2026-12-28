@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import {
@@ -9,6 +10,10 @@ import {
   antigravitySearch,
   collectAntigravityTurnsAndEvents,
 } from "../../src/mem/adapters/antigravity.js";
+import type { MemWarning } from "../../src/mem/types.js";
+import { findPythonForSqlite, runPythonScript } from "./sqlite-fixture.js";
+
+const SQLITE_PY = findPythonForSqlite();
 
 describe("antigravity mem adapter", () => {
   let tmpRoot: string;
@@ -310,5 +315,234 @@ describe("antigravity mem adapter", () => {
       { role: "user", text: "Question" },
       { role: "assistant", text: "Real full assistant reply." },
     ]);
+  });
+
+  it("filters out subagents and empty sessions without a summary DB", () => {
+    const targetFile = path.join(projectDir, "src", "main.ts");
+    fs.mkdirSync(path.dirname(targetFile), { recursive: true });
+    fs.writeFileSync(targetFile, "export const main = true;\n");
+
+    writeTranscript("conv-subagent-no-db", [
+      {
+        step_index: 1,
+        type: "SYSTEM_MESSAGE",
+        created_at: "2026-12-28T04:00:00Z",
+        content: "<SYSTEM_MESSAGE>Swarm worker brief</SYSTEM_MESSAGE>",
+      },
+      {
+        step_index: 2,
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-12-28T04:01:00Z",
+        tool_calls: [
+          { name: "read_file", args: { Path: JSON.stringify(targetFile) } },
+        ],
+      },
+    ]);
+
+    writeTranscript("conv-empty-no-db", [
+      {
+        step_index: 1,
+        type: "USER_INPUT",
+        created_at: "2026-12-28T04:05:00Z",
+        content: "<USER_REQUEST>   \n</USER_REQUEST>",
+      },
+    ]);
+
+    expect(antigravityListSessions({ cwd: projectDir })).toHaveLength(0);
+    expect(antigravityListSessions({})).toHaveLength(0);
+  });
+
+  it("normalizes standalone .trellis/.git repo roots back to the parent project", () => {
+    const trellisGit = path.join(projectDir, ".trellis", ".git");
+    const taskFile = path.join(projectDir, ".trellis", "tasks", "foo", "design.md");
+    fs.mkdirSync(trellisGit, { recursive: true });
+    fs.mkdirSync(path.dirname(taskFile), { recursive: true });
+    fs.writeFileSync(taskFile, "# Design\n");
+
+    writeTranscript("conv-dot-trellis-git", [
+      {
+        step_index: 1,
+        type: "USER_INPUT",
+        created_at: "2026-12-28T04:10:00Z",
+        content: "<USER_REQUEST>Review task design</USER_REQUEST>",
+      },
+      {
+        step_index: 2,
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-12-28T04:11:00Z",
+        tool_calls: [
+          { name: "read_file", args: { Path: JSON.stringify(taskFile) } },
+        ],
+      },
+    ]);
+
+    const sessions = antigravityListSessions({ cwd: projectDir });
+    expect(sessions).toHaveLength(1);
+    expect(sessions[0]?.cwd).toBe(path.resolve(projectDir));
+  });
+
+  describe.skipIf(!SQLITE_PY)("conversation_summaries.db integration", () => {
+    function seedSummaryDb(
+      rowsSql: string,
+      schemaSql = `CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT NOT NULL DEFAULT '',
+        workspace_uris TEXT NOT NULL DEFAULT '[]',
+        parent_conversation_id TEXT NOT NULL DEFAULT '',
+        nesting_depth INTEGER NOT NULL DEFAULT 0
+      )`,
+    ): void {
+      const dbPath = path.join(tmpRoot, "conversation_summaries.db");
+      runPythonScript(
+        tmpRoot,
+        SQLITE_PY,
+        `import sqlite3
+db = sqlite3.connect(${JSON.stringify(dbPath)})
+db.execute(${JSON.stringify(schemaSql)})
+${rowsSql}
+db.commit()
+db.close()
+`,
+      );
+    }
+
+    it("attributes multi-workspace sessions to every listed workspace and filters DB-marked subagents", () => {
+      const docsRepo = path.join(tmpRoot, "his-deploy-docs");
+      const unrelatedRepo = path.join(tmpRoot, "unrelated-repo");
+      fs.mkdirSync(path.join(docsRepo, ".git"), { recursive: true });
+      fs.mkdirSync(path.join(unrelatedRepo, ".git"), { recursive: true });
+
+      const docsFile = path.join(docsRepo, "deploy.md");
+      const unrelatedFile = path.join(unrelatedRepo, "noise.txt");
+      fs.writeFileSync(docsFile, "# deploy\n");
+      fs.writeFileSync(unrelatedFile, "noise\n");
+
+      const wsJson = JSON.stringify([
+        pathToFileURL(projectDir).href,
+        pathToFileURL(docsRepo).href,
+      ]);
+
+      seedSummaryDb(`
+db.execute("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?)", ("conv-multi", "Deploy Docs Review", ${JSON.stringify(wsJson)}, "", 0))
+db.execute("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?)", ("conv-sub-db", "", ${JSON.stringify(wsJson)}, "conv-multi", 1))
+`);
+
+      writeTranscript("conv-multi", [
+        {
+          step_index: 1,
+          type: "USER_INPUT",
+          created_at: "2026-12-28T02:24:33Z",
+          content: "<USER_REQUEST>Review 2889 deploy docs</USER_REQUEST>",
+        },
+        {
+          step_index: 2,
+          type: "PLANNER_RESPONSE",
+          created_at: "2026-12-28T02:25:00Z",
+          tool_calls: [
+            ...Array.from({ length: 10 }, () => ({
+              name: "read_file",
+              args: { Path: JSON.stringify(docsFile) },
+            })),
+            { name: "read_file", args: { Path: JSON.stringify(unrelatedFile) } },
+          ],
+        },
+      ]);
+
+      // Even if a subagent transcript happened to have USER_INPUT, DB parent/depth filters it out.
+      writeTranscript("conv-sub-db", [
+        {
+          step_index: 1,
+          type: "USER_INPUT",
+          created_at: "2026-12-28T04:12:00Z",
+          content: "<USER_REQUEST>Subagent prompt</USER_REQUEST>",
+        },
+      ]);
+
+      const projHits = antigravityListSessions({ cwd: projectDir });
+      expect(projHits).toHaveLength(1);
+      expect(projHits[0]?.id).toBe("conv-multi");
+      expect(projHits[0]?.cwd).toBe(path.resolve(projectDir));
+
+      const docsHits = antigravityListSessions({ cwd: docsRepo });
+      expect(docsHits).toHaveLength(1);
+      expect(docsHits[0]?.id).toBe("conv-multi");
+      expect(docsHits[0]?.cwd).toBe(path.resolve(docsRepo));
+
+      expect(antigravityListSessions({ cwd: unrelatedRepo })).toHaveLength(0);
+
+      const globalHits = antigravityListSessions({});
+      expect(globalHits).toHaveLength(1);
+      expect(globalHits[0]?.cwd).toBe(path.resolve(projectDir));
+    });
+
+    it("supports minimal legacy schemas and falls back on empty workspace_uris", () => {
+      const legacyFile = path.join(projectDir, "legacy.ts");
+      fs.writeFileSync(legacyFile, "export {};\n");
+
+      seedSummaryDb(
+        `
+db.execute("INSERT INTO conversation_summaries VALUES (?, ?)", ("conv-legacy-empty", "[]"))
+`,
+        "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, workspace_uris TEXT)",
+      );
+
+      writeTranscript("conv-legacy-empty", [
+        {
+          step_index: 1,
+          type: "USER_INPUT",
+          created_at: "2026-12-28T05:00:00Z",
+          content: "<USER_REQUEST>Legacy fallback check</USER_REQUEST>",
+        },
+        {
+          step_index: 2,
+          type: "PLANNER_RESPONSE",
+          created_at: "2026-12-28T05:01:00Z",
+          tool_calls: [
+            { name: "read_file", args: { Path: JSON.stringify(legacyFile) } },
+          ],
+        },
+      ]);
+
+      const warnings: MemWarning[] = [];
+      const sessions = antigravityListSessions({ cwd: projectDir }, warnings);
+      expect(warnings).toEqual([]);
+      expect(sessions).toHaveLength(1);
+      expect(sessions[0]?.cwd).toBe(path.resolve(projectDir));
+    });
+
+    it("warns once and falls back to JSONL voting when conversation_summaries.db is corrupt", () => {
+      const fallbackFile = path.join(projectDir, "fallback.ts");
+      fs.writeFileSync(fallbackFile, "export {};\n");
+      fs.writeFileSync(
+        path.join(tmpRoot, "conversation_summaries.db"),
+        "not a sqlite database",
+        "utf-8",
+      );
+
+      writeTranscript("conv-corrupt-db", [
+        {
+          step_index: 1,
+          type: "USER_INPUT",
+          created_at: "2026-12-28T06:00:00Z",
+          content: "<USER_REQUEST>Corrupt DB fallback check</USER_REQUEST>",
+        },
+        {
+          step_index: 2,
+          type: "PLANNER_RESPONSE",
+          created_at: "2026-12-28T06:01:00Z",
+          tool_calls: [
+            { name: "read_file", args: { Path: JSON.stringify(fallbackFile) } },
+          ],
+        },
+      ]);
+
+      const warnings: MemWarning[] = [];
+      const sessions = antigravityListSessions({ cwd: projectDir }, warnings);
+      expect(warnings).toHaveLength(1);
+      expect(warnings[0]?.code).toBe("antigravity-summary-db-unreadable");
+      expect(sessions).toHaveLength(1);
+      expect(sessions[0]?.id).toBe("conv-corrupt-db");
+      expect(sessions[0]?.cwd).toBe(path.resolve(projectDir));
+    });
   });
 });

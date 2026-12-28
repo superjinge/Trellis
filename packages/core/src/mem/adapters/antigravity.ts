@@ -14,17 +14,27 @@
 
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { isBootstrapTurn, stripInjectionTags } from "../dialogue.js";
 import { inRangeOverlap, sameProject } from "../filter.js";
 import { readJsonl } from "../internal/jsonl.js";
 import { antigravityBrainRoots } from "../internal/paths.js";
+import {
+  declaresColumn,
+  findTable,
+  requireColumns,
+  scanAndDiscard,
+  withSqliteDb,
+  type SqliteWarningCopy,
+} from "../internal/sqlite-adapter.js";
 import { parseTaskPyCommandsAll } from "../phase.js";
 import { searchInDialogue } from "../search.js";
 import type {
   DialogueTurn,
   MemFilter,
   MemSessionInfo,
+  MemWarning,
   SearchHit,
   TaskPyEvent,
 } from "../types.js";
@@ -93,6 +103,14 @@ function deriveTitle(firstUserText: string | undefined): string | undefined {
   return firstLine.length > 80 ? `${firstLine.slice(0, 77)}...` : firstLine;
 }
 
+function normalizeRepoRoot(dir: string): string {
+  if (path.basename(dir) === ".trellis") {
+    const parent = path.dirname(dir);
+    if (parent !== dir) return parent;
+  }
+  return dir;
+}
+
 function findWorkspaceRootFromPath(candidatePath: string): string | undefined {
   if (!path.isAbsolute(candidatePath)) return undefined;
   // Ignore Antigravity's own app-data / brain / builtin paths when inferring project cwd.
@@ -121,14 +139,14 @@ function findWorkspaceRootFromPath(candidatePath: string): string | undefined {
         fs.existsSync(path.join(cur, ".trellis")) ||
         fs.existsSync(path.join(cur, ".git"))
       ) {
-        return cur;
+        return normalizeRepoRoot(cur);
       }
     } catch {
       /* ignore stat failures */
     }
     cur = path.dirname(cur);
   }
-  return start;
+  return normalizeRepoRoot(start);
 }
 
 function explicitCwdFromEntry(entry: AntigravityEntry): string | undefined {
@@ -179,8 +197,115 @@ function topVotedCwd(votes: Map<string, number>): string | undefined {
   return best;
 }
 
-function candidateTranscripts(): { id: string; filePath: string }[] {
-  const out: { id: string; filePath: string }[] = [];
+interface AntigravitySummaryMeta {
+  workspaces: string[];
+  parentId?: string;
+  nestingDepth: number;
+  title?: string;
+}
+
+const SUMMARY_TABLE = "conversation_summaries";
+
+const SQLITE_WARNINGS: SqliteWarningCopy = {
+  unreadableCode: "antigravity-summary-db-unreadable",
+  snapshotUnstableCode: "antigravity-summary-db-snapshot-unstable",
+  schemaUnsupportedCode: "antigravity-summary-db-schema-unsupported",
+  writingMessage: (dbPath) =>
+    `Antigravity is writing to its summary database; falling back to transcripts (${dbPath})`,
+  unreadableMessage: (dbPath, error) =>
+    `cannot read Antigravity summary database (${dbPath}): ${error.message}`,
+  unsupportedMessage: (dbPath, error) =>
+    `unsupported Antigravity summary schema (${dbPath}): ${error.message}`,
+};
+
+function parseWorkspaceUris(raw: unknown): string[] {
+  if (typeof raw !== "string" || !raw.trim()) return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(parsed)) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of parsed) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim();
+    if (!/^file:/i.test(trimmed)) continue;
+    try {
+      const resolved = path.resolve(fileURLToPath(trimmed));
+      if (!seen.has(resolved)) {
+        seen.add(resolved);
+        out.push(resolved);
+      }
+    } catch {
+      /* ignore malformed file URI */
+    }
+  }
+  return out;
+}
+
+function readSummaryCatalog(
+  brainRoot: string,
+  warnings: MemWarning[],
+): Map<string, AntigravitySummaryMeta> {
+  const dbPath = path.join(
+    path.dirname(path.resolve(brainRoot)),
+    "conversation_summaries.db",
+  );
+  return withSqliteDb(
+    dbPath,
+    warnings,
+    SQLITE_WARNINGS,
+    new Map<string, AntigravitySummaryMeta>(),
+    (db) => {
+      const table = findTable(db, SUMMARY_TABLE);
+      requireColumns(table, ["conversation_id"]);
+      const hasWorkspaces = declaresColumn(table, "workspace_uris");
+      const hasParent = declaresColumn(table, "parent_conversation_id");
+      const hasDepth = declaresColumn(table, "nesting_depth");
+      const hasTitle = declaresColumn(table, "title");
+
+      const map = new Map<string, AntigravitySummaryMeta>();
+      scanAndDiscard(db, SUMMARY_TABLE, (row) => {
+        const id =
+          typeof row.conversation_id === "string"
+            ? row.conversation_id.trim()
+            : "";
+        if (!id) return;
+        const workspaces = hasWorkspaces
+          ? parseWorkspaceUris(row.workspace_uris)
+          : [];
+        const parentId =
+          hasParent &&
+          typeof row.parent_conversation_id === "string" &&
+          row.parent_conversation_id.trim()
+            ? row.parent_conversation_id.trim()
+            : undefined;
+        const nestingDepth =
+          hasDepth &&
+          typeof row.nesting_depth === "number" &&
+          Number.isFinite(row.nesting_depth)
+            ? row.nesting_depth
+            : 0;
+        const title =
+          hasTitle && typeof row.title === "string" && row.title.trim()
+            ? row.title.trim()
+            : undefined;
+        map.set(id, { workspaces, parentId, nestingDepth, title });
+      });
+      return map;
+    },
+  );
+}
+
+function candidateTranscripts(): {
+  id: string;
+  filePath: string;
+  brainRoot: string;
+}[] {
+  const out: { id: string; filePath: string; brainRoot: string }[] = [];
   const seen = new Set<string>();
 
   for (const brainRoot of antigravityBrainRoots()) {
@@ -204,17 +329,39 @@ function candidateTranscripts(): { id: string; filePath: string }[] {
       const resolved = path.resolve(transcript);
       if (seen.has(resolved)) continue;
       seen.add(resolved);
-      out.push({ id: convId, filePath: transcript });
+      out.push({ id: convId, filePath: transcript, brainRoot });
     }
   }
 
   return out;
 }
 
-export function antigravityListSessions(f: MemFilter): MemSessionInfo[] {
+export function antigravityListSessions(
+  f: MemFilter,
+  warnings: MemWarning[] = [],
+): MemSessionInfo[] {
   const out: MemSessionInfo[] = [];
+  const catalogs = new Map<string, Map<string, AntigravitySummaryMeta>>();
 
-  for (const { id, filePath } of candidateTranscripts()) {
+  for (const { id, filePath, brainRoot } of candidateTranscripts()) {
+    let catalog = catalogs.get(brainRoot);
+    if (!catalog) {
+      catalog = readSummaryCatalog(brainRoot, warnings);
+      catalogs.set(brainRoot, catalog);
+    }
+    const meta = catalog.get(id);
+    if (meta && (meta.parentId || meta.nestingDepth > 0)) {
+      continue;
+    }
+
+    const dbMatchedCwd =
+      f.cwd && meta && meta.workspaces.length > 0
+        ? meta.workspaces.find((ws) => sameProject(ws, f.cwd))
+        : undefined;
+    if (f.cwd && meta && meta.workspaces.length > 0 && !dbMatchedCwd) {
+      continue;
+    }
+
     let statMtime: Date | undefined;
     try {
       statMtime = fs.statSync(filePath).mtime;
@@ -232,6 +379,8 @@ export function antigravityListSessions(f: MemFilter): MemSessionInfo[] {
     let explicitCwd: string | undefined;
     const cwdVotes = new Map<string, number>();
     let firstUserText: string | undefined;
+    let hasUserInput = false;
+    const needsFallbackCwd = !(meta && meta.workspaces.length > 0);
 
     readJsonl<AntigravityEntry>(filePath, (entry) => {
       const ts =
@@ -239,18 +388,19 @@ export function antigravityListSessions(f: MemFilter): MemSessionInfo[] {
           ? entry.created_at.trim()
           : undefined;
       if (ts && !created) created = ts;
-      explicitCwd ??= explicitCwdFromEntry(entry);
-      if (!explicitCwd) {
-        recordToolCwdVotes(entry, cwdVotes);
+      if (needsFallbackCwd) {
+        explicitCwd ??= explicitCwdFromEntry(entry);
+        if (!explicitCwd) {
+          recordToolCwdVotes(entry, cwdVotes);
+        }
       }
 
       if (entry.type === "USER_INPUT" && typeof entry.content === "string") {
         if (ts) updated = ts;
-        if (!firstUserText) {
-          const cleaned = cleanUserContent(entry.content);
-          if (cleaned && !isBootstrapTurn(cleaned, entry.content.length)) {
-            firstUserText = cleaned;
-          }
+        const cleaned = cleanUserContent(entry.content);
+        if (cleaned && !isBootstrapTurn(cleaned, entry.content.length)) {
+          hasUserInput = true;
+          firstUserText ??= cleaned;
         }
         return;
       }
@@ -260,8 +410,15 @@ export function antigravityListSessions(f: MemFilter): MemSessionInfo[] {
       }
     });
 
-    const cwd = explicitCwd ?? topVotedCwd(cwdVotes);
-    if (f.cwd && !sameProject(cwd, f.cwd)) continue;
+    if (!hasUserInput) continue;
+
+    let cwd: string | undefined;
+    if (meta && meta.workspaces.length > 0) {
+      cwd = f.cwd ? dbMatchedCwd : meta.workspaces[0];
+    } else {
+      cwd = explicitCwd ?? topVotedCwd(cwdVotes);
+      if (f.cwd && !sameProject(cwd, f.cwd)) continue;
+    }
 
     if (!updated && statMtime) {
       updated = statMtime.toISOString();
@@ -271,7 +428,7 @@ export function antigravityListSessions(f: MemFilter): MemSessionInfo[] {
     out.push({
       platform: "antigravity",
       id,
-      title: deriveTitle(firstUserText),
+      title: deriveTitle(firstUserText) ?? meta?.title,
       cwd,
       created,
       updated,

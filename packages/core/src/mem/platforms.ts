@@ -88,7 +88,7 @@ export interface MemPlatformAdapter {
 export const MEM_PLATFORMS: Record<MemSourceKind, MemPlatformAdapter> = {
   antigravity: {
     phaseSupported: true,
-    list: (f) => antigravityListSessions(f),
+    list: (f, warnings) => antigravityListSessions(f, warnings),
     extract: (s) => antigravityExtractDialogue(s),
     search: (s, kw) => antigravitySearch(s, kw),
     collect: (s) => collectAntigravityTurnsAndEvents(s),
