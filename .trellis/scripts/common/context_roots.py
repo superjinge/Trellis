@@ -45,6 +45,16 @@ STANDARD_GLOBAL_SKILL_REL_PATHS: tuple[tuple[str, ...], ...] = (
 
 _AUTO_TRUST_TRELLIS_ENTRIES: tuple[str, ...] = ("tasks", "workspace")
 
+PROJECT_SKILL_REL_DIRS: tuple[tuple[str, ...], ...] = (
+    (".agents", "skills"),
+    (".claude", "skills"),
+    (".cursor", "skills"),
+    (".opencode", "skills"),
+    (".codex", "skills"),
+    (".gemini", "skills"),
+    (".agent", "skills"),
+)
+
 
 def expand_user_path(raw_path: str) -> str:
     """Expand a leading `~` / `~/` / `~\\` using the active user home directory."""
@@ -222,3 +232,90 @@ def resolve_context_path(
         )
 
     return candidate, None
+
+
+def discover_skill_file(
+    skill_name: str,
+    trellis_root: Path | None = None,
+    code_root: Path | None = None,
+    *,
+    extra_roots: Iterable[Path] = (),
+    allowed_roots: Iterable[str] | None = None,
+    home: Path | None = None,
+    appdata: str | None = None,
+) -> Path | None:
+    """Discover `<skill_name>/SKILL.md` across project, trusted, and global skill roots.
+
+    Returns the logical candidate Path if it exists as a regular file and its
+    realpath is contained within allowed roots, otherwise ``None``.
+    """
+    if (
+        not skill_name
+        or "/" in skill_name
+        or "\\" in skill_name
+        or skill_name in (".", "..")
+    ):
+        return None
+
+    if allowed_roots is not None:
+        roots = tuple(allowed_roots)
+    elif trellis_root is not None:
+        roots = resolve_allowed_context_roots(
+            trellis_root,
+            code_root,
+            extra_roots=extra_roots,
+            include_global_skills=True,
+            home=home,
+            appdata=appdata,
+        )
+    else:
+        root_list: list[str] = []
+        seen: set[str] = set()
+        if code_root is not None:
+            _append_real(root_list, seen, code_root)
+        for extra in extra_roots:
+            _append_real(root_list, seen, extra)
+        for skill_root in get_standard_skill_roots(home=home, appdata=appdata):
+            _append_real(root_list, seen, skill_root)
+        roots = tuple(root_list)
+
+    candidates: list[Path] = []
+    project_bases: list[Path] = []
+    if code_root is not None:
+        project_bases.append(code_root)
+    if trellis_root is not None:
+        try:
+            if code_root is None or os.path.realpath(str(code_root)) != os.path.realpath(
+                str(trellis_root)
+            ):
+                project_bases.append(trellis_root)
+        except OSError:
+            if trellis_root not in project_bases:
+                project_bases.append(trellis_root)
+
+    for base in project_bases:
+        for parts in PROJECT_SKILL_REL_DIRS:
+            candidates.append(base.joinpath(*parts) / skill_name / "SKILL.md")
+
+    if trellis_root is not None:
+        for raw_entry in get_configured_trusted_context_dirs(trellis_root):
+            expanded = expand_user_path(raw_entry)
+            entry_path = Path(expanded)
+            if not entry_path.is_absolute():
+                entry_path = trellis_root / entry_path
+            candidates.append(entry_path / skill_name / "SKILL.md")
+            candidates.append(entry_path / "skills" / skill_name / "SKILL.md")
+
+    for skill_root in get_standard_skill_roots(home=home, appdata=appdata):
+        candidates.append(skill_root / skill_name / "SKILL.md")
+
+    for candidate in candidates:
+        try:
+            if not os.path.isfile(str(candidate)):
+                continue
+            target_real = os.path.realpath(str(candidate))
+        except OSError:
+            continue
+        if is_real_path_contained(target_real, roots):
+            return candidate
+    return None

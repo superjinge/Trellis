@@ -349,6 +349,85 @@ function isRealPathInAllowedRoots(targetReal, allowedRoots) {
   return false
 }
 
+const PROJECT_SKILL_REL_DIRS = [
+  [".agents", "skills"],
+  [".claude", "skills"],
+  [".cursor", "skills"],
+  [".opencode", "skills"],
+  [".codex", "skills"],
+  [".gemini", "skills"],
+  [".agent", "skills"],
+]
+
+/**
+ * Discover `<skillName>/SKILL.md` across project skill dirs, configured
+ * `trusted_context_dirs`, and standard global skill roots, enforcing realpath
+ * containment within allowed context roots.
+ */
+function discoverSkillPath(trellisRoot, codeRoot = null, skillName = "code-review-expert") {
+  if (
+    typeof skillName !== "string" ||
+    !skillName ||
+    skillName.includes("/") ||
+    skillName.includes("\\") ||
+    skillName === "." ||
+    skillName === ".."
+  ) {
+    return null
+  }
+
+  const allowedRoots = resolveAllowedContextRoots(trellisRoot, codeRoot)
+  const candidates = []
+
+  const projectBases = []
+  if (codeRoot) projectBases.push(codeRoot)
+  if (trellisRoot) {
+    let same = false
+    try {
+      same = Boolean(codeRoot) && realpathSync(codeRoot) === realpathSync(trellisRoot)
+    } catch {
+      same = codeRoot === trellisRoot
+    }
+    if (!same) projectBases.push(trellisRoot)
+  }
+  for (const base of projectBases) {
+    for (const parts of PROJECT_SKILL_REL_DIRS) {
+      candidates.push(join(base, ...parts, skillName, "SKILL.md"))
+    }
+  }
+
+  if (trellisRoot) {
+    for (const entry of readTrustedContextDirs(trellisRoot)) {
+      const expanded = expandUserPath(entry)
+      const baseDir = isAbsolute(expanded) ? expanded : resolve(trellisRoot, expanded)
+      candidates.push(join(baseDir, skillName, "SKILL.md"))
+      candidates.push(join(baseDir, "skills", skillName, "SKILL.md"))
+    }
+  }
+
+  const home = homedir()
+  for (const parts of STANDARD_GLOBAL_SKILL_REL_PATHS) {
+    candidates.push(join(home, ...parts, skillName, "SKILL.md"))
+  }
+  const appData = process.env.APPDATA?.trim()
+  if (appData) {
+    candidates.push(join(appData, "com.ai-toolbox", "skills", skillName, "SKILL.md"))
+  }
+
+  for (const candidate of candidates) {
+    try {
+      if (!statSync(candidate).isFile()) continue
+      const targetReal = realpathSync(candidate)
+      if (isRealPathInAllowedRoots(targetReal, allowedRoots)) {
+        return candidate
+      }
+    } catch {
+      // missing or unresolvable candidate
+    }
+  }
+  return null
+}
+
 /** Read raw file bytes, return null if file doesn't exist or escapes allowed roots. */
 function readFileBytes(basePath, filePath, allowedRoots = null) {
   const expanded = expandUserPath(filePath)
@@ -828,6 +907,10 @@ export class TrellisContext {
   buildContextFromEntries(blocks) {
     return blocks.join("\n\n")
   }
+
+  discoverSkillPath(skillName = "code-review-expert") {
+    return discoverSkillPath(this.trellisRoot, this.codeRoot, skillName)
+  }
 }
 
 // ============================================================
@@ -867,4 +950,7 @@ export {
   materializeFile,
   materializeDirectory,
   materializeArtifact,
+  resolveAllowedContextRoots,
+  isRealPathInAllowedRoots,
+  discoverSkillPath,
 }

@@ -70,6 +70,23 @@ Check the diff for all 6 anti-patterns:
 5. **Loop I/O & error/async hazards**: I/O inside loops (N+1), pre-commit async side effects, empty `catch` blocks, or swallowed error stack traces
 6. **Executable blast-radius check**: verify shared contracts and callers via targeted tests or runnable scripts rather than prose assumptions
 
+### Optional Deep Stack Audit
+
+Run `code-review-expert` **Headless / Trellis Mode** right after Step 2 unless explicitly skipped or outside trigger scope:
+
+- **Skip only when**: the dispatch prompt explicitly states `Deep audit: skip`, OR all of the following hold (`<= 3` changed files in diff AND no SQL/DB, security, concurrency/async, or public-contract changes AND no `Pass: final`, `Deep audit: required`, or `[finish]` flag in the dispatch prompt).
+- **Trigger whenever**: `> 3` changed files in diff, OR changes touch SQL/DB, security, concurrency/async, or public contracts, OR the dispatch prompt carries `Pass: final`, `Deep audit: required`, or `[finish]`.
+- **Execution protocol**:
+  1. Locate `code-review-expert/SKILL.md`: use the injected `Skill path:` if provided; otherwise check project `.agents/skills`, `.claude/skills`, `.cursor/skills` and global `~/.gemini/config/skills`, `~/.claude/skills`, `~/.agents/skills`, `~/.codex/skills`, `~/Library/Application Support/com.ai-toolbox/skills`. If not installed, skip and report `Skipped (reason: code-review-expert not installed)`.
+  2. Read `SKILL.md` and run **Headless / Trellis Mode** 3-layer review:
+     - **Layer 1 (Core)**: `references/core/{solid,security,code-quality}-checklist.md` (plus `removal-plan.md` when deleting/deprecating).
+     - **Layer 2 (Custom Stack)**: `references/custom/INDEX.md` -> load matching stack packs by `File Globs` / `Diff Token Triggers`.
+     - **Layer 3 (Repo Specs)**: `.trellis/spec/` (`check.jsonl` + matching package `Quality Check` + repo `REVIEW.md` if present).
+  3. Enforce 100% diff file coverage (`N = R + S` accounting in the report).
+  4. Apply `P0`–`P3` graded disposition (never silently fix `P0`/`P1` or cross-scope issues; never edit `.trellis/spec/` directly).
+  5. Split discovered lessons into `Spec-Update Candidates` (repo-specific -> `.trellis/spec/`) vs `Custom-Reference Candidates` (cross-repo stack traps -> `code-review-expert/references/custom/<stack>.md`).
+- **Anti-silent-skip rule**: every report MUST include `### Deep Stack Audit` (`Status`, `Loaded references`, `Files in diff`) — never silently omit it.
+
 ### Step 3: `P0`–`P3` Graded Disposition
 
 - **Fix directly in place (`P2` / `P3` mechanical & local issues)**: lint/formatting nits, missing types, wrong imports, local dead branches, missing local assertions, or clear local bugs strictly within the agreed design. Edit directly and record under `Issues Found and Fixed`.
@@ -97,9 +114,19 @@ Run the project's lint, typecheck, and targeted tests after any local fixes; if 
 
 1. `<file>:<line>` (`P0`–`P3`) - <evidence> — Recommendation: <minimal safe fix / why main session decides>
 
+### Deep Stack Audit
+
+- Status: <Executed | Skipped (reason: ...)>
+- Loaded references: <Core (...) | Custom (...) | Repo (...) | or "None">
+- Files in diff: <N> = <R> reviewed + <S> skipped (<reason if S > 0>)
+
 ### Spec-Update Candidates
 
 - <durable `.trellis/spec/` candidate for main session, or "None">
+
+### Custom-Reference Candidates
+
+- <cross-repo stack pack candidate for `code-review-expert/references/custom/`, or "None">
 
 ### Verification Results
 

@@ -241,10 +241,11 @@ Inline mode: skip jsonl curation; Phase 2 reads artifacts/specs via `trellis-bef
 Sub-agent dispatch protocol applies to all platforms and all sub-agents, including native Codex `SubagentStart` context injection with child-side pull fallback, class-2 Gemini/Qoder/Copilot/Reasonix/Trae/Grok/Kimi Code, hook-backed ZCode/Snow/Antigravity, and `trellis-research`: every dispatch prompt starts with `Active task: <task path from task.py current>` before role-specific instructions. On Grok Build, use `spawn_subagent` with `subagent_type` set to the Trellis agent name (e.g. `trellis-implement`). On Kimi Code, dispatch the built-in `coder` / `explore` sub-agent with the matching `.kimi-code/skills/trellis-<role>/SKILL.md` instructions.
 
 [workflow-state:in_progress]
-Tools: `trellis-implement` / `trellis-research` are sub-agent types only (Task/Agent tool, NOT Skill; there is no skill by these names). `trellis-update-spec` is a skill. `trellis-check` exists as both; prefer the Agent form when verifying after code changes.
+Tools: `trellis-implement`/`trellis-research` are Agent types only (not Skill). `trellis-update-spec` is a Skill. `trellis-check` is both; prefer Agent.
 Flow: `trellis-implement` -> `trellis-check` -> `trellis-update-spec` -> commit (Phase 3.4) -> `/trellis:finish-work`.
 Main-session default: dispatch implement/check sub-agents. Sub-agent self-exemption: if already running as `trellis-implement`, do NOT spawn another `trellis-implement` or `trellis-check`; if already running as `trellis-check`, do NOT spawn another `trellis-check` or `trellis-implement`. Dispatch is main session only.
 Dispatch prompt starts with `Active task: <task path from task.py current>`. Read context: jsonl entries -> `prd.md` -> `design.md if present` -> `implement.md if present`.
+2.2: pass `Deep audit: skip (mid-iteration)` or `Pass: final` + `Deep audit: required`; handle `P0`/`P1` & `Spec-Update`/`Custom-Reference` candidates.
 [/workflow-state:in_progress]
 
 <!-- Per-turn breadcrumb: shown while status='in_progress' when
@@ -582,10 +583,12 @@ Spawn the check sub-agent:
 - **Agent type**: `trellis-check`
 - **Task description**: Run a Dual-Axis audit across all code changes (PRD/Spec/Scope Fidelity + Module Depth & Anti-Patchwork Code Quality) with `P0`–`P3` graded disposition; ensure lint, type-check, and targeted tests pass
 - **Dispatch prompt guard**: The prompt MUST start with `Active task: <task path>`, then tell the spawned agent it is already the `trellis-check` sub-agent and must review/fix directly, not spawn another `trellis-check` / `trellis-implement`.
+- **Deep audit flags**: for a mid-iteration local check (`<= 3` non-sensitive files), pass `Deep audit: skip (mid-iteration)` in the dispatch prompt; for `> 3` changed files, SQL/DB/security/concurrency/public-contract changes, or the final pre-commit pass, pass `Pass: final` and `Deep audit: required` (plus `[finish]` when running final PR readiness).
 
 The check agent's job:
 - **Axis 1 (PRD, Spec & Scope Fidelity)**: verify code against `.trellis/spec/`, `prd.md`, `design.md` if present, `implement.md` if present, multi-worktree `git -C` status, cross-layer A–D, and test coverage
 - **Axis 2 (Module Depth & Anti-Patchwork Code Quality)**: check owning-module **Locality**, **Deletion Test**/anti-God-class, **Interface** pollution, reuse/variant sharing, runtime/error discipline, and executable blast-radius verification
+- **Optional Deep Stack Audit**: unless explicitly skipped, when triggered (`Pass: final`, `Deep audit: required`, `[finish]`, `> 3` changed files, or SQL/DB/security/concurrency/public-contract changes), load `code-review-expert` Headless Mode and report `Deep Stack Audit` (`Loaded references` + `Files in diff: N = R + S`, or `Skipped (reason: ...)`), separating `Spec-Update Candidates` from `Custom-Reference Candidates`
 - **`P0`–`P3` Graded Disposition**: auto-fix mechanical & local issues directly and re-run checks; stop & report `P0`/`P1` **Module**/**Interface**/out-of-scope judgment calls with `file:line` evidence without silent rewrites; report durable `.trellis/spec/` candidates back to the main session instead of editing specs directly
 
 [/Claude Code, Cursor, OpenCode, codex-sub-agent, Kiro, Gemini, Qoder, CodeBuddy, Copilot, Droid, Pi, Oh My Pi, ZCode, Snow, Reasonix, Trae, Grok, Kimi Code, Antigravity]
@@ -595,11 +598,17 @@ The check agent's job:
 Load the `trellis-check` skill and run its Dual-Axis audit (`P0`–`P3` graded disposition):
 - **Axis 1 (PRD, Spec & Scope Fidelity)**: spec compliance, AC/design fidelity, lint/type-check/tests, cross-layer consistency, multi-worktree `git -C`
 - **Axis 2 (Module Depth & Anti-Patchwork Code Quality)**: owning-module **Locality**, **Deletion Test**/anti-God-class, **Interface** pollution, reuse/variant sharing, runtime/error discipline, executable blast-radius verification
+- On final pre-commit passes (`> 3` files or SQL/DB/security/concurrency/public-contract changes), invoke `code-review-expert` Headless Mode if installed and output `Deep Stack Audit` (`Loaded references` + `Files in diff: N = R + S`, or `Skipped (reason: ...)`), separating `Spec-Update Candidates` (Phase 3.3) from `Custom-Reference Candidates`.
 - Report durable `.trellis/spec/` candidates for Phase 3.3 instead of editing specs directly during check; fix local/mechanical issues and re-check until green, and flag `P0`/`P1` design/scope calls explicitly.
 
 [/codex-inline, Kilo, Devin, DeepSeek Harness]
 
-**Final pass (before Phase 3.4 commit)**: the last 2.2 of a task must run full-scope, not just on the latest implement chunk. List all affected packages with `python3 ./.trellis/scripts/get_context.py --mode packages`, then load each package's spec index Quality Check section. This catches cross-layer / multi-package issues a mid-iteration local 2.2 cannot. Run `trellis-check` full-scope, including its optional pre-commit deep stack audit when `code-review-expert` is installed.
+**Final pass (before Phase 3.4 commit)**: the last 2.2 of a task must run full-scope, not just on the latest implement chunk. List all affected packages with `python3 ./.trellis/scripts/get_context.py --mode packages`, then load each package's spec index Quality Check section. This catches cross-layer / multi-package issues a mid-iteration local 2.2 cannot. Dispatch `trellis-check` full-scope with `Pass: final` and `Deep audit: required` (plus `[finish]` when running final PR readiness) so it runs its pre-commit `code-review-expert` audit when installed.
+
+**Main-session handoff on check return**:
+- Verify `Deep Stack Audit` status (`Loaded references` + `Files in diff: N = R + S`, or a valid `Skipped (reason: ...)`).
+- If `P0`/`P1` issues are reported under `Issues Not Fixed`: stop and resolve them with the user (or roll back to `2.1` / Phase 1) before advancing to Phase 3.
+- Route `Spec-Update Candidates` to **Phase 3.3 (`trellis-update-spec`)**, and surface `Custom-Reference Candidates` to the user / follow-up note without blocking Phase 3.3.
 
 #### 2.3 Rollback `[on demand]`
 

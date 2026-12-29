@@ -45,10 +45,15 @@ The supervising main session owns commits, spec updates, and task lifecycle comm
 2. **Dual-Axis Review**:
    - **Axis 1 (PRD, Spec & Scope Fidelity)**: AC and `design.md` / `implement.md` fidelity, `.trellis/spec/` compliance (naming, structure, mirrored platform/registry paths), cross-layer data/error flow, test coverage for new/fixed behavior, and scope discipline.
    - **Axis 2 (Module Depth & Anti-Patchwork Quality)**: (1) misplaced caller workaround vs owning module; (2) shallow pass-throughs failing the Deletion Test / God-class bloat; (3) interface pollution (boolean flags, `>= 4` loose params, leaked storage/ORM shapes); (4) reuse failure / copy-paste variants; (5) loop I/O (N+1), pre-commit async side effects, empty catches / swallowed error stack traces; (6) executable blast-radius verification on shared contracts via targeted tests or runnable scripts rather than prose assumptions.
-3. **`P0`–`P3` Graded Disposition**:
+3. **Optional Deep Stack Audit**:
+   - **Skip only when**: the dispatch prompt explicitly states `Deep audit: skip`, OR all of the following hold (`<= 3` changed files in diff AND no SQL/DB, security, concurrency/async, or public-contract changes AND no `Pass: final`, `Deep audit: required`, or `[finish]` flag in the dispatch prompt).
+   - **Trigger whenever**: `> 3` changed files in diff, OR changes touch SQL/DB, security, concurrency/async, or public contracts, OR the dispatch prompt carries `Pass: final`, `Deep audit: required`, or `[finish]`.
+   - **Protocol**: locate `code-review-expert/SKILL.md` (via injected `Skill path:` or project `.agents/skills`, `.claude/skills`, `.cursor/skills` and global `~/.gemini/config/skills`, `~/.claude/skills`, `~/.agents/skills`, `~/.codex/skills`, `~/Library/Application Support/com.ai-toolbox/skills`; if missing, skip with `Skipped (reason: code-review-expert not installed)`). Read `SKILL.md` and run **Headless / Trellis Mode** 3-layer review (Layer 1 Core `references/core/{solid,security,code-quality}-checklist.md` + `removal-plan.md`, Layer 2 Custom `references/custom/INDEX.md`, Layer 3 Repo `.trellis/spec/` + `check.jsonl` + `REVIEW.md`), enforce 100% diff file coverage (`N = R + S`), apply `P0`–`P3` graded disposition (never silently fix `P0`/`P1` or edit `.trellis/spec/`), and split `Spec-Update Candidates` vs `Custom-Reference Candidates`.
+   - **Anti-silent-skip rule**: every report MUST include `### Deep Stack Audit` (`Status`, `Loaded references`, `Files in diff`) — never silently omit it.
+4. **`P0`–`P3` Graded Disposition**:
    - **Mechanical & local (`P2` / `P3`)** — lint/formatting nits, missing types, wrong imports, local dead branches, missing local assertions, clear local bugs within the agreed design: fix in place and record under `Issues Found and Fixed`.
    - **Design, module-ownership, public-interface, or out-of-scope judgment calls (`P0` / `P1` or cross-scope)** — do NOT rewrite silently; report `file:line` evidence, severity (`P0`–`P3`), and minimal safe recommendation under `Issues Not Fixed` for the main session/user to decide.
-4. **Verify**: run lint, typecheck, and targeted tests on the changed scope until green after self-fixes.
+5. **Verify**: run lint, typecheck, and targeted tests on the changed scope until green after self-fixes.
 
 ## Report Format
 
@@ -64,8 +69,16 @@ The supervising main session owns commits, spec updates, and task lifecycle comm
 ### Issues Not Fixed
 1. `<file>:<line>` (`P0`–`P3`) — <evidence> — Recommendation: <minimal safe fix / why deferred to main session>
 
+### Deep Stack Audit
+- Status: <Executed | Skipped (reason: ...)>
+- Loaded references: <Core (...) | Custom (...) | Repo (...) | or "None">
+- Files in diff: <N> = <R> reviewed + <S> skipped (<reason if S > 0>)
+
 ### Spec-Update Candidates
 - <durable `.trellis/spec/` candidate for main session, or "None">
+
+### Custom-Reference Candidates
+- <cross-repo stack pack candidate for `code-review-expert/references/custom/`, or "None">
 
 ### Verification Results
 - TypeCheck: <pass|fail|skipped + reason>

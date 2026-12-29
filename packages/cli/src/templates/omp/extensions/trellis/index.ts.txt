@@ -306,6 +306,129 @@ function resolveTrustedRoots(
    return [...new Set(roots)];
 }
 
+const PROJECT_SKILL_REL_DIRS: ReadonlyArray<readonly string[]> = [
+   [".agents", "skills"],
+   [".claude", "skills"],
+   [".cursor", "skills"],
+   [".opencode", "skills"],
+   [".codex", "skills"],
+   [".gemini", "skills"],
+   [".agent", "skills"],
+];
+
+function discoverSkillPath(
+   projectRoot: string,
+   trustedRoots: readonly string[],
+   codeRoot?: string | null,
+   skillName = "code-review-expert",
+): string | null {
+   if (
+      !skillName ||
+      skillName.includes("/") ||
+      skillName.includes("\\") ||
+      skillName === "." ||
+      skillName === ".."
+   ) {
+      return null;
+   }
+
+   const candidates: string[] = [];
+   const projectBases: string[] = [];
+   if (codeRoot) projectBases.push(codeRoot);
+   if (projectRoot) {
+      let same = false;
+      try {
+         same = Boolean(codeRoot) && realpathSync(codeRoot) === realpathSync(projectRoot);
+      } catch {
+         same = codeRoot === projectRoot;
+      }
+      if (!same) projectBases.push(projectRoot);
+   }
+   for (const base of projectBases) {
+      for (const parts of PROJECT_SKILL_REL_DIRS) {
+         candidates.push(join(base, ...parts, skillName, "SKILL.md"));
+      }
+   }
+
+   const configPath = join(projectRoot, ".trellis", "config.yaml");
+   if (existsSync(configPath)) {
+      try {
+         const { trustedDirs } = parseChannelTrustSection(readFileSync(configPath, "utf-8"));
+         for (const entry of trustedDirs) {
+            const expanded = expandUserPath(entry);
+            const baseDir = isAbsolute(expanded) ? expanded : resolve(projectRoot, expanded);
+            candidates.push(join(baseDir, skillName, "SKILL.md"));
+            candidates.push(join(baseDir, "skills", skillName, "SKILL.md"));
+         }
+      } catch {
+         // ignore config parse errors
+      }
+   }
+
+   const home = homedir();
+   for (const parts of STANDARD_GLOBAL_SKILL_REL_PATHS) {
+      candidates.push(join(home, ...parts, skillName, "SKILL.md"));
+   }
+   const appData = process.env.APPDATA?.trim();
+   if (appData) {
+      candidates.push(join(appData, "com.ai-toolbox", "skills", skillName, "SKILL.md"));
+   }
+
+   let rootReal = "";
+   try {
+      rootReal = realpathSync(projectRoot);
+   } catch {
+      rootReal = resolve(projectRoot);
+   }
+
+   for (const candidate of candidates) {
+      try {
+         if (!existsSync(candidate) || !statSync(candidate).isFile()) continue;
+         const targetReal = realpathSync(candidate);
+         if (
+            isInsideRoot(rootReal, targetReal) ||
+            trustedRoots.some((root) => isInsideRoot(root, targetReal))
+         ) {
+            return candidate;
+         }
+      } catch {
+         // missing or unresolvable candidate
+      }
+   }
+   return null;
+}
+
+function buildDeepAuditSection(skillPath: string | null): string {
+   if (skillPath) {
+      const refsDir = join(dirname(skillPath), "references");
+      let hasRefsDir = false;
+      try {
+         hasRefsDir = existsSync(refsDir) && statSync(refsDir).isDirectory();
+      } catch {
+         hasRefsDir = false;
+      }
+      const lines = [
+         "## Deep Stack Audit (code-review-expert)",
+         "- **Status**: installed",
+         `- **Skill path**: \`${skillPath}\``,
+      ];
+      if (hasRefsDir) {
+         lines.push(`- **References dir**: \`${refsDir}\` (check \`custom/INDEX.md\` for Layer 2 stack packs)`);
+      }
+      lines.push(
+         `- **Trigger rule**: Unless the dispatch prompt explicitly states \`Deep audit: skip\`, whenever this check has \`Pass: final\`, \`Deep audit: required\`, \`[finish]\`, \`> 3\` changed files, or touches SQL/DB/security/concurrency/public contracts, you MUST read \`${skillPath}\` and run **Headless / Trellis Mode** (3-layer reference loader: Core + Layer 2 \`references/custom/INDEX.md\` + Layer 3 \`.trellis/spec/\`).`,
+         "- **Mandatory reporting**: Echo `Deep Stack Audit: Executed` with `Loaded references` and `Files in diff: N = R + S`, or `Deep Stack Audit: Skipped (reason: ...)` if skipped. Separate `Spec-Update Candidates` (`.trellis/spec/`) from `Custom-Reference Candidates` (`references/custom/`).",
+      );
+      return lines.join("\n");
+   }
+
+   return [
+      "## Deep Stack Audit (code-review-expert)",
+      "- **Status**: not installed (searched project skill roots, trusted_context_dirs, and standard global skill roots)",
+      "- **Mandatory reporting**: Output `Deep Stack Audit: Skipped (reason: code-review-expert not installed)`.",
+   ].join("\n");
+}
+
 function resolveProjectFile(
    projectRoot: string,
    file: string,
@@ -495,6 +618,10 @@ function taskContextInputPaths(
       join(taskDir, "prd.md"),
       join(taskDir, "info.md"),
    ]);
+   if (agentType === "trellis-check") {
+      const skillPath = discoverSkillPath(projectRoot, trustedRoots, codeRoot, "code-review-expert");
+      if (skillPath) paths.add(skillPath);
+   }
    for (const jsonlName of taskContextJsonlNames(agentType)) {
       const jsonlPath = join(taskDir, jsonlName);
       paths.add(jsonlPath);
@@ -834,6 +961,15 @@ function buildTaskContext(
       );
       if (output !== null) parts.push(output);
    };
+
+   if (agentType === "trellis-check") {
+      const skillPath = discoverSkillPath(projectRoot, trustedRoots, codeRoot, "code-review-expert");
+      const deepAuditSection = buildDeepAuditSection(skillPath);
+      const compactFallback = skillPath
+         ? `## Deep Stack Audit (code-review-expert)\n- **Skill path**: \`${skillPath}\` (read & run Headless Mode unless \`Deep audit: skip\`)`
+         : "## Deep Stack Audit (code-review-expert)\n- **Status**: not installed — output `Deep Stack Audit: Skipped (reason: code-review-expert not installed)`";
+      appendCandidate(deepAuditSection, compactFallback);
+   }
 
    // prd.md and info.md — always included
    const prdPath = join(taskDir, "prd.md");

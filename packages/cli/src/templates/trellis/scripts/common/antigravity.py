@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import unquote, urlparse
 
+from .context_roots import discover_skill_file
 from .io import read_json
 from .paths import (
     DIR_WORKFLOW,
@@ -1815,6 +1816,28 @@ def _is_active_umbrella_parent(
     return False
 
 
+def _shorten_skill_display_path(skill_path: Path, trellis_root_real: Path) -> str:
+    home_raw = Path(os.path.expanduser("~"))
+    for base, prefix in ((home_raw, "~/"), (trellis_root_real, "")):
+        try:
+            rel = skill_path.relative_to(base)
+            return f"{prefix}{rel.as_posix()}"
+        except ValueError:
+            pass
+    try:
+        skill_real = Path(os.path.realpath(str(skill_path)))
+        home_real = Path(os.path.realpath(str(home_raw)))
+        for base, prefix in ((home_real, "~/"), (trellis_root_real, "")):
+            try:
+                rel = skill_real.relative_to(base)
+                return f"{prefix}{rel.as_posix()}"
+            except ValueError:
+                pass
+    except OSError:
+        pass
+    return skill_path.as_posix()
+
+
 def build_antigravity_swarm_brief(
     tc_args: Mapping[str, Any],
     *,
@@ -1852,10 +1875,13 @@ def build_antigravity_swarm_brief(
     )
     is_verifier = bool(worker_name and _VERIFIER_ROLE_RE.search(worker_name))
 
-    # Keep `code_root` part of the explicit interface for future/worktree hints.
-    _ = code_root
     trellis_root_real = Path(os.path.realpath(str(trellis_root)))
     trellis_root_posix = trellis_root_real.as_posix()
+    verifier_skill_path: Path | None = (
+        discover_skill_file("code-review-expert", trellis_root, code_root)
+        if is_verifier
+        else None
+    )
 
     default_task_dir_rel = normalize_task_ref(task_dir) if task_dir else ""
     brief_task_ref = _extract_unique_brief_task_ref(raw_brief, trellis_root)
@@ -1955,6 +1981,30 @@ def build_antigravity_swarm_brief(
 
     # 2. Task-free or stale-pointer swarm: omit `<trellis-swarm-context>` cleanly.
     if not task_exists or resolved_task_path is None:
+        if is_verifier and not is_sharded:
+            if verifier_skill_path is not None:
+                short_skill = _shorten_skill_display_path(
+                    verifier_skill_path, trellis_root_real
+                )
+                task_free_candidates = [
+                    f"- Deep stack audit: {verifier_skill_path.as_posix()} (run Headless Mode unless 'Deep audit: skip'; report Loaded references + N=R+S or Skipped(reason))",
+                    f"- Deep stack audit: {short_skill} (run Headless Mode unless 'Deep audit: skip'; report Loaded references + N=R+S or Skipped(reason))",
+                    "- Deep stack audit: code-review-expert (run Headless Mode unless 'Deep audit: skip')",
+                ]
+            else:
+                task_free_candidates = [
+                    "- Deep stack audit: not installed (report Deep Stack Audit: Skipped (reason: code-review-expert not installed))",
+                    "- Deep stack audit: not installed (report Skipped)",
+                ]
+            for audit_bullet in task_free_candidates:
+                cand_guard = guard_block.replace(
+                    "</trellis-swarm-worker-guard>",
+                    f"{audit_bullet}\n</trellis-swarm-worker-guard>",
+                )
+                cand_block = f"<!-- trellis-swarm-injected -->\n{cand_guard}"
+                if len(f"\n\n{cand_block}".encode("utf-8")) <= SINGLE_WORKER_MAX_APPENDED_BYTES:
+                    guard_block = cand_guard
+                    break
         block = f"<!-- trellis-swarm-injected -->\n{guard_block}"
         return f"{raw_brief.rstrip()}\n\n{block}"
 
@@ -1995,6 +2045,56 @@ def build_antigravity_swarm_brief(
         ctx_line = (
             f"Task ({effective_status}): {abs_task_dir}/{selected_manifest}{artifacts_note}"
         )
+        if is_verifier:
+            if verifier_skill_path is not None:
+                short_skill = _shorten_skill_display_path(
+                    verifier_skill_path, trellis_root_real
+                )
+                audit_candidates: list[str | None] = [
+                    f"Deep audit: {short_skill}",
+                    "Deep audit: code-review-expert",
+                    None,
+                ]
+            else:
+                audit_candidates = [
+                    "Deep audit: not installed (Skipped)",
+                    "Deep audit: not installed",
+                    None,
+                ]
+            chosen_block: str | None = None
+            for ctx_base in (
+                [ctx_line],
+                [f"{abs_task_dir}/{selected_manifest}"],
+            ):
+                for audit_line in audit_candidates:
+                    lines = [*ctx_base, audit_line] if audit_line else list(ctx_base)
+                    ctx_block = (
+                        "<trellis-swarm-context>\n"
+                        + "\n".join(lines)
+                        + "\n</trellis-swarm-context>"
+                    )
+                    candidate_block = (
+                        f"<!-- trellis-swarm-injected -->\n{ctx_block}\n{guard_block}"
+                    )
+                    if (
+                        len(f"\n\n{candidate_block}".encode("utf-8"))
+                        <= SHARDED_WORKER_MAX_APPENDED_BYTES
+                    ):
+                        chosen_block = candidate_block
+                        break
+                if chosen_block is not None:
+                    break
+            if chosen_block is None:
+                ctx_block = (
+                    f"<trellis-swarm-context>\n"
+                    f"{abs_task_dir}/{selected_manifest}\n"
+                    f"</trellis-swarm-context>"
+                )
+                chosen_block = (
+                    f"<!-- trellis-swarm-injected -->\n{ctx_block}\n{guard_block}"
+                )
+            return f"{raw_brief.rstrip()}\n\n{chosen_block}"
+
         ctx_block = f"<trellis-swarm-context>\n{ctx_line}\n</trellis-swarm-context>"
         block = f"<!-- trellis-swarm-injected -->\n{ctx_block}\n{guard_block}"
         # Hard-cap sharded overhead <= 500 B even on extreme filesystem path lengths.
@@ -2025,6 +2125,42 @@ def build_antigravity_swarm_brief(
             ctx_lines.append(f"Target worktree: {wt_raw}{br_suffix}")
 
     abs_manifest_path = f"{abs_task_dir}/{selected_manifest}"
+    if is_verifier:
+        if verifier_skill_path is not None:
+            short_skill = _shorten_skill_display_path(
+                verifier_skill_path, trellis_root_real
+            )
+            single_audit_candidates = [
+                f"Deep stack audit: {verifier_skill_path.as_posix()} (run Headless Mode unless 'Deep audit: skip'; report Loaded references + N=R+S or Skipped(reason))",
+                f"Deep stack audit: {short_skill} (run Headless Mode unless 'Deep audit: skip'; report Loaded references + N=R+S or Skipped(reason))",
+                "Deep stack audit: code-review-expert (run Headless Mode unless 'Deep audit: skip')",
+            ]
+        else:
+            single_audit_candidates = [
+                "Deep stack audit: not installed (report Deep Stack Audit: Skipped (reason: code-review-expert not installed))",
+                "Deep stack audit: not installed (report Skipped)",
+            ]
+        overflow_placeholder = (
+            f"\n  ... (+{len(manifest_entries)} more in {abs_manifest_path})"
+            if manifest_entries
+            else ""
+        )
+        manifest_header = (
+            f"Context ({selected_manifest}):{overflow_placeholder}"
+            if manifest_entries
+            else f"Manifest: {abs_manifest_path} (0 curated entries)"
+        )
+        for audit_line in single_audit_candidates:
+            candidate_ctx = "\n".join([*ctx_lines, audit_line, manifest_header])
+            candidate_bytes = len(
+                f"\n\n<!-- trellis-swarm-injected -->\n"
+                f"{candidate_ctx}\n</trellis-swarm-context>\n{guard_block}".encode(
+                    "utf-8"
+                )
+            )
+            if candidate_bytes <= SINGLE_WORKER_MAX_APPENDED_BYTES:
+                ctx_lines.append(audit_line)
+                break
     if not manifest_entries:
         ctx_lines.append(f"Manifest: {abs_manifest_path} (0 curated entries)")
     else:

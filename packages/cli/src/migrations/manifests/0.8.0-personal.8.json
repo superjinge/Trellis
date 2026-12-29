@@ -1,0 +1,8 @@
+{
+  "version": "0.8.0-personal.8",
+  "description": "Integrate code-review-expert Deep Stack Audit discovery and anti-silent-skip reporting across all trellis-check subagent runtimes, templates, and native workflow",
+  "breaking": false,
+  "recommendMigrate": false,
+  "changelog": "**Deep Stack Audit (`code-review-expert`) Integration:**\n- Discover installed `code-review-expert/SKILL.md` via existing `context_roots` / global skill roots and inject path + trigger rules into `trellis-check` across all 5 sub-agent runtimes (Python `inject-subagent-context.py`, OpenCode JS, Pi TS, OMP TS, and Antigravity `/swarm` verifier `antigravity.py`).\n- Add `Optional Deep Stack Audit` rules and mandatory anti-silent-skip reporting (`Deep Stack Audit` with `Loaded references` and `Files in diff: N = R + S` or `Skipped (reason: ...)`, plus `Spec-Update Candidates` and `Custom-Reference Candidates`) to all 19 `trellis-check` sub-agent templates (including Copilot's reused `cursor/agents/trellis-check.md` and `.trellis/agents/check.md`).\n- Pass lightweight phase/toggle flags (`Deep audit: skip (mid-iteration)`, `Pass: final`, `Deep audit: required`) and close the main-session loop for `P0`/`P1` findings and candidates in `workflow.md`.",
+  "migrations": []
+}

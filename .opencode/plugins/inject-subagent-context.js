@@ -6,8 +6,8 @@
  * Uses OpenCode's tool.execute.before hook.
  */
 
-import { existsSync, readdirSync } from "fs"
-import { join } from "path"
+import { existsSync, readdirSync, statSync } from "fs"
+import { dirname, join } from "path"
 import {
   TrellisContext,
   debugLog,
@@ -209,10 +209,52 @@ function getResearchContext(ctx) {
   return parts.join("\n\n")
 }
 
+function buildDeepAuditSection(skillPath, isFinish = false) {
+  if (skillPath) {
+    const refsDir = join(dirname(skillPath), "references")
+    let hasRefsDir = false
+    try {
+      hasRefsDir = existsSync(refsDir) && statSync(refsDir).isDirectory()
+    } catch {
+      hasRefsDir = false
+    }
+    const lines = [
+      "## Deep Stack Audit (code-review-expert)",
+      "- **Status**: installed",
+      `- **Skill path**: \`${skillPath}\``,
+    ]
+    if (hasRefsDir) {
+      lines.push(
+        `- **References dir**: \`${refsDir}\` (check \`custom/INDEX.md\` for Layer 2 stack packs)`,
+      )
+    }
+    if (isFinish) {
+      lines.push(
+        "- **Pass mode**: Finish pass detected (`[finish]`): treat as `Pass: final` — Deep Stack Audit is required unless explicitly overridden.",
+      )
+    }
+    lines.push(
+      `- **Trigger rule**: Unless the dispatch prompt explicitly states \`Deep audit: skip\`, whenever this check has \`Pass: final\`, \`Deep audit: required\`, \`[finish]\`, \`> 3\` changed files, or touches SQL/DB/security/concurrency/public contracts, you MUST read \`${skillPath}\` and run **Headless / Trellis Mode** (3-layer reference loader: Core + Layer 2 \`references/custom/INDEX.md\` + Layer 3 \`.trellis/spec/\`).`,
+      "- **Mandatory reporting**: Echo `Deep Stack Audit: Executed` with `Loaded references` and `Files in diff: N = R + S`, or `Deep Stack Audit: Skipped (reason: ...)` if skipped. Separate `Spec-Update Candidates` (`.trellis/spec/`) from `Custom-Reference Candidates` (`references/custom/`).",
+    )
+    return lines.join("\n")
+  }
+
+  return [
+    "## Deep Stack Audit (code-review-expert)",
+    "- **Status**: not installed (searched project skill roots, trusted_context_dirs, and standard global skill roots)",
+    "- **Mandatory reporting**: Output `Deep Stack Audit: Skipped (reason: code-review-expert not installed)`.",
+  ].join("\n")
+}
+
 /**
  * Build enhanced prompt with context
  */
-function buildPrompt(agentType, originalPrompt, context, isFinish = false) {
+function buildPrompt(agentType, originalPrompt, context, isFinish = false, deepAuditSection = "") {
+  const auditSection =
+    agentType === "check"
+      ? (deepAuditSection || buildDeepAuditSection(null, isFinish))
+      : ""
   const templates = {
     implement: `<!-- trellis-hook-injected -->
 # Implement Agent Task
@@ -257,6 +299,8 @@ Curated finish specs and task artifacts are already injected below. Do **not** r
 
 ${context}
 
+${auditSection}
+
 ---
 
 ## Your Task
@@ -291,6 +335,8 @@ You are the Check Agent in the Multi-Agent Pipeline.
 Curated check specs, dev specs, and task artifacts are already injected below. Do **not** re-read those injected files or run \`get_context.py\`:
 
 ${context}
+
+${auditSection}
 
 ---
 
@@ -567,7 +613,11 @@ export default async ({ directory, platform: hostPlatform = process.platform, en
             return
           }
 
-          const newPrompt = buildPrompt(subagentType, originalPrompt, context, isFinish)
+          const skillPath =
+            subagentType === "check" ? ctx.discoverSkillPath("code-review-expert") : null
+          const deepAuditSection =
+            subagentType === "check" ? buildDeepAuditSection(skillPath, isFinish) : ""
+          const newPrompt = buildPrompt(subagentType, originalPrompt, context, isFinish, deepAuditSection)
 
           // Mutate args in-place — whole-object replacement does NOT work for the task tool
           // because the runtime holds a local reference to the same args object.

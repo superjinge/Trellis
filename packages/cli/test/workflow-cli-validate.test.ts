@@ -1,8 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import vm from "node:vm";
+import ts from "typescript";
 
 import {
   detectInstalledPlatforms,
@@ -19,12 +23,17 @@ import {
   runWorkflowCommand,
   WorkflowCommandError,
 } from "../src/commands/workflow.js";
+import { collectCopilotTemplates } from "../src/configurators/copilot.js";
 import { workflowMdTemplate } from "../src/templates/trellis/index.js";
 import {
   getBundledSkillTemplates,
   getCommandTemplates,
   getSkillTemplates,
 } from "../src/templates/common/index.js";
+import { getExtensionTemplate as getOmpExtensionTemplate } from "../src/templates/omp/index.js";
+import { getExtensionTemplate as getPiExtensionTemplate } from "../src/templates/pi/index.js";
+import { TrellisContext } from "../src/templates/opencode/lib/trellis-context.js";
+import injectOpenCodeSubagentPlugin from "../src/templates/opencode/plugins/inject-subagent-context.js";
 
 // eslint-disable-next-line @typescript-eslint/no-empty-function
 const noop = () => {};
@@ -884,6 +893,827 @@ describe("bundled templates & skills guardrail hygiene", () => {
       expect(copilotBody, `${name}.prompt.md body must match common/skills/${name}.md`).toBe(
         commonBody,
       );
+    }
+  });
+});
+
+const PYTHON_CMD = process.platform === "win32" ? "python" : "python3";
+
+const CHECK_TEMPLATE_REL_PATHS = [
+  "antigravity/agents/trellis-check.md",
+  "claude/agents/trellis-check.md",
+  "codebuddy/agents/trellis-check.md",
+  "cursor/agents/trellis-check.md",
+  "droid/droids/trellis-check.md",
+  "gemini/agents/trellis-check.md",
+  "grok/agents/trellis-check.md",
+  "kimi/agents/trellis-check.md",
+  "omp/agents/trellis-check.md",
+  "opencode/agents/trellis-check.md",
+  "pi/agents/trellis-check.md",
+  "qoder/agents/trellis-check.md",
+  "reasonix/agents/trellis-check.md",
+  "snow/agents/trellis-check.md",
+  "trae/agents/trellis-check.md",
+  "zcode/agents/trellis-check.md",
+  "codex/agents/trellis-check.toml",
+  "kiro/agents/trellis-check.json",
+  "trellis/agents/check.md",
+] as const;
+
+const REQUIRED_CHECK_AUDIT_MARKERS = [
+  "Optional Deep Stack Audit",
+  "code-review-expert",
+  "Headless",
+  "Deep Stack Audit",
+  "Loaded references",
+  "Files in diff",
+  "Skipped (reason:",
+  "Spec-Update Candidates",
+  "Custom-Reference Candidates",
+] as const;
+
+function createTempSkillHome(withSkill: boolean): {
+  homeDir: string;
+  skillPath: string;
+} {
+  const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "trellis-skill-home-"));
+  const skillDir = path.join(
+    homeDir,
+    ".gemini",
+    "config",
+    "skills",
+    "code-review-expert",
+  );
+  const skillPath = path.join(skillDir, "SKILL.md");
+  if (withSkill) {
+    fs.mkdirSync(path.join(skillDir, "references", "custom"), {
+      recursive: true,
+    });
+    fs.writeFileSync(skillPath, "# code-review-expert\nHeadless Mode\n", "utf-8");
+    fs.writeFileSync(
+      path.join(skillDir, "references", "custom", "INDEX.md"),
+      "# Custom Index\n",
+      "utf-8",
+    );
+  }
+  return { homeDir, skillPath };
+}
+
+function withEnvHome<T>(tempHome: string, fn: () => T): T {
+  const prevHome = process.env.HOME;
+  const prevUserProfile = process.env.USERPROFILE;
+  const prevAppData = process.env.APPDATA;
+  process.env.HOME = tempHome;
+  process.env.USERPROFILE = tempHome;
+  delete process.env.APPDATA;
+  try {
+    return fn();
+  } finally {
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+    if (prevUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = prevUserProfile;
+    if (prevAppData !== undefined) process.env.APPDATA = prevAppData;
+  }
+}
+
+async function withEnvHomeAsync<T>(
+  tempHome: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const prevHome = process.env.HOME;
+  const prevUserProfile = process.env.USERPROFILE;
+  const prevAppData = process.env.APPDATA;
+  process.env.HOME = tempHome;
+  process.env.USERPROFILE = tempHome;
+  delete process.env.APPDATA;
+  try {
+    return await fn();
+  } finally {
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+    if (prevUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = prevUserProfile;
+    if (prevAppData !== undefined) process.env.APPDATA = prevAppData;
+  }
+}
+
+function transpileExtension<T>(
+  source: string,
+  cwd: string,
+  extraEnv: NodeJS.ProcessEnv = {},
+): T {
+  const compiled = ts.transpileModule(source, {
+    compilerOptions: {
+      esModuleInterop: true,
+      module: ts.ModuleKind.CommonJS,
+      target: ts.ScriptTarget.ES2022,
+    },
+  }).outputText;
+  const require = createRequire(import.meta.url);
+  const moduleObject: { exports: Record<string, unknown> } = { exports: {} };
+  const sandboxProcess = Object.create(process) as NodeJS.Process;
+  const sandboxEnv = { ...process.env, ...extraEnv };
+  delete sandboxEnv.TRELLIS_SUBAGENT_CHILD;
+  delete sandboxEnv.TRELLIS_CONTEXT_ID;
+  Object.defineProperty(sandboxProcess, "cwd", { value: () => cwd });
+  Object.defineProperty(sandboxProcess, "env", { value: sandboxEnv });
+  const sandbox = vm.createContext({
+    Buffer,
+    Date,
+    console,
+    exports: moduleObject.exports,
+    module: moduleObject,
+    process: sandboxProcess,
+    require,
+  });
+  vm.runInContext(compiled, sandbox);
+  return moduleObject.exports as T;
+}
+
+function createCheckTestProject(
+  baseDir: string,
+  platformPrefix: string,
+  sessionId: string,
+  taskSlug: string,
+  opts?: { prdContent?: string; withPiAgent?: boolean },
+): { root: string; taskDir: string; taskRel: string } {
+  const root = path.join(baseDir, "repo");
+  const taskRel = `.trellis/tasks/${taskSlug}`;
+  const taskDir = path.join(root, taskRel);
+  const sessionsDir = path.join(root, ".trellis", ".runtime", "sessions");
+  const specDir = path.join(root, ".trellis", "spec");
+  fs.mkdirSync(taskDir, { recursive: true });
+  fs.mkdirSync(sessionsDir, { recursive: true });
+  fs.mkdirSync(specDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(root, ".trellis", "workflow.md"),
+    workflowMdTemplate,
+    "utf-8",
+  );
+  fs.writeFileSync(
+    path.join(root, ".trellis", "config.yaml"),
+    "# default config\n",
+    "utf-8",
+  );
+  fs.writeFileSync(
+    path.join(specDir, "check-spec.md"),
+    "# Check Spec\nVerify boundaries.\n",
+    "utf-8",
+  );
+  fs.writeFileSync(
+    path.join(specDir, "impl-spec.md"),
+    "# Impl Spec\nWrite clean code.\n",
+    "utf-8",
+  );
+  fs.writeFileSync(
+    path.join(taskDir, "task.json"),
+    JSON.stringify({ id: taskSlug, status: "in_progress", title: "Audit test" }),
+    "utf-8",
+  );
+  fs.writeFileSync(
+    path.join(taskDir, "prd.md"),
+    opts?.prdContent ?? "# PRD\nVerify Deep Stack Audit.\n",
+    "utf-8",
+  );
+  fs.writeFileSync(
+    path.join(taskDir, "check.jsonl"),
+    `${JSON.stringify({ file: ".trellis/spec/check-spec.md", reason: "check spec" })}\n`,
+    "utf-8",
+  );
+  fs.writeFileSync(
+    path.join(taskDir, "implement.jsonl"),
+    `${JSON.stringify({ file: ".trellis/spec/impl-spec.md", reason: "impl spec" })}\n`,
+    "utf-8",
+  );
+  const safeSid = sessionId.replace(/[^A-Za-z0-9._-]+/g, "_");
+  fs.writeFileSync(
+    path.join(sessionsDir, `${platformPrefix}_${safeSid}.json`),
+    JSON.stringify({ current_task: taskRel }),
+    "utf-8",
+  );
+  if (opts?.withPiAgent) {
+    fs.mkdirSync(path.join(root, ".pi", "agents"), { recursive: true });
+    fs.writeFileSync(
+      path.join(root, ".pi", "agents", "trellis-check.md"),
+      "---\nname: trellis-check\n---\n# Check Agent\n",
+      "utf-8",
+    );
+    fs.writeFileSync(
+      path.join(root, ".pi", "agents", "trellis-implement.md"),
+      "---\nname: trellis-implement\n---\n# Implement Agent\n",
+      "utf-8",
+    );
+  }
+  return { root, taskDir, taskRel };
+}
+
+describe("trellis-check Deep Stack Audit & runtime injection (§3.5)", () => {
+  const cliRoot = path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)),
+    "..",
+  );
+  const repoRoot = path.resolve(cliRoot, "..", "..");
+  const templatesRoot = path.join(cliRoot, "src", "templates");
+
+  it("all 19 trellis-check templates & Copilot reuse include Optional Deep Stack Audit rules and anti-silent-skip fields", () => {
+    expect(CHECK_TEMPLATE_REL_PATHS).toHaveLength(19);
+    for (const relPath of CHECK_TEMPLATE_REL_PATHS) {
+      const fullPath = path.join(templatesRoot, relPath);
+      expect(fs.existsSync(fullPath), `Missing check template: ${relPath}`).toBe(true);
+      const raw = fs.readFileSync(fullPath, "utf-8");
+      const text = relPath.endsWith(".json")
+        ? ((JSON.parse(raw) as { prompt?: string }).prompt ?? "")
+        : raw;
+
+      for (const marker of REQUIRED_CHECK_AUDIT_MARKERS) {
+        expect(
+          text,
+          `${relPath} is missing required Deep Stack Audit marker "${marker}"`,
+        ).toContain(marker);
+      }
+    }
+
+    const copilotFiles = collectCopilotTemplates();
+    const copilotCheck = copilotFiles.get(".github/agents/trellis-check.agent.md");
+    expect(copilotCheck).toBeDefined();
+    expect(copilotCheck).toContain("## Required: Load Trellis Context First");
+    for (const marker of REQUIRED_CHECK_AUDIT_MARKERS) {
+      expect(
+        copilotCheck,
+        `Copilot check agent is missing "${marker}"`,
+      ).toContain(marker);
+    }
+  });
+
+  it("Python inject-subagent-context.py injects discovered code-review-expert for check/finish/codex and skips implement", () => {
+    const hookPath = path.join(
+      templatesRoot,
+      "shared-hooks",
+      "inject-subagent-context.py",
+    );
+    const installed = createTempSkillHome(true);
+    const absent = createTempSkillHome(false);
+    const probeScript = [
+      "import importlib.util, json, sys",
+      "spec = importlib.util.spec_from_file_location('hook', sys.argv[1])",
+      "mod = importlib.util.module_from_spec(spec)",
+      "spec.loader.exec_module(mod)",
+      "print(json.dumps({",
+      "  'check': mod.build_check_prompt('Run check', 'CTX'),",
+      "  'finish': mod.build_finish_prompt('Run finish', 'CTX'),",
+      "  'codex_check': mod.build_codex_subagent_context('trellis-check', '.trellis/tasks/01-t', 'CTX'),",
+      "  'impl': mod.build_implement_prompt('Run impl', 'CTX'),",
+      "  'codex_impl': mod.build_codex_subagent_context('trellis-implement', '.trellis/tasks/01-t', 'CTX'),",
+      "}))",
+    ].join("\n");
+
+    try {
+      const runProbe = (homeDir: string) =>
+        JSON.parse(
+          execFileSync(PYTHON_CMD, ["-c", probeScript, hookPath], {
+            env: {
+              ...process.env,
+              HOME: homeDir,
+              USERPROFILE: homeDir,
+              APPDATA: "",
+            },
+            encoding: "utf-8",
+          }),
+        ) as Record<
+          "check" | "finish" | "codex_check" | "impl" | "codex_impl",
+          string
+        >;
+
+      const withSkill = runProbe(installed.homeDir);
+      for (const key of ["check", "finish", "codex_check"] as const) {
+        expect(withSkill[key]).toContain("## Deep Stack Audit (code-review-expert)");
+        expect(withSkill[key]).toContain(installed.skillPath);
+        expect(withSkill[key]).toContain("Headless / Trellis Mode");
+        expect(withSkill[key]).toContain("Pass: final");
+      }
+      expect(withSkill.finish).toContain("Finish pass detected");
+      expect(withSkill.impl).not.toContain("code-review-expert");
+      expect(withSkill.codex_impl).not.toContain("code-review-expert");
+
+      const withoutSkill = runProbe(absent.homeDir);
+      for (const key of ["check", "finish", "codex_check"] as const) {
+        expect(withoutSkill[key]).toContain("## Deep Stack Audit (code-review-expert)");
+        expect(withoutSkill[key]).toContain("not installed");
+        expect(withoutSkill[key]).toContain(
+          "Skipped (reason: code-review-expert not installed)",
+        );
+      }
+    } finally {
+      fs.rmSync(installed.homeDir, { recursive: true, force: true });
+      fs.rmSync(absent.homeDir, { recursive: true, force: true });
+    }
+  });
+
+  it("OpenCode discoverSkillPath & inject-subagent-context.js inject code-review-expert for check and finish", async () => {
+    const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "trellis-oc-audit-"));
+    const installed = createTempSkillHome(true);
+    const absent = createTempSkillHome(false);
+
+    try {
+      const { root, taskRel } = createCheckTestProject(
+        workDir,
+        "opencode",
+        "oc-audit",
+        "01-oc-audit",
+      );
+
+      await withEnvHomeAsync(installed.homeDir, async () => {
+        const ctx = new TrellisContext(root);
+        expect(ctx.discoverSkillPath("code-review-expert")).toBe(
+          installed.skillPath,
+        );
+
+        const hooks = (await injectOpenCodeSubagentPlugin({
+          directory: root,
+          platform: "darwin",
+          env: { HOME: installed.homeDir },
+        })) as {
+          "tool.execute.before": (
+            input: { tool: string; sessionID: string },
+            output: { args: { subagent_type: string; prompt: string } },
+          ) => Promise<void>;
+        };
+
+        const checkOut = {
+          args: {
+            subagent_type: "trellis-check",
+            prompt: `Active task: ${taskRel}\nCheck diff`,
+          },
+        };
+        await hooks["tool.execute.before"](
+          { tool: "task", sessionID: "oc-audit" },
+          checkOut,
+        );
+        expect(checkOut.args.prompt).toContain(
+          "## Deep Stack Audit (code-review-expert)",
+        );
+        expect(checkOut.args.prompt).toContain(installed.skillPath);
+        expect(checkOut.args.prompt).toContain("Headless / Trellis Mode");
+
+        const finishOut = {
+          args: {
+            subagent_type: "trellis-check",
+            prompt: `Active task: ${taskRel}\n[finish] Final check`,
+          },
+        };
+        await hooks["tool.execute.before"](
+          { tool: "task", sessionID: "oc-audit" },
+          finishOut,
+        );
+        expect(finishOut.args.prompt).toContain(installed.skillPath);
+        expect(finishOut.args.prompt).toContain("Finish pass detected");
+
+        const implOut = {
+          args: {
+            subagent_type: "trellis-implement",
+            prompt: `Active task: ${taskRel}\nImplement feature`,
+          },
+        };
+        await hooks["tool.execute.before"](
+          { tool: "task", sessionID: "oc-audit" },
+          implOut,
+        );
+        expect(implOut.args.prompt).not.toContain("code-review-expert");
+      });
+
+      await withEnvHomeAsync(absent.homeDir, async () => {
+        const ctx = new TrellisContext(root);
+        expect(ctx.discoverSkillPath("code-review-expert")).toBeNull();
+        const hooks = (await injectOpenCodeSubagentPlugin({
+          directory: root,
+          platform: "darwin",
+          env: { HOME: absent.homeDir },
+        })) as {
+          "tool.execute.before": (
+            input: { tool: string; sessionID: string },
+            output: { args: { subagent_type: string; prompt: string } },
+          ) => Promise<void>;
+        };
+        const absentOut = {
+          args: {
+            subagent_type: "trellis-check",
+            prompt: `Active task: ${taskRel}\nCheck diff`,
+          },
+        };
+        await hooks["tool.execute.before"](
+          { tool: "task", sessionID: "oc-audit" },
+          absentOut,
+        );
+        expect(absentOut.args.prompt).toContain("not installed");
+        expect(absentOut.args.prompt).toContain(
+          "Skipped (reason: code-review-expert not installed)",
+        );
+      });
+    } finally {
+      fs.rmSync(workDir, { recursive: true, force: true });
+      fs.rmSync(installed.homeDir, { recursive: true, force: true });
+      fs.rmSync(absent.homeDir, { recursive: true, force: true });
+    }
+  });
+
+  it("Pi extension buildPrompt injects discovered code-review-expert path & trigger rules for trellis-check", () => {
+    const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "trellis-pi-audit-"));
+    const installed = createTempSkillHome(true);
+    const absent = createTempSkillHome(false);
+    const source = `${getPiExtensionTemplate()}\nexport { buildPrompt };\n`;
+
+    try {
+      const { root, taskRel } = createCheckTestProject(
+        workDir,
+        "pi",
+        "pi-audit",
+        "01-pi-audit",
+        { withPiAgent: true },
+      );
+
+      withEnvHome(installed.homeDir, () => {
+        const { buildPrompt } = transpileExtension<{
+          buildPrompt: (
+            rootDir: string,
+            input: { agent?: string; prompt?: string },
+            key: string | null,
+          ) => string;
+        }>(source, root, { HOME: installed.homeDir });
+
+        const checkPrompt = buildPrompt(
+          root,
+          {
+            agent: "trellis-check",
+            prompt: `Active task: ${taskRel}\nPass: final\nDeep audit: required`,
+          },
+          "pi_pi-audit",
+        );
+        expect(checkPrompt).toContain("## Deep Stack Audit (code-review-expert)");
+        expect(checkPrompt).toContain(installed.skillPath);
+        expect(checkPrompt).toContain("Headless / Trellis Mode");
+        expect(checkPrompt).toContain("Deep audit: required");
+
+        const implPrompt = buildPrompt(
+          root,
+          {
+            agent: "trellis-implement",
+            prompt: `Active task: ${taskRel}\nImplement feature`,
+          },
+          "pi_pi-audit",
+        );
+        expect(implPrompt).not.toContain("code-review-expert");
+      });
+
+      withEnvHome(absent.homeDir, () => {
+        const { buildPrompt } = transpileExtension<{
+          buildPrompt: (
+            rootDir: string,
+            input: { agent?: string; prompt?: string },
+            key: string | null,
+          ) => string;
+        }>(source, root, { HOME: absent.homeDir });
+
+        const absentPrompt = buildPrompt(
+          root,
+          {
+            agent: "trellis-check",
+            prompt: `Active task: ${taskRel}\nCheck diff`,
+          },
+          "pi_pi-audit",
+        );
+        expect(absentPrompt).toContain("not installed");
+        expect(absentPrompt).toContain(
+          "Skipped (reason: code-review-expert not installed)",
+        );
+      });
+    } finally {
+      fs.rmSync(workDir, { recursive: true, force: true });
+      fs.rmSync(installed.homeDir, { recursive: true, force: true });
+      fs.rmSync(absent.homeDir, { recursive: true, force: true });
+    }
+  });
+
+  it("OMP extension session_start with PI_BLOCKED_AGENT=trellis-check injects Deep Stack Audit and SKILL.md path even with large prd.md", async () => {
+    const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "trellis-omp-audit-"));
+    const installed = createTempSkillHome(true);
+    const absent = createTempSkillHome(false);
+
+    try {
+      const { root } = createCheckTestProject(
+        workDir,
+        "omp",
+        "omp_audit",
+        "01-omp-audit",
+        { prdContent: `# Large PRD\n${"x".repeat(60000)}\n` },
+      );
+
+      const runSessionStart = async (
+        homeDir: string,
+        blockedAgent: string,
+      ): Promise<string> =>
+        withEnvHomeAsync(homeDir, async () => {
+          const mod = transpileExtension<{
+            default?: (pi: {
+              on: (
+                event: string,
+                handler: (event: unknown, ctx?: unknown) => unknown,
+              ) => void;
+              sendMessage: (msg: {
+                customType?: string;
+                content?: string;
+              }) => Promise<void>;
+            }) => void;
+          }>(getOmpExtensionTemplate(), root, {
+            HOME: homeDir,
+            PI_BLOCKED_AGENT: blockedAgent,
+          });
+          const handlers = new Map<
+            string,
+            (event: unknown, ctx?: unknown) => unknown
+          >();
+          const messages: { customType?: string; content?: string }[] = [];
+          mod.default?.({
+            on: (event, handler) => handlers.set(event, handler),
+            sendMessage: async (msg) => {
+              messages.push(msg);
+            },
+          });
+          const sessionStart = handlers.get("session_start");
+          if (!sessionStart) {
+            throw new Error("OMP extension did not register session_start");
+          }
+          await sessionStart(
+            {},
+            {
+              cwd: root,
+              sessionManager: { getSessionId: () => "omp/audit" },
+              ui: { notify: () => undefined },
+            },
+          );
+          return (
+            messages.find((m) => m.customType === "trellis-task-context")
+              ?.content ?? ""
+          );
+        });
+
+      const checkContext = await runSessionStart(
+        installed.homeDir,
+        "trellis-check",
+      );
+      expect(checkContext).toContain("<task-context>");
+      expect(checkContext).toContain("Deep Stack Audit");
+      expect(checkContext).toContain(installed.skillPath);
+
+      const absentContext = await runSessionStart(
+        absent.homeDir,
+        "trellis-check",
+      );
+      expect(absentContext).toContain("Deep Stack Audit");
+      expect(absentContext).toContain("not installed");
+
+      const implContext = await runSessionStart(
+        installed.homeDir,
+        "trellis-implement",
+      );
+      expect(implContext).toContain("<task-context>");
+      expect(implContext).not.toContain("code-review-expert");
+    } finally {
+      fs.rmSync(workDir, { recursive: true, force: true });
+      fs.rmSync(installed.homeDir, { recursive: true, force: true });
+      fs.rmSync(absent.homeDir, { recursive: true, force: true });
+    }
+  });
+
+  it("Antigravity build_antigravity_swarm_brief injects code-review-expert within 1300B (single) and 490B (sharded & long-path fallback)", () => {
+    const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "trellis-ag-audit-"));
+    const installed = createTempSkillHome(true);
+    const absent = createTempSkillHome(false);
+    const scriptsDir = path.join(templatesRoot, "trellis", "scripts");
+
+    const probePy = [
+      "import json, sys",
+      "from pathlib import Path",
+      "sys.path.insert(0, sys.argv[1])",
+      "from common.antigravity import build_antigravity_swarm_brief",
+      "payload = json.loads(sys.argv[2])",
+      "out = build_antigravity_swarm_brief(",
+      "  payload['tc_args'],",
+      "  trellis_root=Path(payload['root']),",
+      "  code_root=Path(payload['root']),",
+      "  task_dir=payload['task_rel'],",
+      "  task_status='in_progress',",
+      ")",
+      "print(json.dumps({'brief': out}))",
+    ].join("\n");
+
+    const runProbe = (
+      homeDir: string,
+      root: string,
+      taskRel: string,
+      tcArgs: Record<string, unknown>,
+    ): string => {
+      const res = JSON.parse(
+        execFileSync(
+          PYTHON_CMD,
+          ["-c", probePy, scriptsDir, JSON.stringify({ root, task_rel: taskRel, tc_args: tcArgs })],
+          {
+            env: {
+              ...process.env,
+              HOME: homeDir,
+              USERPROFILE: homeDir,
+              APPDATA: "",
+            },
+            encoding: "utf-8",
+          },
+        ),
+      ) as { brief: string | null };
+      return res.brief ?? "";
+    };
+
+    try {
+      const shortProj = createCheckTestProject(
+        workDir,
+        "antigravity",
+        "ag-short",
+        "01-ag",
+      );
+      const baseBrief = "Verify diff.";
+
+      // 1. Single verifier (installed & absent) <= 1300 bytes
+      const singleBrief = runProbe(installed.homeDir, shortProj.root, shortProj.taskRel, {
+        action: "add",
+        name: "verifier",
+        brief: baseBrief,
+      });
+      const singleOverhead =
+        Buffer.byteLength(singleBrief, "utf-8") -
+        Buffer.byteLength(baseBrief, "utf-8");
+      expect(singleOverhead).toBeGreaterThan(0);
+      expect(singleOverhead).toBeLessThanOrEqual(1300);
+      expect(singleBrief).toContain("code-review-expert/SKILL.md");
+
+      const singleAbsentBrief = runProbe(absent.homeDir, shortProj.root, shortProj.taskRel, {
+        action: "add",
+        name: "verifier",
+        brief: baseBrief,
+      });
+      expect(
+        Buffer.byteLength(singleAbsentBrief, "utf-8") -
+          Buffer.byteLength(baseBrief, "utf-8"),
+      ).toBeLessThanOrEqual(1300);
+      expect(singleAbsentBrief).toContain("Deep stack audit: not installed");
+
+      // 2. Sharded verifier (short-root fixture) <= 490 bytes, includes short-root or ~/ path
+      const shortRootDir = fs.mkdtempSync("/tmp/ag-");
+      try {
+        const shortTaskRel = ".trellis/tasks/01-s";
+        const shortTaskDir = path.join(shortRootDir, shortTaskRel);
+        fs.mkdirSync(shortTaskDir, { recursive: true });
+        fs.writeFileSync(
+          path.join(shortTaskDir, "task.json"),
+          JSON.stringify({ status: "in_progress" }),
+          "utf-8",
+        );
+        fs.writeFileSync(
+          path.join(shortTaskDir, "check.jsonl"),
+          `${JSON.stringify({ file: ".trellis/spec/check.md" })}\n`,
+          "utf-8",
+        );
+        const shardBrief = runProbe(installed.homeDir, shortRootDir, shortTaskRel, {
+          action: "add",
+          name: "verifier",
+          tasks: ["a.ts", "b.ts"],
+          brief: baseBrief,
+        });
+        const shardOverhead =
+          Buffer.byteLength(shardBrief, "utf-8") -
+          Buffer.byteLength(baseBrief, "utf-8");
+        expect(shardOverhead).toBeGreaterThan(0);
+        expect(shardOverhead).toBeLessThanOrEqual(490);
+        expect(shardBrief).toContain("code-review-expert/SKILL.md");
+      } finally {
+        fs.rmSync(shortRootDir, { recursive: true, force: true });
+      }
+
+      // 3. Sharded verifier (long-path fixture): degrades to `Deep audit: code-review-expert`
+      //    or omits Deep Audit cleanly while strictly staying <= 490 bytes.
+      const degradedBase = fs.mkdtempSync("/tmp/ag-");
+      try {
+        // Target ctx_line length ~192 chars so `Deep audit: ~/.../SKILL.md` (62B)
+        // overflows 490B and degrades to `Deep audit: code-review-expert` (30B).
+        const padDir = path.join(degradedBase, "p".repeat(120));
+        const degradedTaskRel = ".trellis/tasks/01-deg";
+        const degradedTaskDir = path.join(padDir, degradedTaskRel);
+        fs.mkdirSync(degradedTaskDir, { recursive: true });
+        fs.writeFileSync(
+          path.join(degradedTaskDir, "task.json"),
+          JSON.stringify({ status: "in_progress" }),
+          "utf-8",
+        );
+        fs.writeFileSync(
+          path.join(degradedTaskDir, "check.jsonl"),
+          `${JSON.stringify({ file: ".trellis/spec/check.md" })}\n`,
+          "utf-8",
+        );
+        const degradedBrief = runProbe(installed.homeDir, padDir, degradedTaskRel, {
+          action: "add",
+          name: "verifier",
+          tasks: ["a.ts", "b.ts"],
+          brief: baseBrief,
+        });
+        const degradedOverhead =
+          Buffer.byteLength(degradedBrief, "utf-8") -
+          Buffer.byteLength(baseBrief, "utf-8");
+        expect(degradedOverhead).toBeGreaterThan(0);
+        expect(degradedOverhead).toBeLessThanOrEqual(490);
+        expect(degradedBrief).toContain("Deep audit: code-review-expert");
+        expect(degradedBrief).not.toContain("SKILL.md");
+
+        // Even tighter budget (~225 char ctx_line): omits Deep Audit cleanly while still <= 490 bytes.
+        const omitDir = path.join(degradedBase, "q".repeat(155));
+        const omitTaskRel = ".trellis/tasks/01-om";
+        const omitTaskDir = path.join(omitDir, omitTaskRel);
+        fs.mkdirSync(omitTaskDir, { recursive: true });
+        fs.writeFileSync(
+          path.join(omitTaskDir, "task.json"),
+          JSON.stringify({ status: "in_progress" }),
+          "utf-8",
+        );
+        fs.writeFileSync(
+          path.join(omitTaskDir, "check.jsonl"),
+          `${JSON.stringify({ file: ".trellis/spec/check.md" })}\n`,
+          "utf-8",
+        );
+        const omittedBrief = runProbe(installed.homeDir, omitDir, omitTaskRel, {
+          action: "add",
+          name: "verifier",
+          tasks: ["a.ts", "b.ts"],
+          brief: baseBrief,
+        });
+        const omittedOverhead =
+          Buffer.byteLength(omittedBrief, "utf-8") -
+          Buffer.byteLength(baseBrief, "utf-8");
+        expect(omittedOverhead).toBeGreaterThan(0);
+        expect(omittedOverhead).toBeLessThanOrEqual(490);
+        expect(omittedBrief).toContain("<trellis-swarm-context>");
+        expect(omittedBrief).toContain("<trellis-swarm-worker-guard>");
+        expect(omittedBrief).not.toContain("Deep audit:");
+      } finally {
+        fs.rmSync(degradedBase, { recursive: true, force: true });
+      }
+    } finally {
+      fs.rmSync(workDir, { recursive: true, force: true });
+      fs.rmSync(installed.homeDir, { recursive: true, force: true });
+      fs.rmSync(absent.homeDir, { recursive: true, force: true });
+    }
+  });
+
+  it("workflow.md stays byte-identical to marketplace/workflows/native/workflow.md and passes strict validation with Deep Stack Audit flags", () => {
+    const marketplaceWorkflow = fs.readFileSync(
+      path.join(repoRoot, "marketplace", "workflows", "native", "workflow.md"),
+      "utf-8",
+    );
+    expect(workflowMdTemplate).toBe(marketplaceWorkflow);
+
+    for (const marker of [
+      "Deep audit: skip",
+      "Pass: final",
+      "Deep audit: required",
+      "Spec-Update Candidates",
+      "Custom-Reference Candidates",
+    ]) {
+      expect(workflowMdTemplate).toContain(marker);
+    }
+
+    const res = validateWorkflowContent(workflowMdTemplate, {
+      filename: ".trellis/workflow.md",
+      installedPlatforms: ["claude", "cursor", "antigravity", "zcode", "codex"],
+    });
+    expect(res.ok).toBe(true);
+    expect(res.errors).toEqual([]);
+    expect(res.warnings).toEqual([]);
+
+    const tmpWfDir = fs.mkdtempSync(path.join(os.tmpdir(), "trellis-wf-strict-"));
+    try {
+      fs.mkdirSync(path.join(tmpWfDir, ".trellis"), { recursive: true });
+      fs.writeFileSync(
+        path.join(tmpWfDir, ".trellis", "workflow.md"),
+        workflowMdTemplate,
+        "utf-8",
+      );
+      vi.spyOn(process, "cwd").mockReturnValue(tmpWfDir);
+      const strictReport = runValidateWorkflowCommand("native", {
+        strict: true,
+      });
+      expect(strictReport.ok).toBe(true);
+      expect(strictReport.results).toHaveLength(1);
+      expect(strictReport.results[0].errors).toEqual([]);
+      expect(strictReport.results[0].warnings).toEqual([]);
+    } finally {
+      vi.restoreAllMocks();
+      fs.rmSync(tmpWfDir, { recursive: true, force: true });
     }
   });
 });

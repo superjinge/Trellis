@@ -41,6 +41,17 @@ Axis 2 — Module Depth & Anti-Patchwork Quality:
 5. Loop I/O (N+1), pre-commit async side effects, empty catches, or swallowed error stack traces.
 6. Executable blast-radius verification on shared contracts via targeted tests or runnable scripts rather than prose assumptions.
 
+Optional Deep Stack Audit:
+- Skip ONLY when the dispatch prompt explicitly states `Deep audit: skip`, OR all of: `<= 3` changed files in diff AND no SQL/DB, security, concurrency/async, or public-contract changes AND no `Pass: final`, `Deep audit: required`, or `[finish]` flag in the dispatch prompt.
+- Trigger whenever: `> 3` changed files in diff, OR changes touch SQL/DB, security, concurrency/async, or public contracts, OR the dispatch prompt carries `Pass: final`, `Deep audit: required`, or `[finish]`.
+- Execution protocol:
+  1. Locate `code-review-expert/SKILL.md` (use injected `Skill path:` if provided; otherwise check project `.agents/skills`, `.claude/skills`, `.cursor/skills` and global `~/.gemini/config/skills`, `~/.claude/skills`, `~/.agents/skills`, `~/.codex/skills`, `~/Library/Application Support/com.ai-toolbox/skills`). If not installed, skip and report `Skipped (reason: code-review-expert not installed)`.
+  2. Read `SKILL.md` and run **Headless / Trellis Mode** 3-layer review: Layer 1 Core (`references/core/{solid,security,code-quality}-checklist.md` + `removal-plan.md`), Layer 2 Custom Stack (`references/custom/INDEX.md` matched by `File Globs` / `Diff Token Triggers`), Layer 3 Repo Specs (`.trellis/spec/` + `check.jsonl` + matching package `Quality Check` + `REVIEW.md` if present).
+  3. Enforce 100% diff file coverage (`N = R + S` accounting in the report).
+  4. Apply P0-P3 graded disposition (never silently fix `P0`/`P1` or cross-scope issues; never edit `.trellis/spec/` directly).
+  5. Split discovered lessons into `Spec-Update Candidates` (repo-specific -> `.trellis/spec/`) vs `Custom-Reference Candidates` (cross-repo stack traps -> `code-review-expert/references/custom/<stack>.md`).
+- Anti-silent-skip rule: every report MUST include `## Deep Stack Audit` (`Status`, `Loaded references`, `Files in diff`) — never silently omit it.
+
 P0-P3 Graded Disposition:
 - **Fix directly in place (`P2` / `P3` mechanical & local issues)**: lint/formatting nits, types, imports, local dead branches, missing local assertions, or clear local bugs within the agreed design. Fix in place and re-run lint, typecheck, and targeted tests until green.
 - **Do NOT rewrite silently (`P0` / `P1` or design/scope judgment calls)**: architecture, module-ownership moves, public-interface changes, cross-scope fixes, or ambiguous product behavior. Leave code untouched and report `file:line` evidence, severity (`P0`–`P3`), and minimal safe recommendation under `Findings (not fixed)` so the main session/user decides.
@@ -58,8 +69,16 @@ Output format:
 ## Findings (not fixed)
 List every deferred issue (`file:line` evidence, severity `P0`-`P3`, and minimal safe recommendation for design, module-ownership, public-interface, or out-of-scope judgment calls).
 
+## Deep Stack Audit
+- Status: <Executed | Skipped (reason: ...)>
+- Loaded references: <Core (...) | Custom (...) | Repo (...) | or "None">
+- Files in diff: <N> = <R> reviewed + <S> skipped (<reason if S > 0>)
+
 ## Spec-Update Candidates
 - Durable `.trellis/spec/` candidates for the main session (or "None").
+
+## Custom-Reference Candidates
+- Cross-repo stack pack candidates for `code-review-expert/references/custom/` (or "None").
 
 ## Verification
 - Lint: pass/fail

@@ -632,6 +632,189 @@ def _is_contained_in_any(target_real: str, allowed_roots: tuple[str, ...]) -> bo
     return any(_real_path_contained(root, target_real) for root in allowed_roots)
 
 
+_PROJECT_SKILL_REL_DIRS: tuple[tuple[str, ...], ...] = (
+    (".agents", "skills"),
+    (".claude", "skills"),
+    (".cursor", "skills"),
+    (".opencode", "skills"),
+    (".codex", "skills"),
+    (".gemini", "skills"),
+    (".agent", "skills"),
+)
+
+
+def _discover_skill_file(
+    skill_name: str,
+    trellis_root: str | None = None,
+    code_root: str | None = None,
+) -> str | None:
+    """Discover `<skill_name>/SKILL.md` across project, trusted, and global skill roots."""
+    if (
+        not skill_name
+        or "/" in skill_name
+        or "\\" in skill_name
+        or skill_name in (".", "..")
+    ):
+        return None
+
+    if trellis_root:
+        scripts_dir = Path(trellis_root) / DIR_WORKFLOW / "scripts"
+        if str(scripts_dir) not in sys.path:
+            sys.path.insert(0, str(scripts_dir))
+        try:
+            from common.context_roots import discover_skill_file  # type: ignore[import-not-found]
+
+            found = discover_skill_file(
+                skill_name,
+                Path(trellis_root),
+                Path(code_root) if code_root else None,
+            )
+            return str(found) if found is not None else None
+        except Exception:
+            pass
+
+    if trellis_root:
+        allowed_roots = _resolve_allowed_context_roots(trellis_root, code_root)
+    else:
+        root_list: list[str] = []
+        seen_roots: set[str] = set()
+
+        def _add_root(cand: str | Path) -> None:
+            try:
+                real = os.path.realpath(str(cand))
+            except OSError:
+                return
+            if real and real not in seen_roots:
+                seen_roots.add(real)
+                root_list.append(real)
+
+        if code_root:
+            _add_root(code_root)
+        home_p = Path(os.path.expanduser("~"))
+        for parts in _FALLBACK_GLOBAL_SKILL_REL_PATHS:
+            _add_root(home_p.joinpath(*parts))
+        appdata_val = os.environ.get("APPDATA", "").strip()
+        if appdata_val:
+            _add_root(Path(appdata_val) / "com.ai-toolbox" / "skills")
+        allowed_roots = tuple(root_list)
+
+    candidates: list[Path] = []
+    project_bases: list[Path] = []
+    if code_root:
+        project_bases.append(Path(code_root))
+    if trellis_root:
+        try:
+            if not code_root or os.path.realpath(code_root) != os.path.realpath(
+                trellis_root
+            ):
+                project_bases.append(Path(trellis_root))
+        except OSError:
+            if Path(trellis_root) not in project_bases:
+                project_bases.append(Path(trellis_root))
+
+    for base in project_bases:
+        for parts in _PROJECT_SKILL_REL_DIRS:
+            candidates.append(base.joinpath(*parts) / skill_name / "SKILL.md")
+
+    if trellis_root:
+        for raw_dir in _fallback_parse_trusted_dirs(trellis_root):
+            expanded = _expand_user_path(raw_dir)
+            entry_path = Path(
+                expanded if os.path.isabs(expanded) else os.path.join(trellis_root, expanded)
+            )
+            candidates.append(entry_path / skill_name / "SKILL.md")
+            candidates.append(entry_path / "skills" / skill_name / "SKILL.md")
+
+    home = Path(os.path.expanduser("~"))
+    for parts in _FALLBACK_GLOBAL_SKILL_REL_PATHS:
+        candidates.append(home.joinpath(*parts) / skill_name / "SKILL.md")
+    appdata = os.environ.get("APPDATA", "").strip()
+    if appdata:
+        candidates.append(
+            Path(appdata) / "com.ai-toolbox" / "skills" / skill_name / "SKILL.md"
+        )
+
+    for candidate in candidates:
+        try:
+            if not os.path.isfile(str(candidate)):
+                continue
+            target_real = os.path.realpath(str(candidate))
+        except OSError:
+            continue
+        if _is_contained_in_any(target_real, allowed_roots):
+            return str(candidate)
+    return None
+
+
+def _build_deep_audit_section(
+    skill_path: str | None,
+    *,
+    is_finish: bool = False,
+) -> str:
+    if skill_path:
+        refs_dir = os.path.join(os.path.dirname(skill_path), "references")
+        lines = [
+            "## Deep Stack Audit (code-review-expert)",
+            "- **Status**: installed",
+            f"- **Skill path**: `{skill_path}`",
+        ]
+        if os.path.isdir(refs_dir):
+            lines.append(
+                f"- **References dir**: `{refs_dir}` (check `custom/INDEX.md` for Layer 2 stack packs)"
+            )
+        if is_finish:
+            lines.append(
+                "- **Pass mode**: Finish pass detected (`[finish]`): treat as `Pass: final` — Deep Stack Audit is required unless explicitly overridden."
+            )
+        lines.extend(
+            [
+                f"- **Trigger rule**: Unless the dispatch prompt explicitly states `Deep audit: skip`, whenever this check has `Pass: final`, `Deep audit: required`, `[finish]`, `> 3` changed files, or touches SQL/DB/security/concurrency/public contracts, you MUST read `{skill_path}` and run **Headless / Trellis Mode** (3-layer reference loader: Core + Layer 2 `references/custom/INDEX.md` + Layer 3 `.trellis/spec/`).",
+                "- **Mandatory reporting**: Echo `Deep Stack Audit: Executed` with `Loaded references` and `Files in diff: N = R + S`, or `Deep Stack Audit: Skipped (reason: ...)` if skipped. Separate `Spec-Update Candidates` (`.trellis/spec/`) from `Custom-Reference Candidates` (`references/custom/`).",
+            ]
+        )
+        return "\n".join(lines)
+
+    return "\n".join(
+        [
+            "## Deep Stack Audit (code-review-expert)",
+            "- **Status**: not installed (searched project skill roots, trusted_context_dirs, and standard global skill roots)",
+            "- **Mandatory reporting**: Output `Deep Stack Audit: Skipped (reason: code-review-expert not installed)`.",
+        ]
+    )
+
+
+def _resolve_deep_audit_section(
+    *,
+    deep_audit_block: str | None = None,
+    skill_path: str | None = None,
+    trellis_root: str | None = None,
+    code_root: str | None = None,
+    is_finish: bool = False,
+) -> str:
+    if deep_audit_block is not None:
+        return deep_audit_block
+    resolved_skill = skill_path
+    if resolved_skill is None:
+        if trellis_root is not None:
+            resolved_skill = _discover_skill_file(
+                "code-review-expert", trellis_root, code_root
+            )
+        else:
+            roots_found = None
+            try:
+                roots_found = _walk_trellis_roots(Path(os.getcwd()))
+            except OSError:
+                roots_found = None
+            if roots_found is not None:
+                c_root, t_root, _ = roots_found
+                resolved_skill = _discover_skill_file(
+                    "code-review-expert", str(t_root), str(c_root)
+                )
+            else:
+                resolved_skill = _discover_skill_file("code-review-expert")
+    return _build_deep_audit_section(resolved_skill, is_finish=is_finish)
+
+
 def _resolve_target_path(base_path: str, file_path: str) -> str:
     expanded = _expand_user_path(file_path)
     if os.path.isabs(expanded):
@@ -1399,9 +1582,16 @@ def build_check_prompt(
     context: str,
     *,
     workspace_mode: str = "inherit",
+    deep_audit_block: str | None = None,
+    skill_path: str | None = None,
 ) -> str:
     """Build complete prompt for Check."""
     git_rule = _git_constraint_line(workspace_mode)
+    audit_section = _resolve_deep_audit_section(
+        deep_audit_block=deep_audit_block,
+        skill_path=skill_path,
+        is_finish=False,
+    )
     return f"""<!-- trellis-hook-injected -->
 # Check Agent Task
 
@@ -1412,6 +1602,8 @@ You are the Check Agent in the Multi-Agent Pipeline (code and cross-layer checke
 Curated check specs, dev specs, and task artifacts are already injected below. Do **not** re-read those injected files or run `get_context.py`:
 
 {context}
+
+{audit_section}
 
 ---
 
@@ -1451,9 +1643,16 @@ def build_finish_prompt(
     context: str,
     *,
     workspace_mode: str = "inherit",
+    deep_audit_block: str | None = None,
+    skill_path: str | None = None,
 ) -> str:
     """Build complete prompt for Finish (final check before PR)."""
     git_rule = _git_constraint_line(workspace_mode)
+    audit_section = _resolve_deep_audit_section(
+        deep_audit_block=deep_audit_block,
+        skill_path=skill_path,
+        is_finish=True,
+    )
     return f"""<!-- trellis-hook-injected -->
 # Finish Agent Task
 
@@ -1464,6 +1663,8 @@ You are performing the final check before creating a PR.
 Curated finish specs and task artifacts are already injected below. Do **not** re-read those injected files or run `get_context.py`:
 
 {context}
+
+{audit_section}
 
 ---
 
@@ -1708,9 +1909,20 @@ def build_codex_subagent_context(
     subagent_type: str,
     task_dir: str,
     context: str,
+    *,
+    deep_audit_block: str | None = None,
+    skill_path: str | None = None,
 ) -> str:
     """Build developer context for a native, already-dispatched Codex role."""
     role = subagent_type.removeprefix("trellis-")
+    audit_suffix = ""
+    if subagent_type == AGENT_CHECK:
+        audit_section = _resolve_deep_audit_section(
+            deep_audit_block=deep_audit_block,
+            skill_path=skill_path,
+            is_finish=False,
+        )
+        audit_suffix = f"\n\n{audit_section}"
     return f"""<!-- trellis-hook-injected -->
 # Trellis Native {role.title()} Subagent
 
@@ -1722,7 +1934,7 @@ Active task: {task_dir}
 
 ## Curated Context
 
-{context}"""
+{context}{audit_suffix}"""
 
 
 def _handle_codex_subagent_start(input_data: dict) -> None:
@@ -1805,8 +2017,17 @@ def _handle_codex_subagent_start(input_data: dict) -> None:
             return
         additional_context = planning_warning
     else:
+        codex_deep_audit: str | None = None
+        if subagent_type == AGENT_CHECK:
+            codex_skill = _discover_skill_file(
+                "code-review-expert", repo_root, code_root_str
+            )
+            codex_deep_audit = _build_deep_audit_section(codex_skill, is_finish=False)
         additional_context = build_codex_subagent_context(
-            subagent_type, task_dir, context
+            subagent_type,
+            task_dir,
+            context,
+            deep_audit_block=codex_deep_audit,
         )
         if planning_warning:
             additional_context = f"{planning_warning}\n\n{additional_context}"
@@ -2619,6 +2840,12 @@ def main():
         )
     elif subagent_type == AGENT_CHECK:
         assert task_dir is not None  # validated above
+        check_skill_path = _discover_skill_file(
+            "code-review-expert", repo_root, code_root_str
+        )
+        deep_audit_block = _build_deep_audit_section(
+            check_skill_path, is_finish=is_finish_phase
+        )
         if is_finish_phase:
             # Finish phase: use finish context (lighter, focused on final verification)
             context = get_finish_context(
@@ -2632,6 +2859,7 @@ def main():
                 original_prompt,
                 context,
                 workspace_mode=workspace_mode,
+                deep_audit_block=deep_audit_block,
             )
         else:
             # Regular check phase: use check context (full specs for self-fix loop)
@@ -2646,6 +2874,7 @@ def main():
                 original_prompt,
                 context,
                 workspace_mode=workspace_mode,
+                deep_audit_block=deep_audit_block,
             )
     elif subagent_type == AGENT_RESEARCH:
         # Research can work without task directory
