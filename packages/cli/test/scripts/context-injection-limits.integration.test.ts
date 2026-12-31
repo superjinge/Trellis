@@ -532,6 +532,42 @@ print("all-valid")
         expect(out).not.toContain("=== f3.txt ===");
       });
 
+      it("prioritizes task artifacts ahead of JSONL specs under tight budget and places Your Task before Your Context", () => {
+        const taskDir = makeTask(tmp, "task-artifact-first");
+        fs.writeFileSync(path.join(taskDir, "prd.md"), "PRD_PRIORITY_BODY\n", "utf-8");
+        fs.writeFileSync(path.join(tmp, "huge.md"), "H".repeat(200), "utf-8");
+        fs.writeFileSync(
+          path.join(taskDir, "implement.jsonl"),
+          JSON.stringify({ file: "huge.md", reason: "large spec" }) + "\n",
+          "utf-8",
+        );
+        writeConfig(
+          tmp,
+          [
+            "context_injection:",
+            "  max_file_bytes: 0",
+            "  max_artifact_bytes: 0",
+            "  max_total_bytes: 120",
+          ].join("\n"),
+        );
+        const relTask = path.relative(tmp, taskDir).split(path.sep).join("/");
+        const ctx = runHookProbe(
+          tmp,
+          `print(mod.get_implement_context(REPO_ROOT, ${JSON.stringify(relTask)}))`,
+        );
+        expect(ctx).toContain("PRD_PRIORITY_BODY");
+        expect(ctx).toContain("[Trellis: not inlined (total context limit reached) — huge.md (200 bytes): large spec]");
+        expect(ctx).not.toContain("=== huge.md ===");
+
+        const prompt = runHookProbe(
+          tmp,
+          `print(mod.build_implement_prompt("Active task: x\\nDO_THIS", ${JSON.stringify(ctx)}))`,
+        );
+        expect(prompt.indexOf("## Your Task")).toBeLessThan(prompt.indexOf("## Your Context"));
+        expect(prompt.indexOf("## Workflow")).toBeLessThan(prompt.indexOf("## Your Context"));
+        expect(prompt.indexOf("## Important Constraints")).toBeLessThan(prompt.indexOf("## Your Context"));
+      });
+
       it("max_total_bytes: 0 restores fully unlimited inlining", () => {
         const taskDir = makeTask(tmp, "task-unlimited-total");
         const bigContent = "Z".repeat(5000);

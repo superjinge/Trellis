@@ -5531,7 +5531,7 @@ print(json.dumps({
     expect(context).toContain("TOKEN_CODEX_PLAN");
   });
 
-  it("[codex-native-subagents] implement and check preserve curated context before task artifacts", () => {
+  it("[codex-native-subagents] implement and check prioritize task artifacts before curated context", () => {
     setupTaskRepo();
     writeProjectFile(path.join(".git", "HEAD"), "ref: refs/heads/main\n");
     writeProjectFile(
@@ -5587,10 +5587,10 @@ print(json.dumps({
       };
       const context = parsed.hookSpecificOutput.additionalContext;
       const positions = [
-        context.indexOf(curatedToken),
         context.indexOf("TOKEN_PRD_ORDER"),
         context.indexOf("TOKEN_DESIGN_ORDER"),
         context.indexOf("TOKEN_PLAN_ORDER"),
+        context.indexOf(curatedToken),
       ];
 
       for (const position of positions) {

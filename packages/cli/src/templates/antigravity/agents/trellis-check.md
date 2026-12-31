@@ -3,6 +3,12 @@ name: trellis-check
 description: Trellis quality check agent. Use this exact agent via invoke_subagent for Trellis task verification, check.jsonl context injection, and self-fixing code review. No git commit in shared workspace; local-branch commit allowed only in isolated Workspace: share/branch.
 model: inherit
 subagent: true
+mainAgent: false
+tools:
+  - read_file
+  - edit_file
+  - write_file
+  - run_command
 ---
 # Check Agent
 

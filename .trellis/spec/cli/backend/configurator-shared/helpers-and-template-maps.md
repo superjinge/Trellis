@@ -1,225 +1,82 @@
 # Configurator Shared Helpers — Roster & Template Maps
 
-## Public helper roster
+## Public Helper Roster (`configurators/shared.ts`)
 
-### Python command resolution
+| Group | Helper | Contract |
+|-------|--------|----------|
+| Python resolution | `setResolvedPythonCommand` / `resetResolvedPythonCommand` | Called once by `init` after host probe; tests reset in `beforeEach`/`afterEach` to avoid state leaks |
+| | `getPythonCommandForPlatform` | Returns resolved cmd or OS default (`python` win32 / `python3` else). Do NOT pass optional `platform` arg in prod (bypasses cache) |
+| | `replacePythonCommandLiterals` | Line-wise `python3` → resolved cmd, **skipping `#!` shebangs**; idempotent. Called once per map by `renderTemplateMap` (only call directly when rewriting before another encoding, e.g. `snow.ts:85` JSON wrapping) |
+| Substitution | `resolvePlaceholders` | Resolves `{{PYTHON_CMD}}`, `{{CMD_REF:name}}`, `{{EXECUTOR_AI}}`, `{{USER_ACTION_LABEL}}`, `{{CLI_FLAG}}`, `{{#FLAG}}`/`{{^FLAG}}` (`AGENT_CAPABLE`, `HAS_HOOKS`), collapses blank lines. Without `TemplateContext`, resolves `{{PYTHON_CMD}}` only |
+| | `resolvePlaceholdersNeutral` | Same set, but renders `{{CMD_REF:name}}` as `` `name` (Trellis command) ``. **Mandatory for `.agents/skills/`** so Codex/Gemini/other writers stay byte-identical |
+| Wrapping | `wrapWithSkillFrontmatter` | Prepends YAML frontmatter using `SKILL_DESCRIPTIONS` (bare name, `trellis-` stripped). **Throws if missing** |
+| | `wrapWithCommandFrontmatter` | Same using separate `COMMAND_DESCRIPTIONS` (one-line palette imperatives; Qoder) |
+| Resolvers | `resolveCommands` | Plain commands (no frontmatter). Filters `start.md` **only when `agentCapable && hasHooks`** (`agentCapable && !hasHooks` platforms like Codex/ZCode/OpenCode/Reasonix keep `start`). Exception: Pi keeps `.pi/prompts/trellis-start.md` via `resolveCommands({ ...ctx, hasHooks: false })` |
+| | `resolveSkills` / `resolveSkillsNeutral` | 5 workflow skills (`brainstorm`, `before-dev`, `check`, `break-loop`, `update-spec`) with frontmatter; neutral variant for `.agents/skills/` |
+| | `resolveAllAsSkills` / `resolveAllAsSkillsNeutral` | Folds commands into `trellis-*` skills (skill-only platforms; same two-flag `start` filter); neutral variant for `.agents/skills/` (Codex) |
+| | `resolveBundledSkills` | Resolves multi-file `templates/common/bundled-skills/` via `resolvePlaceholdersNeutral` (strips `--platform {{CLI_FLAG}}`). Already owns frontmatter — never wrap. Pass as 3rd arg to `collectSkillTemplates` |
+| Map builders | `collectSkillTemplates(skillsRoot, skills, bundledSkills?)` | `<skillsRoot>/<name>/SKILL.md` + bundled relative paths |
+| | `collectBothTemplates(ctx, cmdPath, skillRoot, wrapCmd?)` | Commands + skills for "both" platforms (`cursor`, `antigravity`, `devin`, `kilo`, `qoder`) |
+| | `collectSharedHooks(hooksPath, platform)` | Python hooks from `SHARED_HOOKS_BY_PLATFORM` via `getSharedHookScriptsForPlatform` — never hand-pick. Class-2 platforms absent from `inject-subagent-context.py`; Pi must NOT call |
+| | `renderTemplateMap(files)` | Applies `replacePythonCommandLiterals` to every map value (shared by init and update) |
+| | `writeTemplateMap(cwd, files)` | Calls `renderTemplateMap`, splits POSIX keys on `/`, creates parent dirs, writes idempotently |
+| Pull-based prelude (class-2) | `SubAgentType`, `buildPullBasedPrelude`, `detectSubAgentType` | `"implement" \| "check"` only (`research` excluded → returns `null`). Standard 3-layer discovery: dispatch `Active task:` → `task.py current --source` → ask user |
+| | `injectPullBasedPreludeMarkdown` / `Toml`, `applyPullBasedPreludeMarkdown` / `Toml` | Inserts after MD frontmatter or inside Codex `developer_instructions = """` (no-op if regex misses). Apply when populating the map (`gemini`, `qoder`, `trae`, `copilot`, `grok`, `kimi`, `pi`) |
+| Copilot | `normalizeCopilotMarkdownAgents` | Rewrites canonical `tools:` names to Copilot vocabulary via `mapLegacyToolToCopilot`; run before `applyPullBasedPreludeMarkdown` |
 
-`configurators/shared.ts:setResolvedPythonCommand` — called once by `commands/init.ts` after probing the host (`python` / `python3` / `py -3`). All subsequent renders pick up the resolved value.
-
-`configurators/shared.ts:resetResolvedPythonCommand` — test helper. Unit tests that exercise rendering without going through init must call this in `beforeEach`/`afterEach` to avoid leaking module state between cases.
-
-`configurators/shared.ts:getPythonCommandForPlatform` — returns the resolved command if init has run; otherwise the static default (`python` on Windows, `python3` elsewhere). The optional `platform` arg exists solely for unit tests; production callers must not pass it (passing it bypasses the resolved cache).
-
-`configurators/shared.ts:replacePythonCommandLiterals` — line-wise replace of literal `python3` with the resolved command, **excluding shebang lines** (`#!`). Idempotent; no-op when the resolved command is `python3`. Applied to whole template maps so even raw `.py`, `.toml`, `.md` content (templates that don't go through `resolvePlaceholders`) gets the right command on Windows. Configurators do not call it per file: `renderTemplateMap` applies it to every entry of a map, and both paths funnel through that one call — `writeTemplateMap` on init, `collectPlatformTemplates` on update. A configurator only calls it directly when it has to rewrite *before* another encoding step, e.g. `snow.ts:85` rewrites a command body before wrapping it in JSON (rewriting the JSON afterwards would still work, but the escaped body is harder to reason about).
-
-### Placeholder substitution
-
-`configurators/shared.ts:resolvePlaceholders` — the standard renderer. Resolves `{{PYTHON_CMD}}`, `{{CMD_REF:name}}`, `{{EXECUTOR_AI}}`, `{{USER_ACTION_LABEL}}`, `{{CLI_FLAG}}`, plus conditional blocks `{{#FLAG}}…{{/FLAG}}` / `{{^FLAG}}…{{/FLAG}}` for `AGENT_CAPABLE` and `HAS_HOOKS`. Cleans up consecutive blank lines left by removed conditionals. Without a `TemplateContext` it only resolves `{{PYTHON_CMD}}` (legacy mode for `settings.json`, `hooks.json`, etc.).
-
-`configurators/shared.ts:resolvePlaceholdersNeutral` — same set of placeholders, but renders `{{CMD_REF:name}}` as `` `name` (Trellis command) `` instead of substituting the platform's command prefix. Use this whenever the rendered file is destined for `.agents/skills/`. Two configurators (Codex now, Gemini CLI 0.40+ via the workspace alias, future agentskills.io consumers) write into that path; if either uses the platform-specific renderer the rendered SKILL.md becomes byte-different and the second configurator silently overwrites the first.
-
-### Template wrapping
-
-`configurators/shared.ts:wrapWithSkillFrontmatter` — prefixes a resolved skill body with `---\nname: <name>\ndescription: "<desc>"\n---\n\n`. Description comes from the module-private `SKILL_DESCRIPTIONS` registry, keyed by the bare skill name (the `trellis-` prefix is stripped before lookup). Throws when the description is missing — this is intentional: a skill that ships without a description fails the AI auto-trigger matcher silently in production, so we fail loudly at init.
-
-`configurators/shared.ts:wrapWithCommandFrontmatter` — same shape for command palette entries (`---\nname: …\ndescription: …\n---`). Uses the separate `COMMAND_DESCRIPTIONS` registry. Currently only used by Qoder's `resolveCommands(ctx)` → custom command frontmatter path. Two registries exist on purpose: skill descriptions are long prose for the AI matcher; command descriptions are one-line imperatives shown in the user-facing palette.
-
-### High-level template resolvers
-
-These return `ResolvedTemplate[]` (`{ name, content }`) and are the canonical entry points for configurators. Use them; do **not** stitch `getCommandTemplates() + resolvePlaceholders + wrapWithSkillFrontmatter` by hand in a configurator — that re-implements the filter and skip rules and is how drift creeps in.
-
-`configurators/shared.ts:resolveCommands` — returns command templates as plain commands (no frontmatter). Used by platforms that have a native command surface (Cursor, Claude, Gemini, OpenCode, etc.). Filters out `start.md` on `agentCapable && hasHooks` platforms — the SessionStart-style hook injects the workflow overview, so a user-facing `/start` would be redundant. **The condition is two-flag, not one** (changed in 0.6.4 after the ZCode init bug): platforms with `agentCapable=true, hasHooks=false` (Codex, ZCode, OpenCode, Reasonix) keep `start` so users can manually load workflow context — no hook fires for them.
-
-Pi is the exception handled in `configurators/pi.ts`: `session_start` is notify-only and cannot mutate model-visible context, so Pi keeps a generated `.pi/prompts/trellis-start.md` fallback while its extension injects compact startup context through the first `before_agent_start`. The configurator must still derive the fallback through `resolveCommands({ ...ctx, hasHooks: false })` rather than reading common command templates directly, so placeholder rendering and future command transforms stay centralized.
-
-`configurators/shared.ts:resolveSkills` — returns the 5 single-file workflow skills (`brainstorm`, `before-dev`, `check`, `break-loop`, `update-spec`) wrapped with skill frontmatter and platform-specific `{{CMD_REF}}` rendering. Used by "both" platforms — those that emit native commands AND skills (Qoder, Cursor with `.cursor/skills`, Devin).
-
-`configurators/shared.ts:resolveSkillsNeutral` — same 5 skills, but uses `resolvePlaceholdersNeutral`. Use this for any skill set destined for `.agents/skills/`.
-
-`configurators/shared.ts:resolveAllAsSkills` — folds command templates into skill format (with `trellis-` prefix and skill frontmatter). Used by skill-only platforms: Kiro, Reasonix, Snow, Kimi. (Codex needs the same fold but writes into `.agents/skills/`, so it uses the neutral variant below.) `start` is filtered out only when `agentCapable && hasHooks` (same rule as `resolveCommands`); skill-only platforms without hooks (Codex, Reasonix) get a `trellis-start` skill so `<trellis-bootstrap>` notices and manual `/skill trellis-start` invocations resolve.
-
-`configurators/shared.ts:resolveAllAsSkillsNeutral` — same, but neutral. Used by Codex for command-as-skill files in `.agents/skills/` (`trellis-continue/SKILL.md`, `trellis-finish-work/SKILL.md`, and — on no-hook platforms — `trellis-start/SKILL.md`). When multiple platforms write to `.agents/skills/`, byte-identity is required; running through the neutral renderer is what makes that hold. Platforms with their own command surface, such as ZCode, should keep command entrypoints in that command surface and use `resolveSkills()` for the platform skill root.
-
-`configurators/shared.ts:resolveBundledSkills` — resolves multi-file built-in skills (`trellis-channel`, `trellis-decompose`, `trellis-meta`, `trellis-session-insight`, `trellis-spec-bootstrap` — everything under `templates/common/bundled-skills/`) into `ResolvedSkillFile[]` using `resolvePlaceholdersNeutral` (and stripping `--platform {{CLI_FLAG}}`) so every platform — including shared `.agents/skills/` writers — gets byte-identical output. Each entry has a POSIX-relative path under the skill name (e.g. `trellis-meta/references/core/template-pipeline.md`). Bundled `SKILL.md` already owns its frontmatter — this helper does **not** wrap it. Pass the result to `collectSkillTemplates()` as its third argument; omitting it drops every bundled skill from that platform.
-
-### Map builders
-
-These build the `Map<relPath, content>` that a `collect<Platform>Templates()` returns. See "Template maps" below for why that map is the only place a platform's file set may be written down.
-
-`configurators/shared.ts:collectSkillTemplates(skillsRoot, skills, bundledSkills?)` — single-file workflow skills as `<skillsRoot>/<name>/SKILL.md`, plus any bundled skill files at their relative paths under `<skillsRoot>/`.
-
-`configurators/shared.ts:collectBothTemplates(ctx, cmdPath, skillRoot, wrapCmd?)` — commands + skills for "both" platforms (a command surface *and* a skill root). `cmdPath(name)` returns the command's relative path so each platform keeps its own layout; `wrapCmd(filePath, content)` is the optional per-platform command wrapper. Used by cursor, antigravity, devin, kilo, qoder.
-
-`configurators/shared.ts:collectSharedHooks(hooksPath, platform)` — the platform-independent Python hook scripts from `templates/shared-hooks/` that `platform` actually registers, keyed under `hooksPath`. The list comes from `templates/shared-hooks/index.ts:SHARED_HOOKS_BY_PLATFORM` via `getSharedHookScriptsForPlatform` — configurators must not hand-pick files, because the table is also what `shared-hooks.test.ts` checks the platform's hook config against (see `platform-integration.md` "Declaring a shared hook is half the wiring"). Class-2 (pull-based) platforms are simply absent from `inject-subagent-context.py`'s entry — they can't mutate sub-agent prompts. Extension-backed platforms (Pi Agent) must not call this at all.
-
-`configurators/shared.ts:renderTemplateMap(files)` — applies `replacePythonCommandLiterals` to every value of a map. The one place the Windows rewrite runs; `writeTemplateMap` and `collectPlatformTemplates` both go through it, which is what makes their bytes equal by construction rather than by discipline.
-
-`configurators/shared.ts:writeTemplateMap(cwd, files)` — renders through `renderTemplateMap`, then writes every entry under `cwd`, creating parent directories. Map keys are split on `/` (`shared.ts:560`), which is why keys must be POSIX — the guide's `toPosix`-at-the-boundary rule is now load-bearing for the write path, not just the hash dictionary. Idempotent.
-
-### Pull-based prelude (class-2 platforms)
-
-`configurators/shared.ts:SubAgentType` — `"implement" | "check"`. `research` is intentionally excluded — research doesn't depend on an active task; it traverses the spec tree.
-
-`configurators/shared.ts:buildPullBasedPrelude` — returns the standard "Required: Load Trellis Context First" block. Used by class-2 platforms whose hook can't inject the sub-agent prompt (Gemini, Qoder, Codex, Copilot). The prelude tells the sub-agent to: (1) read `Active task: <path>` from the dispatch prompt; (2) fall back to `task.py current --source`; (3) ask the user. See `platform-integration.md` "Active task discovery on class-2 platforms (issue #225)" for why all three layers are needed.
-
-`configurators/shared.ts:detectSubAgentType` — returns `"implement"` / `"check"` / `null` from a filename like `trellis-implement.md`. Strips `.md`, `.toml`, `.prompt.md`. Returns `null` for `trellis-research` and unknown names — they skip the prelude.
-
-`configurators/shared.ts:injectPullBasedPreludeMarkdown` — inserts the prelude after a markdown agent's YAML frontmatter, or prepends it if there's no frontmatter.
-
-`configurators/shared.ts:injectPullBasedPreludeToml` — inserts the prelude inside Codex's `developer_instructions = """` block. No-op if the regex doesn't match (defensive — Codex agents always have `developer_instructions`, but if a future agent skips it, the prelude is simply omitted rather than corrupting TOML).
-
-`configurators/shared.ts:applyPullBasedPreludeMarkdown` — apply over a list of `AgentContent`. Convenience wrapper used by class-2 markdown configurators; agents whose `name` doesn't resolve to `implement`/`check` pass through unchanged.
-
-`configurators/shared.ts:applyPullBasedPreludeToml` — TOML equivalent for Codex.
-
-Apply the transform where the agent entries are added to the map, so both paths inherit it from the one description — `for (const agent of applyPullBasedPreludeMarkdown(getAllAgents())) files.set(…)`. Live in `gemini.ts:46`, `qoder.ts:32`, `trae.ts:36`, `copilot.ts:56`, plus grok, kimi and pi.
-
-### Copilot frontmatter normalization
-
-`configurators/shared.ts:normalizeCopilotMarkdownAgents` — Copilot's `tools:` frontmatter uses a different vocabulary (`read` / `edit` / `search` / `execute` / `web` / `exa/*`) than the canonical Claude vocabulary (`Read` / `Write` / `Edit` / `Glob` / `Grep` / `Bash` / `mcp__exa__*`). This helper rewrites a markdown agent's `tools:` line from canonical to Copilot vocabulary. Applied once, inside the `getCursorAgents()` → `normalizeCopilotMarkdownAgents` → `applyPullBasedPreludeMarkdown` chain that feeds `collectCopilotTemplates`'s map entries (`copilot.ts:56-57`).
-
-The internal `mapLegacyToolToCopilot` table is the source of truth for the mapping; if Copilot ever extends its tool vocabulary, edit that switch and add a regression test.
+Never hand-stitch `getCommandTemplates() + resolvePlaceholders + wrapWithSkillFrontmatter` in a configurator; use the high-level resolvers.
 
 ---
 
-## Template maps — a platform's file set, described once
+## Template Maps — Describe Each Platform's File Set Once
 
-### 1. Scope / Trigger
+Each platform must have exactly **one** description so `trellis init` and `trellis update` cannot drift (0.5.5 Codex drift deleted a skill dir without regenerating it).
 
-A platform used to be described twice: `configure<Platform>()` wrote its files to disk and `collectTemplates` returned the same set as a map for `trellis update` to diff. Two descriptions of one thing disagree eventually, and a one-sided edit ships silently — 0.5.5 wrote `.agents/skills/trellis-start/SKILL.md` from `configureCodex` with no matching `collectTemplates` entry, so upgraders' `trellis update` deleted the old skill dir and never regenerated the new one (`migrations/manifests/0.5.7.json`).
-
-There is now exactly one description. This section is the contract for it, and it is a *code-spec* trigger on two counts: the per-category write helpers that let a configurator enumerate files a second time were deleted, and the init/update agreement is a cross-layer contract enforced by a test rather than by types.
-
-### 2. Signatures
+### Signatures
 
 ```typescript
-// configurators/<platform>.ts — the required export, one per platform
+// configurators/<platform>.ts
 export function collect<Platform>Templates(): Map<string, string>;
+export function configure<Platform>(cwd: string, options?: PlatformConfigureOptions): Promise<void>; // residuals only
 
-// configurators/<platform>.ts — only when a residual exists (3 platforms)
-export function configure<Platform>(
-  cwd: string,
-  options?: PlatformConfigureOptions,
-): Promise<void>;
-
-// configurators/index.ts:58 — registry entry shape
+// configurators/index.ts
 interface PlatformFunctions {
   configure: (cwd: string, options?: PlatformConfigureOptions) => Promise<void>;
   collectTemplates?: () => Map<string, string>;
 }
-
-// configurators/index.ts:75 — derives `configure` from the map
-function fromTemplates(
-  collectTemplates: () => Map<string, string>,
-): PlatformFunctions;
-
-// configurators/shared.ts:538 / :555 — the render and write halves
-export function renderTemplateMap(files: Map<string, string>): Map<string, string>;
-export function writeTemplateMap(cwd: string, files: Map<string, string>): Promise<void>;
-
-// configurators/index.ts:208 / :220 — the two consumers
+function fromTemplates(collectTemplates: () => Map<string, string>): PlatformFunctions;
 export function configurePlatform(id: AITool, cwd: string, options?: PlatformConfigureOptions): Promise<void>;
 export function collectPlatformTemplates(id: AITool): Map<string, string> | undefined;
 ```
 
-### 3. Contracts
+### Contracts
 
-**Map key** — a POSIX relative path from the project root, config-dir prefix included (`.cursor/hooks.json`, `.agents/skills/trellis-check/SKILL.md`). Never absolute, never backslashed: `writeTemplateMap` splits on `/` to build the target path, and the same string is the hash key in `.template-hashes.json`, so a Windows-shaped key would produce a different manifest on Windows than on macOS. A configurator that builds keys from `path.join` must pass them through `toPosix` first (`claude.ts:89`, `opencode.ts:67`) — see `guides/cross-platform-thinking-guide.md` → "Logical key vs filesystem path".
+- **Map key**: POSIX relative path from project root incl. config-dir prefix (never absolute, never backslashed; convert `path.join` via `toPosix`). `writeTemplateMap` splits on `/` and `.template-hashes.json` uses the same key.
+- **Map value**: final content *before* `python3` → `python` rewrite (`renderTemplateMap` runs it once for both init and update).
+- **Purity**: `collectTemplates()` takes no `cwd` (may read only bundled package templates).
+- **Derivation**: `fromTemplates(collect…)` derives `configure` (18 of 21 platforms).
+- **Permitted residuals** (only work a `Map<path, content>` cannot express — never restate files):
+  - `claude-code`: opt-in `--with-statusline` adds `.claude/hooks/statusline.py` and edits `settings.json`.
+  - `codex`: `ensureDir(.codex/skills)` (intentionally empty user extension dir). (`preserveCodexAgentModelKeys(cwd, files)` is a shared map transform run after render in both `configureCodex` and `update.ts`.)
+  - `zcode`: one-shot stderr notice (no hot-reload for hooks).
+- **Nothing else decides installed files**: no second walk, no extra `writeFile` in `configure`, no ad-hoc writes in `commands/init.ts`.
 
-**Map value** — the file's final content *before* the `python3` → `python` rewrite. Do not call `replacePythonCommandLiterals` per entry; `renderTemplateMap` does it for the whole map on both paths.
+### Parity Oracle & Exemptions (`test/configurators/platforms.test.ts`)
 
-**`collectTemplates` purity** — it takes no `cwd`, and that is deliberate: it cannot read or write the project, so `trellis update` gets the same answer whatever the project looks like. It may read bundled templates off the package's own directory (`claude.ts`, `opencode.ts` walk theirs).
+Enforced automatically across all `PLATFORM_IDS`:
+- `configure` writes no path absent from `collectTemplates` (except `CONFIGURE_ONLY_PATHS`).
+- `collectTemplates` holds no path `configure` omits; byte-identical under default AND `setResolvedPythonCommand("python")`.
+- No unexpected empty dirs (except `CONFIGURE_ONLY_EMPTY_DIRS`).
+- Running `configure` twice is idempotent.
+- `test/templates/shared-hooks.test.ts`: every entry in `SHARED_HOOKS_BY_PLATFORM` is actually wired in the platform config.
+- Omitting `collectTemplates` in registry silently hides the platform from `update` and `getConfiguredPlatforms`.
 
-**`configure` derivation** — `fromTemplates(collect…)` gives `configure = (cwd) => writeTemplateMap(cwd, collect…())`. 18 of 21 platforms use it.
+Exemptions (must stay commented with reason & consequence):
+- `CONFIGURE_ONLY_PATHS = { ".claude/hooks/statusline.py" }` — opt-in only. **Known consequence**: `pruneOrphanManifestKeys` drops its hash, freezing it after first `update` and leaving it behind on `uninstall`.
+- `CONFIGURE_ONLY_EMPTY_DIRS = { codex: [".codex/skills"] }`.
 
-**Residual** — the only reason to spell out both fields. A residual is work that survives *after* the shared writer and cannot be expressed as a path→content pair. It must not restate the file list. Three exist:
+### Wrong vs Correct & Tests
 
-| Platform | Residual | Why a map can't carry it |
-|---|---|---|
-| `claude-code` | `--with-statusline` adds `.claude/hooks/statusline.py` and replaces the `settings.json` entry (`claude.ts:146-153`) | Per-init flag; `collectTemplates` has no parameter, and an entry there would force-install the statusline on projects that opted out |
-| `codex` | `ensureDir(.codex/skills)` (`codex.ts:206`) | An intentionally empty directory — a user extension point with no file in it |
-| `zcode` | one-shot stderr notice that ZCode does not hot-reload hook config (`zcode.ts:82-88`) | Console output, not a file |
-
-`codex` also post-processes the map with `preserveCodexAgentModelKeys(cwd, files)` before writing. That is a map transform, not a residual: it reads `cwd` so it cannot live in `collectTemplates`, but `update.ts:921` runs the same function over its own rendered map, so the two still agree. Note the ordering — `configureCodex` renders *before* preserving (`codex.ts:197`) so the preserved user keys are grafted onto exactly the bytes update compares against.
-
-**Nothing else may decide what a platform installs.** No second directory walk, no additional write inside `configure`, no "and also copy this one file" in `commands/init.ts`. Migrations still name specific paths — that is their job (deleting or renaming files a *previous* version installed) and it is a different question from what the current version installs. Tests may assert specific paths; they must not be the source of them.
-
-### 4. Validation & Error Matrix
-
-Every row is a build failure, not a runtime one. All live in `test/configurators/platforms.test.ts` unless noted.
-
-| Condition | Failure |
-|---|---|
-| `configure` writes a path `collectTemplates` doesn't hold | "configurePlatform writes no file collectTemplates does not describe, for every platform" — unless the path is in `CONFIGURE_ONLY_PATHS` |
-| `collectTemplates` holds a path `configure` doesn't write | "configurePlatform writes collected templates byte-for-byte for every platform" |
-| Contents differ between the two | same test, byte compare |
-| Contents differ only under `setResolvedPythonCommand("python")` | "configurePlatform and collectTemplates agree under Windows python rendering" — the case a macOS/Linux run cannot see, because the rewrite is a no-op there |
-| `configure` creates an empty directory | "created empty directories not named in `CONFIGURE_ONLY_EMPTY_DIRS`" |
-| Running `configure` twice changes any byte | "`<id>` is not idempotent" |
-| Platform declared in `SHARED_HOOKS_BY_PLATFORM` but its config template never invokes the hook | `test/templates/shared-hooks.test.ts` — see `platform-integration.md` |
-| Registry entry omits `collectTemplates` | No failure. `collectPlatformTemplates` returns `undefined`, `trellis update` skips the platform, and `getConfiguredPlatforms` can never detect it. Silent, which is why every platform has one today |
-
-Two exemptions exist, both named constants with a comment:
-
-- `CONFIGURE_ONLY_PATHS = {".claude/hooks/statusline.py"}` — opt-in only, kept out of `collectTemplates` on purpose and separately locked by `regression.test.ts` "[statusline-opt-in] statusline.py is not in claude's collected templates". **Known, deliberately unfixed consequence**: init records the file in `.template-hashes.json`, then `pruneOrphanManifestKeys` drops it as an orphan (it is in neither `collectTemplates` nor a migration), so an opted-in user's statusline is frozen after their first `trellis update` and left behind by `trellis uninstall`.
-- `CONFIGURE_ONLY_EMPTY_DIRS = { codex: [".codex/skills"] }` — the one empty directory.
-
-### 5. Good / Base / Bad Cases
-
-- **Good** — a new platform ships `collect<Platform>Templates()` and one `fromTemplates(...)` line in `PLATFORM_FUNCTIONS`. `configure` is derived; `trellis update` tracks every file from the first release; nothing can drift because there is nothing to drift from.
-- **Base** — a platform needs a residual. It exports both, `configure` calls `writeTemplateMap(cwd, collect…())` first, and the residual runs after with a comment naming what a map cannot express. `configureZcode` (`zcode.ts:76-89`) is the smallest example: one write call, one notice.
-- **Bad** — `configure` opens its own `writeFile` for "just one more file". It is now invisible to `trellis update`: never hash-tracked, never updated, never uninstalled. This is the 0.5.5 codex bug verbatim, and the reverse assertion exists to catch exactly it.
-
-### 6. Tests Required
-
-When you add or change a platform's file set:
-
-1. `test/configurators/platforms.test.ts` — the four whole-registry assertions in §4 cover it automatically; they derive the platform list from `PLATFORM_IDS`, so a new platform is covered the moment it is registered. **Do not add a per-platform copy of them.**
-2. `test/templates/<platform>.test.ts` — assert the *content* of what the platform emits (which agents, which commands, correct frontmatter). Assertion point: the resolver output, not the map, so a rename in the map doesn't silently pass.
-3. If the change adds a residual, add a test that exercises it directly — assertion point is the residual's own effect (a directory exists / a file is present / stderr matched), never the file set, which the registry-wide tests already own.
-4. If a path must be exempt from the parity oracle, add it to `CONFIGURE_ONLY_PATHS` or `CONFIGURE_ONLY_EMPTY_DIRS` **with a comment stating why and what the consequence is**. A silently weakened assertion is how the two-description bug survived three releases.
-
-### 7. Wrong vs Correct
-
-#### Wrong
-
-```typescript
-// configurators/foo.ts
-export async function configureFoo(cwd: string): Promise<void> {
-  for (const agent of getAllAgents()) {
-    await writeFile(path.join(cwd, ".foo/agents", `${agent.name}.md`), agent.content);
-  }
-  await writeFile(path.join(cwd, ".foo/config.json"), getConfig());
-}
-
-export function collectFooTemplates(): Map<string, string> {
-  const files = new Map<string, string>();
-  for (const agent of getAllAgents()) {
-    files.set(`.foo/agents/${agent.name}.md`, agent.content);
-  }
-  return files;                       // config.json described nowhere
-}
-```
-
-The file set is written down twice. `config.json` is on disk but untracked, so `trellis update` will never update it and `trellis uninstall` will leave it behind.
-
-#### Correct
-
-```typescript
-// configurators/foo.ts — the only description
-export function collectFooTemplates(): Map<string, string> {
-  const files = new Map<string, string>();
-  for (const agent of getAllAgents()) {
-    files.set(`.foo/agents/${agent.name}.md`, agent.content);
-  }
-  files.set(".foo/config.json", resolvePlaceholders(getConfig()));
-  return files;
-}
-
-// configurators/index.ts
-foo: fromTemplates(collectFooTemplates),
-```
-
-No `configureFoo` at all. If Foo later needs a residual, it grows a `configureFoo` that calls `writeTemplateMap(cwd, collectFooTemplates())` **and then** does the residual — it never re-lists the files.
-
----
+- **Wrong**: exporting both `configureFoo` (writing files directly) and `collectFooTemplates` (forgetting one file leaves it untracked forever).
+- **Correct**: export `collectFooTemplates()` and register `foo: fromTemplates(collectFooTemplates)` (if a residual is needed, call `writeTemplateMap(cwd, collectFooTemplates())` first, then run the residual).
+- **Tests**: don't duplicate the 4 registry-wide parity assertions per platform; add content assertions in `test/templates/<platform>.test.ts` (against resolver output) and direct residual-effect tests when a residual exists.

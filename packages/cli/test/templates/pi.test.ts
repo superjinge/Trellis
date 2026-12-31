@@ -1669,6 +1669,38 @@ describe("pi extension: context injection limits (issue #441)", () => {
       expect(out).not.toContain("=== f3.txt ===");
     });
 
+    it("prioritizes task artifacts ahead of JSONL specs under tight budget and places Delegated Task before context", () => {
+      const root = createRoot();
+      const taskDir = activateTask(root, "task-artifact-first");
+      writeFileSync(join(taskDir, "prd.md"), "PI_PRD_PRIORITY\n", "utf-8");
+      writeFileSync(join(root, "huge.md"), "H".repeat(200), "utf-8");
+      writeFileSync(
+        join(taskDir, "implement.jsonl"),
+        JSON.stringify({ file: "huge.md", reason: "large spec" }) + "\n",
+        "utf-8",
+      );
+      mkdirSync(join(root, ".trellis"), { recursive: true });
+      writeConfig(
+        root,
+        [
+          "context_injection:",
+          "  max_file_bytes: 0",
+          "  max_artifact_bytes: 0",
+          "  max_total_bytes: 120",
+        ].join("\n"),
+      );
+      const { buildContextForTest, buildPrompt } = loadExtensionInternals();
+      const ctx = buildContextForTest(root, "trellis-implement", SESSION_KEY);
+      expect(ctx).toContain("PI_PRD_PRIORITY");
+      expect(ctx).toContain("[Trellis: not inlined (total context limit reached) — huge.md (200 bytes): large spec]");
+      expect(ctx).not.toContain("=== huge.md ===");
+
+      if (typeof buildPrompt === "function") {
+        const prompt = buildPrompt(root, { agent: "trellis-implement", prompt: "DO_THIS" }, SESSION_KEY);
+        expect(prompt.indexOf("## Delegated Task")).toBeLessThan(prompt.indexOf("## Trellis Task Context"));
+      }
+    });
+
     it("max_total_bytes: 0 restores fully unlimited inlining", () => {
       const root = createRoot();
       const taskDir = activateTask(root, "task-unlimited-total");

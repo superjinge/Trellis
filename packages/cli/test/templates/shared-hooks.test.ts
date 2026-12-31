@@ -289,7 +289,7 @@ describe("shared-hooks capability table", () => {
     const content = sessionStart ? sessionStart.content : "";
     expect(content).toContain("<trellis-workflow>");
     expect(content).toContain("Task context order");
-    expect(content).toContain("jsonl entries -> `prd.md`");
+    expect(content).toContain("`prd.md` -> `design.md if present` -> `implement.md if present` -> jsonl entries");
     expect(content).toContain("Lightweight task can request start review with PRD-only");
     expect(content).toContain("complex task must add");
     expect(content).not.toContain("Status: READY");

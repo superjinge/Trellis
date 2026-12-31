@@ -1802,8 +1802,16 @@ function buildContext(root: string, agent: string, key: string | null): string {
   const limits = readContextInjectionLimits(trellisRoot);
   const budget = new ContextBudget(limits.max_total_bytes);
 
-  // 1. Curated spec/research files from {agent}.jsonl (same order, budget
-  //    processed first, matching Python's get_agent_context()).
+  // 1-3. Task artifacts first (prd.md -> design.md -> implement.md) so
+  //      oversized specs degrade to index lines before task artifacts do.
+  const { prd, design, impl } = materializeTaskArtifacts(
+    trellisRoot,
+    relTaskDir,
+    limits,
+    budget,
+  );
+
+  // 4. Curated spec/research files from {agent}.jsonl.
   const allowedRoots = resolveAllowedContextRoots(trellisRoot, codeRoot);
   const jsonlName = TRELLIS_AGENT_JSONL[agent] ?? "";
   const specBlocks: string[] = [];
@@ -1832,14 +1840,6 @@ function buildContext(root: string, agent: string, key: string | null): string {
     }
   }
   const spec = specBlocks.join("\n\n");
-
-  // 2-4. Task artifacts, in order: prd.md -> design.md -> implement.md.
-  const { prd, design, impl } = materializeTaskArtifacts(
-    trellisRoot,
-    relTaskDir,
-    limits,
-    budget,
-  );
 
   // prd/design/impl already carry their own "=== path (label) ===" header
   // (from materializeArtifact) — no extra "### x.md" wrapper needed, that
@@ -2384,16 +2384,21 @@ function buildPrompt(
   const promptText = input.prompt ?? "";
   const deepAudit =
     agent === "trellis-check" ? buildDeepAuditSection(root, promptText) : "";
+  const hasInjectedMarker = ctx.startsWith("<!-- trellis-hook-injected -->");
+  const ctxBody = hasInjectedMarker
+    ? ctx.replace(/^<!-- trellis-hook-injected -->\n/, "")
+    : ctx;
   return [
+    ...(hasInjectedMarker ? ["<!-- trellis-hook-injected -->"] : []),
     ...(guard ? [guard, ""] : []),
-    "## Trellis Agent Definition",
-    def || "(missing)",
-    "",
-    ctx,
-    ...(deepAudit ? ["", deepAudit] : []),
-    "",
     "## Delegated Task",
     promptText,
+    "",
+    "## Trellis Agent Definition",
+    def || "(missing)",
+    ...(deepAudit ? ["", deepAudit] : []),
+    "",
+    ctxBody,
   ].join("\n");
 }
 

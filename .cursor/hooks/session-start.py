@@ -190,12 +190,25 @@ def _run_git(repo_root: Path, args: list[str]) -> str:
 
 
 def _format_git_state(repo_root: Path) -> str:
-    branch = _run_git(repo_root, ["branch", "--show-current"]) or "(detached)"
-    dirty_lines = [
-        line for line in _run_git(repo_root, ["status", "--porcelain"]).splitlines()
-        if line.strip()
-    ]
-    dirty_text = "clean" if not dirty_lines else f"dirty {len(dirty_lines)} paths"
+    status_out = _run_git(repo_root, ["status", "--porcelain=v1", "-b"])
+    branch = "(detached)"
+    dirty_count = 0
+    if status_out:
+        lines = status_out.splitlines()
+        start_idx = 0
+        if lines and lines[0].startswith("## "):
+            header = lines[0][3:].strip()
+            start_idx = 1
+            if header == "HEAD (no branch)":
+                branch = "(detached)"
+            elif header.startswith("No commits yet on "):
+                branch = header[len("No commits yet on ") :].strip() or "(detached)"
+            elif header.startswith("Initial commit on "):
+                branch = header[len("Initial commit on ") :].strip() or "(detached)"
+            else:
+                branch = header.split("...", 1)[0].strip().split(" ", 1)[0].strip() or "(detached)"
+        dirty_count = sum(1 for line in lines[start_idx:] if line.strip())
+    dirty_text = "clean" if not dirty_count else f"dirty {dirty_count} paths"
     return f"Git: branch {branch}; {dirty_text}."
 
 
@@ -742,6 +755,7 @@ def _build_compact_current_state(
     *,
     code_root: Path | None = None,
     has_local_trellis_path: bool = True,
+    git_state: str | None = None,
 ) -> str:
     repo_root = trellis_dir.parent
     effective_code_root = code_root or repo_root
@@ -761,7 +775,7 @@ def _build_compact_current_state(
     if not developer and get_developer and effective_code_root != repo_root:
         developer = get_developer(effective_code_root)
     lines.append(f"Developer: {developer or '(not initialized)'}")
-    lines.append(_format_git_state(effective_code_root))
+    lines.append(git_state if git_state is not None else _format_git_state(effective_code_root))
     if not has_local_trellis_path:
         lines.append(
             f"Worktree checkout: {effective_code_root.as_posix()} | "
@@ -1075,6 +1089,18 @@ def main():
     context_key = _resolve_context_key(trellis_dir, hook_input)
     _persist_context_key_for_bash(context_key)
 
+    # Overlap the single `git status --porcelain=v1 -b` probe with update-hint
+    # probing and config/workflow assembly to trim cold-start latency.
+    import threading
+
+    _git_state_holder: list[str | None] = [None]
+
+    def _compute_git_state_bg() -> None:
+        _git_state_holder[0] = _format_git_state(code_root)
+
+    _git_thread = threading.Thread(target=_compute_git_state_bg, daemon=True)
+    _git_thread.start()
+
     # Load config for scope filtering and legacy detection
     is_mono, packages, scope_config, task_pkg, default_pkg = _load_trellis_config(
         trellis_dir,
@@ -1138,6 +1164,7 @@ Trellis compact SessionStart context. Use it to orient the session; load details
     if legacy_warning:
         output.write(f"<migration-warning>\n{legacy_warning}\n</migration-warning>\n\n")
 
+    _git_thread.join(timeout=4)
     output.write("<current-state>\n")
     output.write(
         _build_compact_current_state(
@@ -1146,6 +1173,7 @@ Trellis compact SessionStart context. Use it to orient the session; load details
             spec_index_paths,
             code_root=code_root,
             has_local_trellis_path=has_local_trellis_path,
+            git_state=_git_state_holder[0],
         )
     )
     output.write("\n</current-state>\n\n")
@@ -1164,9 +1192,8 @@ Trellis compact SessionStart context. Use it to orient the session; load details
     output.write("<guidelines>\n")
     if require_context_manifests:
         output.write(
-            "Task context order for implementation/check: jsonl entries -> `prd.md` -> "
-            "`design.md if present` -> `implement.md if present`. Missing optional artifacts "
-            "are skipped for lightweight tasks.\n\n"
+            "Task context order for implementation/check: `prd.md` -> `design.md if present` -> `implement.md if present` -> jsonl entries. "
+            "Missing optional artifacts are skipped for lightweight tasks.\n\n"
         )
     else:
         output.write(

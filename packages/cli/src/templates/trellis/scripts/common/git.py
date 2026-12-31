@@ -6,6 +6,7 @@ Single source of truth for running git commands across all Trellis scripts.
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import time
@@ -175,6 +176,14 @@ def main_worktree_root(repo_root: Path) -> Path | None:
     cached = _MAIN_WORKTREE_CACHE.get(repo_root, _CACHE_MISS)
     if cached is not _CACHE_MISS:
         return cached  # type: ignore[return-value]
+
+    if (
+        not os.environ.get("GIT_DIR")
+        and not os.environ.get("GIT_WORK_TREE")
+        and (repo_root / ".git").is_dir()
+    ):
+        _MAIN_WORKTREE_CACHE[repo_root] = None
+        return None
 
     result = _probe_main_worktree_root(repo_root)
     _MAIN_WORKTREE_CACHE[repo_root] = result

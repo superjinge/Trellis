@@ -692,34 +692,10 @@ def main() -> int:
         return 0  # not a Trellis project
 
     code_root, root, has_local_trellis_path = bootstrapped
-    scripts_dir = root / ".trellis" / "scripts"
-    if str(scripts_dir) not in sys.path:
-        sys.path.insert(0, str(scripts_dir))
-    try:
-        from common.paths import find_trellis_roots  # type: ignore[import-not-found]
-
-        resolved_roots = find_trellis_roots(code_root)
-        if resolved_roots is not None:
-            code_root = resolved_roots.code_root
-            root = resolved_roots.trellis_root
-            has_local_trellis_path = resolved_roots.has_local_trellis_path
-    except Exception:
-        pass  # Keep bootstrapped dual-root tuple when common.paths lacks find_trellis_roots.
 
     if is_agy and _rt.should_defer_global_hook(root, code_root, "trellis-workflow-state"):
         print("{}")
         return 0
-
-    if is_agy and _rt.is_antigravity_child_session(root, data):
-        print("{}")
-        return 0
-
-    config = _read_trellis_config(root)
-    prompt_text = data.get("prompt") or data.get("lastUserInput") or ""
-    if prompt_has_skip_keyword(prompt_text, _resolve_skip_keyword(config)):
-        if is_agy:
-            print("{}")
-        return 0  # user opted out of the per-turn breadcrumb for this turn
 
     agy_turn: tuple[str, int | None, str | None] | None = None
     agy_state_fingerprint: str | None = None
@@ -742,6 +718,31 @@ def main() -> int:
             ):
                 print("{}")
                 return 0
+
+    scripts_dir = root / ".trellis" / "scripts"
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    try:
+        from common.paths import find_trellis_roots  # type: ignore[import-not-found]
+
+        resolved_roots = find_trellis_roots(code_root)
+        if resolved_roots is not None:
+            code_root = resolved_roots.code_root
+            root = resolved_roots.trellis_root
+            has_local_trellis_path = resolved_roots.has_local_trellis_path
+    except Exception:
+        pass  # Keep bootstrapped dual-root tuple when common.paths lacks find_trellis_roots.
+
+    if is_agy and _rt.is_antigravity_child_session(root, data):
+        print("{}")
+        return 0
+
+    config = _read_trellis_config(root)
+    prompt_text = data.get("prompt") or data.get("lastUserInput") or ""
+    if prompt_has_skip_keyword(prompt_text, _resolve_skip_keyword(config)):
+        if is_agy:
+            print("{}")
+        return 0  # user opted out of the per-turn breadcrumb for this turn
 
     workflow_path = _rt.resolve_workflow_md(root, data)
     workflow_rel = _workflow_rel_path(root, workflow_path)

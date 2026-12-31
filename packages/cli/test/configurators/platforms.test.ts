@@ -679,6 +679,22 @@ describe("configurePlatform", () => {
         path.join(tmpDir, ".agents", "agents", "trellis-research.md"),
       ),
     ).toBe(true);
+    const implAgent = fs.readFileSync(
+      path.join(tmpDir, ".agents", "agents", "trellis-implement.md"),
+      "utf-8",
+    );
+    expect(implAgent).toContain("mainAgent: false");
+    expect(implAgent).toContain("  - read_file");
+    expect(implAgent).toContain("  - edit_file");
+    expect(implAgent).toContain("  - write_file");
+    expect(implAgent).toContain("  - run_command");
+    expect(implAgent).not.toContain("excludeDefaultComponents");
+    const researchAgent = fs.readFileSync(
+      path.join(tmpDir, ".agents", "agents", "trellis-research.md"),
+      "utf-8",
+    );
+    expect(researchAgent).toContain("mainAgent: false");
+    expect(researchAgent).toContain("  - search_web");
     // Hooks enabled by default and toggleable per hook
     const hooksJsonPath = path.join(tmpDir, ".agents", "hooks.json");
     expect(fs.existsSync(hooksJsonPath)).toBe(true);

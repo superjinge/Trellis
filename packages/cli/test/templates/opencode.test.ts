@@ -1516,6 +1516,8 @@ describe("opencode context injection limits (issue #441)", () => {
     });
 
     it("degrades to an index line once the total budget is exhausted (3 files)", async () => {
+      // Remove demo prd.md so the 120-byte budget is tested purely against f1/f2/f3.
+      rmSync(join(dir, ".trellis", "tasks", "demo-task", "prd.md"), { force: true });
       writeFileSync(join(dir, "f1.txt"), "1".repeat(50), "utf-8");
       writeFileSync(join(dir, "f2.txt"), "2".repeat(50), "utf-8");
       writeFileSync(join(dir, "f3.txt"), "3".repeat(50), "utf-8");
@@ -1544,6 +1546,35 @@ describe("opencode context injection limits (issue #441)", () => {
       );
       expect(prompt).not.toContain("=== f2.txt ===");
       expect(prompt).not.toContain("=== f3.txt ===");
+    });
+
+    it("prioritizes task artifacts ahead of JSONL specs under tight budget and places Your Task before Your Context", async () => {
+      writeFileSync(
+        join(dir, ".trellis", "tasks", "demo-task", "prd.md"),
+        "OC_PRD_PRIORITY\n",
+        "utf-8",
+      );
+      writeFileSync(join(dir, "huge.md"), "H".repeat(200), "utf-8");
+      writeJsonlEntries([{ file: "huge.md", reason: "large spec" }]);
+      writeConfig(
+        [
+          "context_injection:",
+          "  max_file_bytes: 0",
+          "  max_artifact_bytes: 0",
+          "  max_total_bytes: 120",
+        ].join("\n"),
+      );
+
+      const prompt = await runImplementHook();
+
+      expect(prompt).toContain("OC_PRD_PRIORITY");
+      expect(prompt).toContain(
+        "[Trellis: not inlined (total context limit reached) — huge.md (200 bytes): large spec]",
+      );
+      expect(prompt).not.toContain("=== huge.md ===");
+      expect(prompt.indexOf("## Your Task")).toBeLessThan(prompt.indexOf("## Your Context"));
+      expect(prompt.indexOf("## Workflow")).toBeLessThan(prompt.indexOf("## Your Context"));
+      expect(prompt.indexOf("## Important Constraints")).toBeLessThan(prompt.indexOf("## Your Context"));
     });
 
     it("honors a max_file_bytes override from .trellis/config.yaml", async () => {

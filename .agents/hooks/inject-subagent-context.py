@@ -22,16 +22,101 @@ Context Source: Trellis active task resolver points to task directory
 """
 from __future__ import annotations
 
+import os
+import sys
+
+if __name__ == "__main__" and os.name != "nt":
+    if (
+        os.environ.get("TRELLIS_HOOKS") == "0"
+        or os.environ.get("TRELLIS_DISABLE_HOOKS") == "1"
+    ):
+        _argv0_off = sys.argv[0].replace("\\", "/")
+        _is_agy_off = (
+            "/.agents/" in _argv0_off
+            or _argv0_off.startswith(".agents/")
+            or "/.agent/" in _argv0_off
+            or _argv0_off.startswith(".agent/")
+            or "/.gemini/config/" in _argv0_off
+        )
+        if not _is_agy_off:
+            try:
+                _real_off = os.path.realpath(sys.argv[0]).replace("\\", "/")
+                _is_agy_off = (
+                    "/.agents/" in _real_off
+                    or "/.agent/" in _real_off
+                    or "/.gemini/config/" in _real_off
+                )
+            except OSError:
+                _is_agy_off = False  # Unresolvable argv0; rely on lexical path check.
+        if _is_agy_off:
+            sys.stdout.write('{"decision": "ask"}\n')
+        sys.exit(0)
+    try:
+        _pre_fd = sys.stdin.fileno()
+    except (AttributeError, OSError, ValueError):
+        _pre_fd = -1
+    if _pre_fd >= 0:
+        import select as _select
+
+        try:
+            _pre_ready, _, _ = _select.select([_pre_fd], [], [], 0.2)
+        except (OSError, ValueError):
+            _pre_ready = [_pre_fd]
+        if not _pre_ready:
+            _pre_raw = ""
+        else:
+            _pre_buf = getattr(sys.stdin, "buffer", None)
+            try:
+                _pre_raw = (
+                    _pre_buf.read().decode("utf-8", "replace")
+                    if _pre_buf is not None
+                    else sys.stdin.read()
+                )
+            except Exception:
+                _pre_raw = ""
+        _pre_low = _pre_raw.lower()
+        if (
+            "trellis-" not in _pre_low
+            and "swarm" not in _pre_low
+            and "subagentstart" not in _pre_low
+        ):
+            _argv0 = sys.argv[0].replace("\\", "/")
+            _is_agy = (
+                "/.agents/" in _argv0
+                or _argv0.startswith(".agents/")
+                or "/.agent/" in _argv0
+                or _argv0.startswith(".agent/")
+                or "/.gemini/config/" in _argv0
+                or '"workspacepaths"' in _pre_low
+                or '"toolcall"' in _pre_low
+                or '"artifactdirectorypath"' in _pre_low
+                or '"preinvocation"' in _pre_low
+            )
+            if not _is_agy:
+                try:
+                    _real_argv0 = os.path.realpath(sys.argv[0]).replace("\\", "/")
+                    _is_agy = (
+                        "/.agents/" in _real_argv0
+                        or "/.agent/" in _real_argv0
+                        or "/.gemini/config/" in _real_argv0
+                    )
+                except OSError:
+                    _is_agy = False  # Unresolvable argv0; rely on lexical/payload check.
+            if _is_agy:
+                sys.stdout.write('{"decision": "ask"}\n')
+            sys.exit(0)
+        import io as _io
+
+        sys.stdin = _io.StringIO(_pre_raw)
+
 # IMPORTANT: Suppress all warnings FIRST
 import warnings
 warnings.filterwarnings("ignore")
 
 import json
-import os
 import re
 import shlex
 import subprocess
-import sys
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -1138,18 +1223,6 @@ def _build_role_context_blocks(
         isolated_workspace=is_isolated,
     )
 
-    base_context = get_agent_context(
-        repo_root,
-        task_dir,
-        role,
-        limits,
-        budget,
-        code_root=effective_product_root,
-        trellis_display_root=trellis_display_root,
-    )
-    if base_context:
-        context_parts.append(base_context)
-
     for filename, label, reason in (
         ("prd.md", "Requirements", "Requirements document"),
         ("design.md", "Technical Design", "Technical design document"),
@@ -1168,6 +1241,18 @@ def _build_role_context_blocks(
         if art_block:
             context_parts.append(art_block)
 
+    base_context = get_agent_context(
+        repo_root,
+        task_dir,
+        role,
+        limits,
+        budget,
+        code_root=effective_product_root,
+        trellis_display_root=trellis_display_root,
+    )
+    if base_context:
+        context_parts.append(base_context)
+
     return "\n\n".join(context_parts)
 
 
@@ -1182,11 +1267,11 @@ def get_implement_context(
     """
     Complete context for Implement Agent
 
-    Read order:
-    1. All files in implement.jsonl (spec/research manifests)
-    2. prd.md (requirements)
-    3. design.md if present (technical design)
-    4. implement.md if present (execution plan)
+    Read order (artifact-first so specs degrade before task artifacts):
+    1. prd.md (requirements)
+    2. design.md if present (technical design)
+    3. implement.md if present (execution plan)
+    4. All files in implement.jsonl (spec/research manifests)
     """
     return _build_role_context_blocks(
         repo_root,
@@ -1263,14 +1348,6 @@ def build_implement_prompt(
 
 You are the Implement Agent in the Multi-Agent Pipeline.
 
-## Your Context
-
-Curated specs and task artifacts (`prd.md`, `design.md`, `implement.md`) are already injected below. Do **not** re-read those injected files or run `get_context.py`:
-
-{context}
-
----
-
 ## Your Task
 
 {original_prompt}
@@ -1279,7 +1356,7 @@ Curated specs and task artifacts (`prd.md`, `design.md`, `implement.md`) are alr
 
 ## Workflow
 
-1. **Use injected context as-is** - Rely on the specs and task artifacts injected above; only read additional source files you need to inspect or edit
+1. **Use injected context as-is** - Rely on the specs and task artifacts injected below; only read additional source files you need to inspect or edit
 2. **Change Boundary & Owning-Module Gate** - Before editing non-trivial code (>1 file, cross-layer, public interface, or unfamiliar code), verify: (a) the smallest behavior gap, (b) the **owning module** where the behavior truly belongs (fix at the true owner, NOT via a caller workaround), (c) exact target files, and (d) explicit non-goals. Stop and report back if fixing at the true owner requires crossing the agreed scope or redesigning a public interface
 3. **Deep-Module & Surgical Discipline** - Follow project naming, layering, and error-handling conventions, **never imitating existing God classes or copy-pasting branches**. When touching a bloated file, isolate cohesive policy/parsing logic behind a small, pure, side-effect-free interface (`Accept dependencies, don't create them`; `Return results, don't produce side effects`). Obey the **Deletion Test** and **Two-Adapter Rule** (`One adapter = hypothetical seam; two adapters = real seam` — no single-impl speculative interfaces). Keep diffs surgical; clean only orphans you created
 4. **Targeted Fast Verification** - Run lint, typecheck, and targeted tests for the changed scope (inside `Target Worktree` via `git -C` / worktree cwd when specified) and fix failures before reporting
@@ -1288,7 +1365,15 @@ Curated specs and task artifacts (`prd.md`, `design.md`, `implement.md`) are alr
 
 {git_rule}
 - Do **not** re-read hook-injected specs/artifacts or call `get_context.py`
-- Report list of modified/created files and verification results when done"""
+- Report list of modified/created files and verification results when done
+
+---
+
+## Your Context
+
+Curated specs and task artifacts (`prd.md`, `design.md`, `implement.md`) are already injected below. Do **not** re-read those injected files or run `get_context.py`:
+
+{context}"""
 
 
 def build_check_prompt(
@@ -1310,16 +1395,6 @@ def build_check_prompt(
 # Check Agent Task
 
 You are the Check Agent in the Multi-Agent Pipeline (code and cross-layer checker).
-
-## Your Context
-
-Curated check specs, dev specs, and task artifacts are already injected below. Do **not** re-read those injected files or run `get_context.py`:
-
-{context}
-
-{audit_section}
-
----
 
 ## Your Task
 
@@ -1349,7 +1424,17 @@ Curated check specs, dev specs, and task artifacts are already injected below. D
 
 - Do **not** edit `.trellis/spec/` directly during check — report durable spec-update candidates back to the main session instead
 {git_rule}
-- Pay special attention to impact radius analysis across callers and shared contracts"""
+- Pay special attention to impact radius analysis across callers and shared contracts
+
+{audit_section}
+
+---
+
+## Your Context
+
+Curated check specs, dev specs, and task artifacts are already injected below. Do **not** re-read those injected files or run `get_context.py`:
+
+{context}"""
 
 
 def build_finish_prompt(
@@ -1372,16 +1457,6 @@ def build_finish_prompt(
 
 You are performing the final check before creating a PR.
 
-## Your Context
-
-Curated finish specs and task artifacts are already injected below. Do **not** re-read those injected files or run `get_context.py`:
-
-{context}
-
-{audit_section}
-
----
-
 ## Your Task
 
 {original_prompt}
@@ -1403,7 +1478,17 @@ Curated finish specs and task artifacts are already injected below. Do **not** r
 
 - Do **not** edit `.trellis/spec/` directly during check — report durable spec-update candidates back to the main session instead
 {git_rule}
-- Verify all acceptance criteria in `prd.md` and constraints in `design.md`/`implement.md` when present"""
+- Verify all acceptance criteria in `prd.md` and constraints in `design.md`/`implement.md` when present
+
+{audit_section}
+
+---
+
+## Your Context
+
+Curated finish specs and task artifacts are already injected below. Do **not** re-read those injected files or run `get_context.py`:
+
+{context}"""
 
 
 def get_research_context(

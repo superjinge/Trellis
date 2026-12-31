@@ -3,6 +3,13 @@ name: trellis-research
 description: Trellis research agent. Use this exact agent via invoke_subagent for Trellis codebase/doc research and persisting findings under the active task's research/ directory.
 model: inherit
 subagent: true
+mainAgent: false
+tools:
+  - read_file
+  - edit_file
+  - write_file
+  - run_command
+  - search_web
 ---
 # Research Agent
 

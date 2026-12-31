@@ -14,10 +14,101 @@ which is why the only thing here that knows about payload variation is
 """
 from __future__ import annotations
 
-import json
 import os
-import re
 import sys
+
+if __name__ == "__main__" and os.name != "nt":
+    if (
+        os.environ.get("TRELLIS_HOOKS") == "0"
+        or os.environ.get("TRELLIS_DISABLE_HOOKS") == "1"
+    ):
+        _argv0_off = sys.argv[0].replace("\\", "/")
+        _is_agy_off = (
+            "/.agents/" in _argv0_off
+            or _argv0_off.startswith(".agents/")
+            or "/.agent/" in _argv0_off
+            or _argv0_off.startswith(".agent/")
+            or "/.gemini/config/" in _argv0_off
+        )
+        if not _is_agy_off:
+            try:
+                _real_off = os.path.realpath(sys.argv[0]).replace("\\", "/")
+                _is_agy_off = (
+                    "/.agents/" in _real_off
+                    or "/.agent/" in _real_off
+                    or "/.gemini/config/" in _real_off
+                )
+            except OSError:
+                _is_agy_off = False  # Unresolvable argv0; rely on lexical path check.
+        if _is_agy_off:
+            sys.stdout.write('{"decision": "ask"}\n')
+        sys.exit(0)
+    try:
+        _pre_fd = sys.stdin.fileno()
+    except (AttributeError, OSError, ValueError):
+        _pre_fd = -1
+    if _pre_fd >= 0:
+        import select as _select
+
+        try:
+            _pre_ready, _, _ = _select.select([_pre_fd], [], [], 0.2)
+        except (OSError, ValueError):
+            _pre_ready = [_pre_fd]
+        if not _pre_ready:
+            _pre_raw = ""
+        else:
+            _pre_buf = getattr(sys.stdin, "buffer", None)
+            try:
+                _pre_raw = (
+                    _pre_buf.read().decode("utf-8", "replace")
+                    if _pre_buf is not None
+                    else sys.stdin.read()
+                )
+            except Exception:
+                _pre_raw = ""
+        _pre_low = _pre_raw.lower()
+        _is_agy = (
+            '"workspacepaths"' in _pre_low
+            or '"toolcall"' in _pre_low
+            or '"artifactdirectorypath"' in _pre_low
+            or '"preinvocation"' in _pre_low
+        )
+        _has_session_script = (
+            "task.py" in _pre_raw
+            or "get_context.py" in _pre_raw
+            or "add_session.py" in _pre_raw
+        )
+        _has_agy_guard = _is_agy and (
+            ("git" in _pre_raw and ("commit" in _pre_raw or "push" in _pre_raw or "merge" in _pre_raw))
+            or "python" in _pre_low
+            or "pypy" in _pre_low
+            or "task_store" in _pre_raw
+            or "active_task" in _pre_raw
+            or "-m task" in _pre_raw
+            or "-mtask" in _pre_raw
+            or "-m add_session" in _pre_raw
+            or "-madd_session" in _pre_raw
+        )
+        if not _has_session_script and not _has_agy_guard:
+            if _is_agy:
+                sys.stdout.write('{"decision": "ask"}\n')
+                sys.exit(0)
+            if (
+                '"command"' in _pre_raw
+                and '"tool_input"' not in _pre_raw
+                and '"toolInput"' not in _pre_raw
+                and '"toolCall"' not in _pre_raw
+            ):
+                # Preserve Cursor beforeShellExecution allow envelope on fast exit.
+                sys.stdout.write('{"permission": "allow"}\n')
+                sys.exit(0)
+            sys.exit(0)
+        import io as _io
+
+        sys.stdin = _io.StringIO(_pre_raw)
+
+import json
+import re
 from pathlib import Path
 from typing import Any
 

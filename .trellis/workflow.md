@@ -152,32 +152,27 @@ python3 ./.trellis/scripts/get_context.py --mode continuation        # workflow-
 ## Phase Index
 
 ```
-Phase 1: Plan    → classify, get task-creation consent, then write planning artifacts
-Phase 2: Execute → implement only after task status is in_progress
-Phase 3: Finish  → verify, update spec, commit, and wrap up
+Phase 1: Plan    → classify, consent, planning artifacts
+Phase 2: Execute → implement only after status=in_progress
+Phase 3: Finish  → verify, update spec, commit, wrap up
 ```
 
-### Request Triage
+### Request Triage (Fast-Track vs Full-Track)
 
-- Simple conversation or small task: ask only whether this turn should create a Trellis task. If the user says no, skip Trellis for this session.
-- Complex task: ask whether you may create a Trellis task and enter planning. If the user says no, do not do broad inline implementation; explain, clarify scope, or suggest a smaller split.
-- User approval to create a task is not approval to start implementation. Planning still happens first.
+| Tier | Trigger | Planning | Gates |
+|------|---------|----------|-------|
+| **Fast-Track** | `<= 2` files, single module, no public-interface/schema/state-machine change | Ask task consent (opt-out skips Trellis; or PRD-only + `start --allow-empty-context`) | `impact` + targeted tests + `code-review-expert` Interactive; escalate if scope widens |
+| **Full-Track** | `>= 3` files, multi-module, public-interface/schema/state-machine/cross-repo, or unclear scope | Consent → Phase 1 (`prd.md` + `design.md` + `implement.md` + JSONL) | Review before `task.py start` → `trellis-implement`/`trellis-check` (`Pass: final` + `Deep audit: required`) → `trellis-update-spec` → commit → `/trellis:finish-work` |
 
-### Planning Artifacts
-
-- `prd.md` — requirements, constraints, and acceptance criteria. Do not put technical design or execution checklists here.
-- `design.md` — technical design for complex tasks: boundaries, contracts, data flow, tradeoffs, compatibility, rollout / rollback shape.
-- `implement.md` — execution plan for complex tasks: ordered checklist, validation commands, review gates, and rollback points.
-- `implement.jsonl` / `check.jsonl` — spec and research manifests for sub-agent context. They do not replace `implement.md`.
-- Lightweight tasks may be PRD-only. Complex tasks must have `prd.md`, `design.md`, and `implement.md` before `task.py start`.
+Task-creation consent ≠ implementation approval.
 
 ### Parent / Child Task Trees
 
-Use a parent task when one user request contains several independently verifiable deliverables. The parent task owns the source requirement set, the task map, cross-child acceptance criteria, and final integration review; it normally should not be the implementation target unless it also has direct work.
+Use a parent task when one request has several independently verifiable deliverables (owns map & cross-child AC); create children with `task.py create ... --parent <parent-dir>` (link via `task.py add-subtask <parent> <child>`). Parent/child structure is not a dependency system — write explicit ordering in child `prd.md`/`implement.md`.
 
-Use child tasks for deliverables that can be planned, implemented, checked, and archived independently. Parent/child structure is not a dependency system: if one child must wait for another, write that ordering in the child `prd.md` / `implement.md` and keep each child's acceptance criteria testable.
+### Planning Artifacts
 
-Create new children with `task.py create "<title>" --slug <name> --parent <parent-dir>`. Link existing tasks with `task.py add-subtask <parent> <child>`, and unlink mistakes with `task.py remove-subtask <parent> <child>`.
+- `prd.md` (AC), `design.md` (seams/contracts, complex), `implement.md` (plan/checks, complex), `implement.jsonl`/`check.jsonl` (context manifests).
 
 <!-- Per-turn breadcrumb: shown when there is no active task (before Phase 1) -->
 
@@ -196,11 +191,11 @@ Preserve existing task fields and artifacts. If the correct status cannot be det
 [/workflow-state:task_error]
 
 ### Phase 1: Plan
-- 1.0 Create task `[required · once]` (only after task-creation consent)
-- 1.1 Requirement exploration `[required · repeatable]` (`prd.md`; complex tasks also need `design.md` + `implement.md`)
+- 1.0 Create task `[required · once]`
+- 1.1 Requirement exploration `[required · repeatable]`
 - 1.2 Research `[optional · repeatable]`
-- 1.3 Configure context `[required · once]` — Claude Code, Cursor, OpenCode, Codex, Kiro, Gemini, Qoder, CodeBuddy, Copilot, Droid, Pi, Oh My Pi, ZCode, Snow, Reasonix, Grok, Kimi Code, Antigravity (sub-agent-dispatch platforms only; inline platforms skip)
-- 1.4 Activate task `[required · once]` (review gate, then `task.py start`; status → in_progress)
+- 1.3 Configure context `[required · once]` (sub-agent platforms)
+- 1.4 Activate task `[required · once]` (review → `task.py start`)
 - 1.5 Completion criteria
 
 <!-- Per-turn breadcrumb: shown throughout Phase 1 (status='planning') -->
@@ -238,13 +233,13 @@ Inline mode: skip jsonl curation; Phase 2 reads artifacts/specs via `trellis-bef
      therefore must cover every required step from implementation through
      commit, including Phase 3.3 spec update and Phase 3.4 commit. -->
 
-Sub-agent dispatch protocol applies to all platforms and all sub-agents, including native Codex `SubagentStart` context injection with child-side pull fallback, class-2 Gemini/Qoder/Copilot/Reasonix/Trae/Grok/Kimi Code, hook-backed ZCode/Snow/Antigravity, and `trellis-research`: every dispatch prompt starts with `Active task: <task path from task.py current>` before role-specific instructions. On Grok Build, use `spawn_subagent` with `subagent_type` set to the Trellis agent name (e.g. `trellis-implement`). On Kimi Code, dispatch the built-in `coder` / `explore` sub-agent with the matching `.kimi-code/skills/trellis-<role>/SKILL.md` instructions.
+Sub-agent dispatch protocol applies to all platforms and all sub-agents (incl. native Codex `SubagentStart` with child-side pull fallback): start every prompt with `Active task: <path>` (Grok: `spawn_subagent`; Kimi Code: `coder`/`explore`).
 
 [workflow-state:in_progress]
 Tools: `trellis-implement`/`trellis-research` are Agent types only (not Skill). `trellis-update-spec` is a Skill. `trellis-check` is both; prefer Agent.
 Flow: `trellis-implement` -> `trellis-check` -> `trellis-update-spec` -> commit (Phase 3.4) -> `/trellis:finish-work`.
 Main-session default: dispatch implement/check sub-agents. Sub-agent self-exemption: if already running as `trellis-implement`, do NOT spawn another `trellis-implement` or `trellis-check`; if already running as `trellis-check`, do NOT spawn another `trellis-check` or `trellis-implement`. Dispatch is main session only.
-Dispatch prompt starts with `Active task: <task path from task.py current>`. Read context: jsonl entries -> `prd.md` -> `design.md if present` -> `implement.md if present`.
+Dispatch prompt starts with `Active task: <task path from task.py current>`. Read context: `prd.md` -> `design.md if present` -> `implement.md if present` -> jsonl entries.
 2.2: pass `Deep audit: skip (mid-iteration)` or `Pass: final` + `Deep audit: required`; handle `P0`/`P1` & `Spec-Update`/`Custom-Reference` candidates.
 [/workflow-state:in_progress]
 
@@ -265,8 +260,6 @@ Read context: `prd.md` -> `design.md if present` -> `implement.md if present`, p
 - 3.4 Commit changes `[required · once]`
 - 3.5 Wrap-up reminder
 
-> Note: step 3.1 was folded into 2.2 (last-iteration full-scope check) and 3.4 (commit preamble). Numbering kept stable to avoid breaking external references.
-
 <!-- Per-turn breadcrumb: shown while status='completed'.
      Currently DEAD in normal flow: cmd_archive writes status='completed' in
      the same call that moves the task dir to archive/, so the active-task
@@ -279,41 +272,21 @@ Read context: `prd.md` -> `design.md if present` -> `implement.md if present`, p
 Code committed. Run `/trellis:finish-work`; if dirty, return to Phase 3.4 first.
 [/workflow-state:completed]
 
-### Rules
-
-1. Identify which Phase you're in, then continue from the next step there
-2. Run steps in order inside each Phase; `[required]` steps can't be skipped
-3. Phases can roll back (e.g., Execute reveals a prd defect → return to Plan to fix, then re-enter Execute)
-4. Steps tagged `[once]` are skipped if the output already exists; don't re-run
-5. Artifact presence informs the next step; missing `design.md` / `implement.md` is valid for lightweight tasks and incomplete planning for complex tasks.
-
 ### Active Task Routing
-
-When a user request matches one of these intents inside an active task, route first, then load the detailed phase step if needed.
 
 [Claude Code, Cursor, OpenCode, codex-sub-agent, Kiro, Gemini, Qoder, CodeBuddy, Copilot, Droid, Pi, Oh My Pi, ZCode, Snow, Reasonix, Trae, Grok, Kimi Code, Antigravity]
 
-- Planning or unclear requirements -> `trellis-brainstorm`.
-- `in_progress` implementation/check -> dispatch `trellis-implement` / `trellis-check`.
-- Repeated debugging -> `trellis-break-loop`; spec updates -> `trellis-update-spec`.
+Plan → `trellis-brainstorm` · Exec/check → dispatch `trellis-implement` / `trellis-check` · Debug → `trellis-break-loop` · Spec → `trellis-update-spec` · `>12` files → `trellis-decompose`.
 
 [/Claude Code, Cursor, OpenCode, codex-sub-agent, Kiro, Gemini, Qoder, CodeBuddy, Copilot, Droid, Pi, Oh My Pi, ZCode, Snow, Reasonix, Trae, Grok, Kimi Code, Antigravity]
 
 [codex-inline, Kilo, Devin, DeepSeek Harness]
 
-- Planning or unclear requirements -> `trellis-brainstorm`.
-- Before editing -> `trellis-before-dev`; after editing -> `trellis-check`.
-- Repeated debugging -> `trellis-break-loop`; spec updates -> `trellis-update-spec`.
+Plan → `trellis-brainstorm` · Edit → `trellis-before-dev`/`trellis-check` · Debug → `trellis-break-loop` · Spec → `trellis-update-spec` · `>12` files → `trellis-decompose`.
 
 [/codex-inline, Kilo, Devin, DeepSeek Harness]
 
-- Bundled large-scope decomposition (`>12` files or `>=3` modules) → `trellis-decompose`; phase skills (`trellis-brainstorm`, `trellis-check`) and step `1.3` soft-route optional installed scenario skills.
-
-### Guardrails
-
-- Task creation approval is not implementation approval; implementation waits for `task.py start` after artifact review.
-- PRD-only is valid for lightweight tasks; complex tasks need `design.md` + `implement.md`.
-- Planning must be persisted to task artifacts; checks must run before reporting completion.
+No code before `task.py start` + review; complex tasks need `design.md` + `implement.md`; checks required before completion.
 
 <!-- Workflow-owned continuation contract: extracted on demand by
      `get_context.py --mode continuation` for `/trellis:continue` and

@@ -757,6 +757,18 @@ def should_defer_global_hook(
 ) -> bool:
     """Return True when a global Antigravity hook should defer to the workspace hook."""
     argv0 = script_path if script_path is not None else sys.argv[0]
+    if code_root is None or not argv0:
+        return False
+    raw_argv = Path(os.path.expanduser(str(argv0)))
+    argv_candidates = [raw_argv]
+    try:
+        resolved_argv = raw_argv.resolve()
+        if resolved_argv != raw_argv:
+            argv_candidates.append(resolved_argv)
+    except OSError:
+        argv_candidates = [raw_argv]  # Unresolvable argv0; lexical check still runs.
+    if not any(has_gemini_config_parts(c.parts) for c in argv_candidates):
+        return False
     ensure_scripts_on_path(trellis_root, argv0)
     try:
         from common.antigravity import should_defer_global_antigravity_hook  # type: ignore[import-not-found]

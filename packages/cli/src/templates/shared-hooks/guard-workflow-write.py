@@ -27,10 +27,92 @@ and Antigravity (`write_file|edit_file`) before changes hit disk:
 """
 from __future__ import annotations
 
-import json
 import os
-import re
 import sys
+
+if __name__ == "__main__" and os.name != "nt":
+    if (
+        os.environ.get("TRELLIS_HOOKS") == "0"
+        or os.environ.get("TRELLIS_DISABLE_HOOKS") == "1"
+    ):
+        _argv0_off = sys.argv[0]
+        _is_agy_off = (
+            ".agents" in _argv0_off
+            or ".agent" in _argv0_off
+            or ".gemini/config" in _argv0_off.replace("\\", "/")
+        )
+        if not _is_agy_off:
+            try:
+                _real_off = os.path.realpath(_argv0_off).replace("\\", "/")
+                _is_agy_off = (
+                    "/.agents/" in _real_off
+                    or "/.agent/" in _real_off
+                    or "/.gemini/config/" in _real_off
+                )
+            except OSError:
+                _is_agy_off = False  # Unresolvable argv0; rely on lexical path check.
+        if _is_agy_off:
+            sys.stdout.write('{"decision": "ask"}\n')
+        sys.exit(0)
+    try:
+        _pre_fd = sys.stdin.fileno()
+    except (AttributeError, OSError, ValueError):
+        _pre_fd = -1
+    if _pre_fd >= 0:
+        import select as _select
+
+        try:
+            _pre_ready, _, _ = _select.select([_pre_fd], [], [], 0.2)
+        except (OSError, ValueError):
+            _pre_ready = [_pre_fd]
+        if not _pre_ready:
+            _pre_raw = ""
+        else:
+            _pre_buf = getattr(sys.stdin, "buffer", None)
+            try:
+                _pre_raw = (
+                    _pre_buf.read().decode("utf-8", "replace")
+                    if _pre_buf is not None
+                    else sys.stdin.read()
+                )
+            except Exception:
+                _pre_raw = ""
+        try:
+            _pre_cwd = os.getcwd()
+        except OSError:
+            _pre_cwd = ""  # Cwd unavailable; inspect stdin payload only.
+        if ".trellis" not in _pre_raw and ".trellis" not in _pre_cwd:
+            _argv0 = sys.argv[0].replace("\\", "/")
+            _is_agy = (
+                "/.agents/" in _argv0
+                or _argv0.startswith(".agents/")
+                or "/.agent/" in _argv0
+                or _argv0.startswith(".agent/")
+                or "/.gemini/config/" in _argv0
+                or '"workspacePaths"' in _pre_raw
+                or '"toolCall"' in _pre_raw
+                or '"artifactDirectoryPath"' in _pre_raw
+                or '"PreInvocation"' in _pre_raw
+            )
+            if not _is_agy:
+                try:
+                    _real_argv0 = os.path.realpath(sys.argv[0]).replace("\\", "/")
+                    _is_agy = (
+                        "/.agents/" in _real_argv0
+                        or "/.agent/" in _real_argv0
+                        or "/.gemini/config/" in _real_argv0
+                    )
+                except OSError:
+                    _is_agy = False  # Unresolvable argv0; rely on lexical/payload check.
+            if _is_agy:
+                sys.stdout.write('{"decision": "ask"}\n')
+            sys.exit(0)
+        import io as _io
+
+        sys.stdin = _io.StringIO(_pre_raw)
+
+import json
+import re
 from pathlib import Path
 from typing import Any
 
