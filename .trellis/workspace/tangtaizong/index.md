@@ -8,7 +8,7 @@
 
 <!-- @@@auto:current-status -->
 - **Active File**: `journal-1.md`
-- **Total Sessions**: 6
+- **Total Sessions**: 7
 - **Last Active**: 2026-12-31
 <!-- @@@/auto:current-status -->
 
@@ -19,7 +19,7 @@
 <!-- @@@auto:active-documents -->
 | File | Lines | Status |
 |------|-------|--------|
-| `journal-1.md` | ~217 | Active |
+| `journal-1.md` | ~255 | Active |
 <!-- @@@/auto:active-documents -->
 
 ---
@@ -29,6 +29,7 @@
 <!-- @@@auto:session-history -->
 | # | Date | Title | Commits | Branch |
 |---|------|-------|---------|--------|
+| 7 | 2026-12-31 | State Machine Elevation Campaign 4: Unified Task Lifecycle, Session Binding, Workflow & CLI Transactions | `c961ed00` | `feat/personal-agy-pi-cursor` |
 | 6 | 2026-12-31 | State Machine Elevation Campaign 3: Channel Worker Lifecycle, Supervisor Integrity & Atomic Locks | `4bf58c85` | `feat/personal-agy-pi-cursor` |
 | 5 | 2026-12-31 | State Machine Elevation — Campaign 2: HUD Presentation, Pointer Gestures & Multi-Store Pipelines | - | `feat/personal-agy-pi-cursor` |
 | 4 | 2026-12-31 | Campaign 4: Workflow, Spec & Hook Burden Reduction | `0a3b6cb3` | `feat/personal-agy-pi-cursor` |

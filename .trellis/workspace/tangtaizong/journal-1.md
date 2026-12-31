@@ -215,3 +215,41 @@ Completed Campaign 3 across Trellis (4bf58c85) and trellis-hud (46c40e4): consol
 ### Status
 
 [OK] **Completed**
+
+
+## Session 7: State Machine Elevation Campaign 4: Unified Task Lifecycle, Session Binding, Workflow & CLI Transactions
+<!-- trellis-session: v=2 fp=312a70b127bd9968 -->
+
+**Date**: 2026-12-31
+**Task**: State Machine Elevation Campaign 4: Unified Task Lifecycle, Session Binding, Workflow & CLI Transactions
+**Package**: cli
+**Branch**: `feat/personal-agy-pi-cursor`
+
+### Summary
+
+Completed Campaign 4 across Trellis (c961ed00) and trellis-hud (c1692b2): added task-lifecycle-v1.json, removed pythonOnlySkipProgress from task-hierarchy-v1.json, added workflow-selection-v1.json capabilityCases, unified children_progress and cmd_start/cmd_create --force/cmd_archive/DAG rollback invariants, hardened consume-on-match shell tickets (with chained subcommand pop) and stale session GC, fixed update.ts hash-before-version + loadHashesChecked + userDeleted preservation across all manifest writers, fixed init.ts isAbortedInit and ablation conflict recovery, scoped mem SQLite stores and file-writer recorder stack, aligned Swift WorkflowParser/ProjectScanner/SpecAndGitAnalyzer, passed trellis-check Headless Deep Stack Audit (3 fixes), updated 4 specs (0 hard/drift/soft), and archived 12-31-sm-04-task-workflow-cli-contracts.
+
+### Main Changes
+
+- Trellis (c961ed00): added contracts/golden/task-lifecycle-v1.json, updated task-hierarchy-v1.json and workflow-selection-v1.json; added core task status predicates and atomic writeTaskRecord; replaced mem SQLite global slot with MemPreparedStoreScope + LIFO refcount fallback + readMemContext(includeChildren: true) scope reuse; added loadHashesChecked/userDeleted preservation across template-hash.ts, update.ts, manifest-prune.ts, update-legacy-skills.ts, migrations-runner.ts, ablate.ts, with hash-before-version ordering and ms+suffix backup dirs; fixed init.ts isAbortedInit and withWriteMode, ablation-store.ts ALLOWED_ABLATION_TRANSITIONS + conflict recovery, file-writer.ts recorderStack; hardened Python task/session/ticket/health/add_session/hooks and OpenCode code_root fallback; synced all 14 dogfood mirrors; updated 4 backend specs.
+- trellis-hud (c1692b2): mirrored 3 golden contracts byte-for-byte; added WorkflowFrontmatterCapabilities and frontmatter parsing parity, unclosed block warnings, UTF-8 safe 512 KiB truncation; required isTaskBranchClean == true for record.commit promotion; unified umbrella check via TaskHierarchy.isUmbrellaParent; aligned SpecAndGitAnalyzer missing-worktree non-fallback and submodule rejection.
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `c961ed00` | feat(core,cli,hooks): unify task lifecycle contracts, harden session tickets, and fix CLI transactions |
+
+### Testing
+
+- [OK] Trellis pre-commit: core 27/27 files (452 passed | 1 skipped), cli 107/107 files (2258/2258 passed); pytest packages/cli/test/property/python 6/6 passed; spec-check --drift 74 files | 7807 lines | 446.2 KB (0 hard/0 drift/0 soft); workflow-check --all OK.
+- [OK] trellis-hud: ./scripts/build-and-test.sh, ./scripts/bundle-app.sh, and codesign --verify --deep --strict build/TrellisHUD.app passed; diff -rq golden parity clean.
+- [OK] trellis-check Headless Deep Stack Audit: 78 files (73 reviewed + 5 test-verified); fixed P1 userDeleted/corrupt manifest gaps, P2 status normalization, P3 BaseException temp cleanup.
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- All 4/4 child campaigns under 12-31-state-machine-elevation are archived; decide whether to archive the parent umbrella task and reinstall /Applications/TrellisHUD.app.
