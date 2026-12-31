@@ -156,6 +156,89 @@ interface WorkflowSelectionGolden {
   }[];
 }
 
+interface SessionLifecycleGolden {
+  description: string;
+  staleGraceCases: {
+    id: string;
+    activeTimeoutSeconds: number;
+    registeredTimeoutSeconds: number;
+    initialEvent: {
+      sessionId: string;
+      agentKind: string;
+      project: string;
+      eventName: string;
+      timestamp: number;
+    };
+    checks?: {
+      now: number;
+      expectedRetained: boolean;
+      expectedStatus: string | null;
+      expectedStaleSince: number | null;
+    }[];
+    staleAt?: number;
+    recoveryEvent?: {
+      sessionId: string;
+      agentKind: string;
+      project: string;
+      eventName: string;
+      timestamp: number;
+    };
+    expectedStatus?: string;
+    expectedStaleSince?: number | null;
+  }[];
+  sameSecondOrderingCases: {
+    id: string;
+    firstEvent: { eventName: string; isError: boolean; timestamp: number };
+    secondEvent: { eventName: string; isError: boolean; timestamp: number };
+    expectedSecondAccepted: boolean;
+    expectedStatus: string;
+    expectedEventName: string;
+  }[];
+  statusDerivationCases: {
+    id: string;
+    eventName: string;
+    isError: boolean;
+    expectedStatus: string;
+    expectedOutcome: string;
+  }[];
+  taskIdUpdateCases: {
+    id: string;
+    initialTaskId: string;
+    nextTaskId: string | null;
+    expectedTaskId: string | null;
+  }[];
+  focusCases: {
+    holdClock: {
+      currentAcquiredAt: number;
+      currentLastChangedAt: number;
+      holdCheckNow: number;
+      releaseCheckNow: number;
+      expectedHold: boolean;
+      expectedRelease: boolean;
+    };
+    equalScoreAntiPingPong: {
+      currentDir: string;
+      challengerDir: string;
+      expectedFocusedDir: string;
+    };
+    urgentSessionNoSplitBrain: {
+      projectA: string;
+      projectB: string;
+      sessionBId: string;
+      expectedStatus: string;
+      expectedFocusedTaskKey: string | null;
+      expectedFocusedProjectPath: string;
+      expectedFocusedSessionId: string;
+    };
+    taskStatusPriority: {
+      id: string;
+      recordStatus: string;
+      sessionStatus: string | null;
+      expectedStatus: string;
+    }[];
+  };
+}
+
 describe.skipIf(!PYTHON)("cross-repo golden contracts (Trellis side)", () => {
   it("task-hierarchy-v1.json matches Python tasks.py & task.py list", () => {
     const fixture = loadGolden<TaskHierarchyGolden>("task-hierarchy-v1.json");
@@ -524,5 +607,77 @@ print(json.dumps(res))
     fixture.utf8TruncationCases.forEach((uc, idx) => {
       expect(actual.utf8[idx]?.hex, uc.id).toBe(uc.expectedHex);
     });
+  });
+});
+
+describe("cross-repo golden contracts (schema-only)", () => {
+  it("session-lifecycle-v1.json conforms to cross-repo session & focus contract schema", () => {
+    const fixture = loadGolden<SessionLifecycleGolden>(
+      "session-lifecycle-v1.json",
+    );
+    expect(fixture.staleGraceCases.length).toBeGreaterThanOrEqual(2);
+    expect(fixture.sameSecondOrderingCases.length).toBeGreaterThanOrEqual(6);
+    expect(fixture.statusDerivationCases.length).toBeGreaterThanOrEqual(6);
+    expect(fixture.taskIdUpdateCases.length).toBeGreaterThanOrEqual(3);
+
+    const validStatuses = new Set([
+      "working",
+      "waiting_permission",
+      "waiting_question",
+      "done",
+      "failed",
+      "stale",
+      "idle",
+    ]);
+    const validOutcomes = new Set([
+      "running",
+      "succeeded",
+      "failed",
+      "waiting",
+      "info",
+    ]);
+
+    for (const sc of fixture.staleGraceCases) {
+      expect(sc.activeTimeoutSeconds).toBeGreaterThan(0);
+      expect(sc.registeredTimeoutSeconds).toBeGreaterThan(0);
+      if (sc.checks) {
+        for (const chk of sc.checks) {
+          if (chk.expectedStatus !== null) {
+            expect(validStatuses.has(chk.expectedStatus), sc.id).toBe(true);
+          }
+          if (!chk.expectedRetained) {
+            expect(chk.expectedStatus, sc.id).toBeNull();
+          }
+        }
+      } else if (sc.expectedStatus !== undefined) {
+        expect(validStatuses.has(sc.expectedStatus), sc.id).toBe(true);
+      }
+    }
+
+    for (const oc of fixture.sameSecondOrderingCases) {
+      expect(oc.firstEvent.timestamp).toBe(oc.secondEvent.timestamp);
+      expect(validStatuses.has(oc.expectedStatus), oc.id).toBe(true);
+    }
+
+    for (const dc of fixture.statusDerivationCases) {
+      expect(validStatuses.has(dc.expectedStatus), dc.id).toBe(true);
+      expect(validOutcomes.has(dc.expectedOutcome), dc.id).toBe(true);
+    }
+
+    // Focus invariants: no split-brain urgent session, hold clock precedes release, strict anti-ping-pong.
+    const fc = fixture.focusCases;
+    expect(fc.holdClock.holdCheckNow).toBeLessThan(fc.holdClock.releaseCheckNow);
+    expect(fc.holdClock.expectedHold).toBe(true);
+    expect(fc.holdClock.expectedRelease).toBe(false);
+    expect(fc.equalScoreAntiPingPong.expectedFocusedDir).toBe(
+      fc.equalScoreAntiPingPong.currentDir,
+    );
+    expect(fc.urgentSessionNoSplitBrain.expectedFocusedTaskKey).toBeNull();
+    expect(
+      validStatuses.has(fc.urgentSessionNoSplitBrain.expectedStatus),
+    ).toBe(true);
+    for (const tp of fc.taskStatusPriority) {
+      expect(validStatuses.has(tp.expectedStatus), tp.id).toBe(true);
+    }
   });
 });

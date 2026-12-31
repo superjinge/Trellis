@@ -1,0 +1,195 @@
+{
+  "schemaVersion": 1,
+  "description": "Cross-repo contract locking live session lifecycle, stale grace window, same-second event precedence, status derivation, and split-brain-free focus rules.",
+  "staleGraceCases": [
+    {
+      "id": "stale-grace-window-and-expiry",
+      "activeTimeoutSeconds": 300,
+      "registeredTimeoutSeconds": 90,
+      "initialEvent": {
+        "sessionId": "s-stale",
+        "agentKind": "claude",
+        "project": "/tmp/golden-session",
+        "eventName": "PreToolUse",
+        "timestamp": 1000
+      },
+      "checks": [
+        {
+          "now": 1300,
+          "expectedRetained": true,
+          "expectedStatus": "working",
+          "expectedStaleSince": null
+        },
+        {
+          "now": 1301,
+          "expectedRetained": true,
+          "expectedStatus": "stale",
+          "expectedStaleSince": 1301
+        },
+        {
+          "now": 1391,
+          "expectedRetained": true,
+          "expectedStatus": "stale",
+          "expectedStaleSince": 1301
+        },
+        {
+          "now": 1392,
+          "expectedRetained": false,
+          "expectedStatus": null,
+          "expectedStaleSince": null
+        }
+      ]
+    },
+    {
+      "id": "new-event-clears-stale-since",
+      "activeTimeoutSeconds": 300,
+      "registeredTimeoutSeconds": 90,
+      "initialEvent": {
+        "sessionId": "s-recover",
+        "agentKind": "codex",
+        "project": "/tmp/golden-session",
+        "eventName": "PreToolUse",
+        "timestamp": 1000
+      },
+      "staleAt": 1305,
+      "recoveryEvent": {
+        "sessionId": "s-recover",
+        "agentKind": "codex",
+        "project": "/tmp/golden-session",
+        "eventName": "PostToolUse",
+        "timestamp": 1350
+      },
+      "expectedStatus": "working",
+      "expectedStaleSince": null
+    }
+  ],
+  "sameSecondOrderingCases": [
+    {
+      "id": "stop-blocks-late-pretooluse",
+      "firstEvent": { "eventName": "Stop", "isError": false, "timestamp": 1000 },
+      "secondEvent": { "eventName": "PreToolUse", "isError": false, "timestamp": 1000 },
+      "expectedSecondAccepted": false,
+      "expectedStatus": "done",
+      "expectedEventName": "Stop"
+    },
+    {
+      "id": "stop-blocks-late-posttooluse",
+      "firstEvent": { "eventName": "Stop", "isError": false, "timestamp": 1000 },
+      "secondEvent": { "eventName": "PostToolUse", "isError": false, "timestamp": 1000 },
+      "expectedSecondAccepted": false,
+      "expectedStatus": "done",
+      "expectedEventName": "Stop"
+    },
+    {
+      "id": "stop-error-blocks-late-pretooluse",
+      "firstEvent": { "eventName": "Stop", "isError": true, "timestamp": 1000 },
+      "secondEvent": { "eventName": "PreToolUse", "isError": false, "timestamp": 1000 },
+      "expectedSecondAccepted": false,
+      "expectedStatus": "failed",
+      "expectedEventName": "Stop"
+    },
+    {
+      "id": "stop-allows-user-prompt-submit",
+      "firstEvent": { "eventName": "Stop", "isError": false, "timestamp": 1000 },
+      "secondEvent": { "eventName": "UserPromptSubmit", "isError": false, "timestamp": 1000 },
+      "expectedSecondAccepted": true,
+      "expectedStatus": "working",
+      "expectedEventName": "UserPromptSubmit"
+    },
+    {
+      "id": "stop-allows-before-agent",
+      "firstEvent": { "eventName": "Stop", "isError": false, "timestamp": 1000 },
+      "secondEvent": { "eventName": "before_agent", "isError": false, "timestamp": 1000 },
+      "expectedSecondAccepted": true,
+      "expectedStatus": "working",
+      "expectedEventName": "before_agent"
+    },
+    {
+      "id": "stop-allows-pre-invocation",
+      "firstEvent": { "eventName": "Stop", "isError": false, "timestamp": 1000 },
+      "secondEvent": { "eventName": "PreInvocation", "isError": false, "timestamp": 1000 },
+      "expectedSecondAccepted": true,
+      "expectedStatus": "working",
+      "expectedEventName": "PreInvocation"
+    }
+  ],
+  "statusDerivationCases": [
+    {
+      "id": "permission-completed-is-done",
+      "eventName": "permission_completed",
+      "isError": false,
+      "expectedStatus": "done",
+      "expectedOutcome": "succeeded"
+    },
+    {
+      "id": "permission-completed-with-error-is-failed",
+      "eventName": "permission_completed",
+      "isError": true,
+      "expectedStatus": "failed",
+      "expectedOutcome": "failed"
+    },
+    {
+      "id": "permission-request-waits",
+      "eventName": "permission_request",
+      "isError": false,
+      "expectedStatus": "waiting_permission",
+      "expectedOutcome": "waiting"
+    },
+    {
+      "id": "askuser-question-waits",
+      "eventName": "askuser_question",
+      "isError": false,
+      "expectedStatus": "waiting_question",
+      "expectedOutcome": "waiting"
+    },
+    {
+      "id": "posttooluse-error-keeps-working-with-failed-outcome",
+      "eventName": "PostToolUse",
+      "isError": true,
+      "expectedStatus": "working",
+      "expectedOutcome": "failed"
+    },
+    {
+      "id": "stop-error-is-failed",
+      "eventName": "Stop",
+      "isError": true,
+      "expectedStatus": "failed",
+      "expectedOutcome": "failed"
+    }
+  ],
+  "taskIdUpdateCases": [
+    { "id": "nil-preserves-task-id", "initialTaskId": "12-01-a", "nextTaskId": null, "expectedTaskId": "12-01-a" },
+    { "id": "empty-clears-task-id", "initialTaskId": "12-01-a", "nextTaskId": "", "expectedTaskId": null },
+    { "id": "value-replaces-task-id", "initialTaskId": "12-01-a", "nextTaskId": "12-02-b", "expectedTaskId": "12-02-b" }
+  ],
+  "focusCases": {
+    "holdClock": {
+      "currentAcquiredAt": 100,
+      "currentLastChangedAt": 107,
+      "holdCheckNow": 107,
+      "releaseCheckNow": 108,
+      "expectedHold": true,
+      "expectedRelease": false
+    },
+    "equalScoreAntiPingPong": {
+      "currentDir": "12-01-a",
+      "challengerDir": "12-02-b",
+      "expectedFocusedDir": "12-01-a"
+    },
+    "urgentSessionNoSplitBrain": {
+      "projectA": "/tmp/golden-focus-a",
+      "projectB": "/tmp/golden-focus-b",
+      "sessionBId": "s-urgent-b",
+      "expectedStatus": "waiting_permission",
+      "expectedFocusedTaskKey": null,
+      "expectedFocusedProjectPath": "/tmp/golden-focus-b",
+      "expectedFocusedSessionId": "s-urgent-b"
+    },
+    "taskStatusPriority": [
+      { "id": "live-working-overrides-done-task", "recordStatus": "completed", "sessionStatus": "working", "expectedStatus": "working" },
+      { "id": "live-permission-overrides-done-task", "recordStatus": "completed", "sessionStatus": "waiting_permission", "expectedStatus": "waiting_permission" },
+      { "id": "completed-without-live-session-is-done", "recordStatus": "completed", "sessionStatus": "idle", "expectedStatus": "done" },
+      { "id": "uppercase-failed-record-status", "recordStatus": "FAILED", "sessionStatus": null, "expectedStatus": "failed" }
+    ]
+  }
+}
