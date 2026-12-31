@@ -3,7 +3,7 @@
   "name": "sm-03-channel-workers-locks",
   "title": "Campaign 3: Channel Worker Lifecycle, Supervisor Integrity & Atomic Locks",
   "description": "Consolidate atomic advisory locks, fix multi-turn Turn-2 zombie and terminal-state bugs in Trellis channel supervisor/reducer and trellis-hud ChannelReader with channel-worker-v1 golden contract.",
-  "status": "planning",
+  "status": "completed",
   "dev_type": null,
   "scope": null,
   "package": "cli",
@@ -11,8 +11,8 @@
   "creator": "tangtaizong",
   "assignee": "tangtaizong",
   "createdAt": "2026-12-31",
-  "completedAt": null,
-  "branch": null,
+  "completedAt": "2026-12-31",
+  "branch": "feat/personal-agy-pi-cursor",
   "base_branch": "main",
   "worktree_path": null,
   "commit": null,
@@ -22,5 +22,6 @@
   "parent": "12-31-state-machine-elevation",
   "relatedFiles": [],
   "notes": "",
-  "meta": {}
+  "meta": {},
+  "start_commit": "9b8a29e8f839292718c1f8e83f1b4ec3746e6274"
 }
