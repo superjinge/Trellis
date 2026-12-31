@@ -1,0 +1,6 @@
+{"file": ".trellis/spec/cli/backend/index.md", "reason": "CLI backend quality checklist"}
+{"file": ".trellis/spec/cli/backend/error-handling.md", "reason": "Verify CLI error and exit-code parity"}
+{"file": ".trellis/spec/cli/backend/quality-guidelines.md", "reason": "Verify code quality and modularity"}
+{"file": ".trellis/spec/cli/unit-test/conventions.md", "reason": "Verify test conventions and isolation"}
+{"file": ".trellis/spec/cli/unit-test/integration-patterns.md", "reason": "Verify CLI command integration test patterns"}
+{"file": "~/.gemini/config/skills/code-review-expert/SKILL.md", "reason": "Headless Deep Stack Audit gate"}

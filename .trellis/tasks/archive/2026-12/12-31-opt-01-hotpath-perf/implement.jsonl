@@ -1,0 +1,8 @@
+{"file": ".trellis/spec/cli/backend/index.md", "reason": "CLI backend architecture and guidelines index"}
+{"file": ".trellis/spec/cli/backend/directory-structure.md", "reason": "CLI file layout and module boundaries"}
+{"file": ".trellis/spec/cli/backend/error-handling.md", "reason": "CLI error handling and exit-code conventions"}
+{"file": ".trellis/spec/cli/backend/quality-guidelines.md", "reason": "CLI quality rules and anti-patterns"}
+{"file": ".trellis/spec/cli/backend/quality-guidelines/cli-design-patterns.md", "reason": "CLI command design patterns"}
+{"file": ".trellis/spec/cli/unit-test/conventions.md", "reason": "Vitest naming, isolation, and assertion conventions"}
+{"file": ".trellis/spec/guides/code-reuse-thinking-guide.md", "reason": "Reuse and minimal-surface design principles"}
+{"file": "~/.gemini/config/skills/codebase-design/SKILL.md", "reason": "Deep module and seam vocabulary required before refactoring"}
