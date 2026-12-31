@@ -27,6 +27,7 @@ The set is discovered at runtime by listing directories under `templates/common/
 | `trellis-spec-bootstrap` | Platform-neutral workflow for creating or refreshing `.trellis/spec/` from the real codebase (with optional GitNexus / ABCoder integration). |
 | `trellis-channel` | Capability skill teaching an AI when to reach for `trellis channel` for multi-agent collaboration, forum/thread persistent boards, and dispatcher-wait patterns. |
 | `trellis-decompose` | Breaks down large multi-module epics or refactors into parent/child Trellis task DAGs with vertical tracer-bullet slices, Expand-Contract batches, and character-exact cross-task interface contracts. |
+| `trellis-elevate` | Runs read-only raw-material codebase audits (implicit state machines & UX/DX/AX, 100x bottlenecks, Via Negativa simplification, implicit invariants/property tests) with external verification oracles, handing surviving high-conviction campaigns off to `trellis-decompose`. |
 
 The list is discovered at runtime, so adding a new directory under `bundled-skills/` is the only step required to register a new skill (see "Adding a New Bundled Skill" below).
 

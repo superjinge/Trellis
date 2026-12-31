@@ -43,8 +43,8 @@ The supervising main session owns commits, spec updates, and task lifecycle comm
 
 1. **Inspect diffs**: run `git diff --name-only`, `git diff`, and `git diff --staged`; if task metadata or artifacts (`task.json`, `prd.md`, `design.md`, `implement.md`) reference linked worktrees or external repos, inspect `git -C <target-worktree-or-repo> diff --name-only` and `git -C <target-worktree-or-repo> diff`.
 2. **Dual-Axis Review**:
-   - **Axis 1 (PRD, Spec & Scope Fidelity)**: AC and `design.md` / `implement.md` fidelity, `.trellis/spec/` compliance (naming, structure, mirrored platform/registry paths), cross-layer data/error flow, test coverage for new/fixed behavior, and scope discipline.
-   - **Axis 2 (Module Depth & Anti-Patchwork Quality)**: (1) misplaced caller workaround vs owning module; (2) shallow pass-throughs failing the Deletion Test / God-class bloat; (3) interface pollution (boolean flags, `>= 4` loose params, leaked storage/ORM shapes); (4) reuse failure / copy-paste variants; (5) loop I/O (N+1), pre-commit async side effects, empty catches / swallowed error stack traces; (6) executable blast-radius verification on shared contracts via targeted tests or runnable scripts rather than prose assumptions.
+   - **Axis 1 (PRD, Spec & Scope Fidelity)**: AC and `design.md` / `implement.md` fidelity (including auditing any `Unspecified Taste Decisions` reported by implementation against those artifacts and `.trellis/spec/`), `.trellis/spec/` compliance (naming, structure, mirrored platform/registry paths), cross-layer data/error flow, test coverage for new/fixed behavior, and scope discipline.
+   - **Axis 2 (Module Depth & Anti-Patchwork Quality)**: (1) misplaced caller workaround vs owning module; (2) shallow pass-throughs failing the Deletion Test / God-class bloat; (3) interface & state pollution (boolean flags, **implicit state machines** via coupled boolean flags or scattered lifecycle status mutations across callers, `>= 4` loose params, leaked storage/ORM shapes); (4) reuse failure / copy-paste variants; (5) loop I/O (N+1), pre-commit async side effects, empty catches / swallowed error stack traces; (6) executable blast-radius verification on shared contracts via targeted tests or runnable scripts rather than prose assumptions.
 3. **Optional Deep Stack Audit**:
    - **Skip only when**: the dispatch prompt explicitly states `Deep audit: skip`, OR all of the following hold (`<= 3` changed files in diff AND no SQL/DB, security, concurrency/async, or public-contract changes AND no `Pass: final`, `Deep audit: required`, or `[finish]` flag in the dispatch prompt).
    - **Trigger whenever**: `> 3` changed files in diff, OR changes touch SQL/DB, security, concurrency/async, or public contracts, OR the dispatch prompt carries `Pass: final`, `Deep audit: required`, or `[finish]`.
@@ -54,6 +54,8 @@ The supervising main session owns commits, spec updates, and task lifecycle comm
    - **Mechanical & local (`P2` / `P3`)** — lint/formatting nits, missing types, wrong imports, local dead branches, missing local assertions, clear local bugs within the agreed design: fix in place and record under `Issues Found and Fixed`.
    - **Design, module-ownership, public-interface, or out-of-scope judgment calls (`P0` / `P1` or cross-scope)** — do NOT rewrite silently; report `file:line` evidence, severity (`P0`–`P3`), and minimal safe recommendation under `Issues Not Fixed` for the main session/user to decide.
 5. **Verify**: run lint, typecheck, and targeted tests on the changed scope until green after self-fixes.
+
+**High-Conviction Sign-Off (`Pass: final` / `Deep audit: required` / `[finish]` only; skip on `mid-iteration`)**: ask verbatim `do you have high conviction in your recommendations? would you be willing to risk your life for these decisions?` — do not rubber-stamp unverified assumptions; verify with an executable command/test now or record under `Issues Not Fixed` / `Unverified / Mocked Surfaces`.
 
 ## Report Format
 
@@ -84,6 +86,7 @@ The supervising main session owns commits, spec updates, and task lifecycle comm
 - TypeCheck: <pass|fail|skipped + reason>
 - Lint: <pass|fail|skipped + reason>
 - Targeted Tests: <pass|fail|skipped + reason>
+- Unverified / Mocked Surfaces: <one-line disclosure or "None">
 
 ### Summary
 Checked <N> files; fixed <Y> mechanical issues; <Z> findings deferred to main session.

@@ -51,7 +51,7 @@ Prefer structural guarantees over prose rules. Walk these 4 tiers in order:
 
 1. **Module / Interface Design**: Fix the owning **Module**, narrow or deepen the **Interface**, and make the invalid state unrepresentable.
 2. **Types / Lint / Script**: Enforce the invariant deterministically via type system, linter rule, or check script (`workflow-check` / `spec-check`).
-3. **Seam Regression Test**: Lock the fix at the **Interface** (`The interface is the test surface`) so CI catches regressions automatically.
+3. **Seam Regression & Property/Invariant Test**: Lock the fix at the **Interface** (`The interface is the test surface`) so CI catches regressions automatically. For parser, state-machine, lock, serialization, or lifecycle bugs, extract the broken **implicit invariant**, hunt counterexamples, and prefer a **property-based or exhaustive state-transition test** over a single-point regression example.
 4. **`trellis-update-spec` LAST**: Update `.trellis/spec/` **only** for durable cross-task traps that Tiers 1–3 cannot eliminate on their own.
 
 ### 4. Systematic Expansion (Sibling Sweep)

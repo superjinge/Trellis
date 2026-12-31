@@ -38,7 +38,7 @@ In dsh:
   `trellis-brainstorm`, `trellis-check`, `trellis-break-loop`,
   `trellis-update-spec`) plus the bundled `trellis-meta` /
   `trellis-spec-bootstrap` / `trellis-session-insight` / `trellis-channel` /
-  `trellis-decompose` skills. Byte-identical
+  `trellis-decompose` / `trellis-elevate` skills. Byte-identical
   to Codex / Gemini CLI / Pi / Kimi writes into the same shared root.
 - `.dsh/skills/` — dsh-private entry skills (`trellis-start` /
   `trellis-continue` / `trellis-finish-work`).

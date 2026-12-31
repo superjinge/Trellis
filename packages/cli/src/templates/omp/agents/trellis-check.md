@@ -61,7 +61,7 @@ git -C <target-worktree-or-repo> diff
 
 #### Axis 1 — PRD, Spec & Scope Fidelity
 
-- **Artifact fidelity**: satisfies acceptance criteria in `prd.md` and technical plan in `design.md` / `implement.md` (when present)
+- **Artifact fidelity**: satisfies acceptance criteria in `prd.md` and technical plan in `design.md` / `implement.md` (when present), and audits any `Unspecified Taste Decisions` reported by implementation against those artifacts and `.trellis/spec/`
 - **Spec compliance**: follows `.trellis/spec/` conventions, directory structure, naming, and mirrored platform/registry update paths
 - **Cross-layer flow**: data shapes and error propagation remain consistent end-to-end
 - **Test coverage**: new or fixed behavior is covered by focused tests
@@ -73,7 +73,7 @@ Check the diff for all 6 anti-patterns:
 
 1. **Misplaced caller workaround**: logic patched at a caller/adapter instead of the true owning module
 2. **Shallow pass-throughs / God-class bloat**: wrappers failing the Deletion Test (complexity vanishes if deleted) or bloated files/classes needing cohesive pure extraction
-3. **Interface pollution**: boolean mode flags, `>= 4` loose parameters, or leaked storage/ORM shapes across seams
+3. **Interface & state pollution**: boolean mode flags, **implicit state machines** (coupled boolean flags or scattered lifecycle status mutations across callers), `>= 4` loose parameters, or leaked storage/ORM shapes across seams
 4. **Reuse failure**: copy-paste branches or reimplemented repo helpers instead of a shared helper or table
 5. **Loop I/O & error/async hazards**: I/O inside loops (N+1), pre-commit async side effects, empty `catch` blocks, or swallowed error stack traces
 6. **Executable blast-radius check**: verify shared contracts and callers via targeted tests or runnable scripts rather than prose assumptions
@@ -104,6 +104,8 @@ Run `code-review-expert` **Headless / Trellis Mode** right after Step 2 unless e
 ### Step 4: Run Verification
 
 Run the project's lint, typecheck, and targeted tests after any local fixes; if a local fix breaks a check, resolve it and re-run until green.
+
+**High-Conviction Sign-Off (`Pass: final` / `Deep audit: required` / `[finish]` only; skip on `mid-iteration`)**: ask verbatim `do you have high conviction in your recommendations? would you be willing to risk your life for these decisions?` — do not rubber-stamp unverified assumptions; verify with an executable command/test now or record under `Issues Not Fixed` / `Unverified / Mocked Surfaces`.
 
 ## Report Format
 
@@ -141,6 +143,7 @@ Run the project's lint, typecheck, and targeted tests after any local fixes; if 
 - TypeCheck: <Passed | Failed>
 - Lint: <Passed | Failed>
 - Targeted Tests: <Passed | Failed | Skipped (reason)>
+- Unverified / Mocked Surfaces: <one-line disclosure or "None">
 
 ### Summary
 

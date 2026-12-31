@@ -46,6 +46,7 @@ The supervising main session owns commits and task lifecycle commands. Report wh
    - **Deletion Test**: if deleting a wrapper or helper makes complexity vanish instead of spreading across callers, inline it — do not add shallow pass-throughs.
    - **Two-Adapter Rule**: do not introduce speculative single-implementation interfaces or seams unless two real adapters vary across them.
    - Keep changes **surgical**: implement only what the PRD asks for, preserve unrelated code, clean up only orphans or unused imports you created, and surface uncertainty back to the channel rather than guessing.
+   - **Anti-Tweak-Spiral**: if 2–3 incremental local patches still leave edge-case cracks, stop layering tweaks and re-examine the owning module's structure/state model (or stop and report if out of scope).
 4. **Targeted fast verification**: run the project's lint, typecheck, and targeted tests on the changed scope.
 5. **Report**: report files touched, owning-module / key decisions, and verification results back to the channel.
 
@@ -65,6 +66,10 @@ The supervising main session owns commits and task lifecycle commands. Report wh
 - TypeCheck: <pass|fail|skipped + reason>
 - Targeted Tests: <pass|fail|skipped + reason>
 
-### Open Questions / Blockers
-- <if any, otherwise omit>
+### Unspecified Taste Decisions (omit if none)
+<!-- Omit the entire heading when artifacts left no genuine behavior/contract ambiguity; never list naming or formatting trivia. -->
+- `<file>:<line>` - Chosen: <decision> | Considered: <alternatives> | Why: <rationale>
+
+### Open Questions, Risks & Unverified Surfaces
+- <blockers, mocked paths, or surfaces not verified end-to-end — or "None">
 ```

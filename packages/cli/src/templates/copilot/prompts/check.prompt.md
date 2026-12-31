@@ -49,7 +49,7 @@ Run the project's lint, type-check, and test commands. Fix any failures before p
 
 ### Axis 1: PRD, Spec & Scope Fidelity
 
-- **AC & Design Fidelity**: Every requirement and acceptance criterion in `prd.md`, `design.md`, and `implement.md` is satisfied with no unrequested behavior changes.
+- **AC & Design Fidelity**: Every requirement and acceptance criterion in `prd.md`, `design.md`, and `implement.md` is satisfied with no unrequested behavior changes; also verify any `Unspecified Taste Decisions` reported during implementation against `prd.md`, `design.md`, and `.trellis/spec/`.
 - **Spec Compliance & Hygiene**: Follows `.trellis/spec/` rules; linter and type-checker pass; no debug logging, suppressed warnings, or type-safety bypasses.
 - **Test Coverage**: New **Module**/**Interface** → unit test at the **Interface** (`The interface is the test surface`); bug fix → regression test; changed behavior → existing tests updated.
 - **Spec Sync (Report Only)**: Did this task surface durable patterns, conventions, or cross-task traps for `.trellis/spec/`?
@@ -65,7 +65,7 @@ Run the project's lint, type-check, and test commands. Fix any failures before p
 
 1. **Owning-Module & Locality**: Does behavior live in the **Module** that owns the concept (**Locality**), or was a workaround bolted onto callers?
 2. **Depth, Deletion Test & Anti-God-Class**: Are there shallow pass-through wrappers failing the **Deletion Test** (complexity vanishes if deleted), or bloated God classes piling unrelated responsibilities behind one **Interface**?
-3. **Interface Pollution**: Does any **Interface** rely on mode-switching boolean flags, take `>= 4` loose parameters instead of a cohesive parameter object, or leak storage/ORM shapes?
+3. **Interface & State Pollution**: Does any **Interface** rely on mode-switching boolean flags, hide **implicit state machines** (coupled boolean flags or scattered lifecycle status mutations across callers instead of an explicit state machine in the owning **Module**), take `>= 4` loose parameters instead of a cohesive parameter object, or leak storage/ORM shapes?
 4. **Reuse Failure & Copy-Paste Variants**: Did the change duplicate conditional branches across variants instead of sharing one parameterized helper or mapping table?
 5. **Runtime & Error Discipline**: Are there loop I/O calls (`N+1` queries/requests), pre-commit async side effects, or empty `catch` blocks / swallowed error stack traces?
 6. **Executable Blast-Radius Verification**: When changing a shared contract or **Seam**, did you run a targeted test or verification script exercising affected callers rather than relying on prose assumptions?
@@ -93,3 +93,4 @@ Apply graded disposition strictly:
 
 - **Mechanical & local issues** (lint/type nit, wrong import, dead branch, failing local assertion, obvious local `P2`/`P3` fix within task scope) → fix directly in place, then re-run project checks.
 - **Judgment calls & cross-scope issues** (`P0`/`P1` **Module** ownership reassignment, **Interface**/**Seam** redesign, unapproved behavior changes, or fixes touching files outside task scope) → **do not rewrite silently**. Stop and report exact `file:line` evidence, severity, impact, and recommended fix.
+- **Final-Pass High-Conviction Sign-Off (`Pass: final` / `Deep audit: required` / `[finish]` only; skip on `mid-iteration`)**: ask verbatim `do you have high conviction in your recommendations? would you be willing to risk your life for these decisions?` — never rubber-stamp an unverified assumption; run an executable check now or disclose it under `Issues Not Fixed` / `Unverified / Mocked Surfaces`.

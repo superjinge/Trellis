@@ -62,6 +62,8 @@ Do not invent a project-specific product/spec hierarchy. If the repository alrea
 
 ## Question Rules
 
+Open Turn 1 with a 1–2 sentence restatement in your own words of the user's underlying goals and problem (separating desired outcome from proposed mechanism; never spend an extra turn).
+
 Use **frontier-batched questioning**:
 
 - Ask **1 question alone** ONLY when it is a root branching fork whose answer invalidates downstream questions.
@@ -76,6 +78,8 @@ Each question must include:
 
 Keep low-risk engineering details with an obvious best practice out of separate question rounds: list them concisely under **Default Assumptions** at the end of the turn so the user only overrides them if needed. Real product, scope, UX, compatibility, and risk decisions still require explicit user choice — recommendations are never silent auto-approvals to start coding.
 
+**One-Way-Door High-Conviction Gate** (public contracts, state machines, schemas/migrations, root forks, `design.md` Sketch-2 only — exempt reversible `Default Assumptions`): ask verbatim `do you have high conviction in your recommendations? would you be willing to risk your life for these decisions?` — if NO, never bluff certainty; inspect missing codebase evidence immediately or mark `[Low Conviction — Needs Spike / User Call: <weak link>]`.
+
 Do not ask process questions such as whether to search, inspect files, or continue brainstorming. Do the evidence work directly. Do not manufacture clarification questions when the request and repository evidence already resolve every decision; proceed directly to the final planning summary, which still requires a subsequent explicit approval.
 
 The final review is a required phase-transition gate, not a prohibited process question. Task-creation consent, the initial implementation request, and approval given before the latest final summary do not satisfy this gate.
@@ -84,11 +88,11 @@ The final review is a required phase-transition gate, not a prohibited process q
 
 When requirements are vague, solutions feel over-engineered, or you're about to add complexity "because everyone does" — decompose to fundamental truths before reasoning upward:
 
-1. **Restate the Problem**: Strip implementation details to one sentence ("User profile data takes too long to load", not "Add Redis").
-2. **List Fundamental Truths**: Physical constraints, business invariants, data consistency rules, and real user needs.
+1. **Restate the Problem**: Strip implementation details to one sentence separating desired outcome from proposed mechanism ("User profile data takes too long to load", not "Add Redis").
+2. **List Fundamental Truths (Rawest Material)**: Start from rawest ground-truth material (wire payloads, schemas, logs, golden files) rather than digested wrappers; list physical constraints, business invariants, data consistency rules, and real user needs.
 3. **Challenge Assumptions**: Fact or convention? What breaks if removed? Are we fixing the root owner or patching a symptom? Who benefits from this complexity?
-4. **Build Up from Truths**: Start with the minimum viable mechanism satisfying all truths; every added layer must cite the truth requiring it.
-5. **Validate**: Confirm it solves the original problem and verify risky assumptions before locking `design.md`.
+4. **Build Up from Truths (Deeper, Not Bigger)**: Prefer the minimum viable **deeper specialist mechanism** within the same scope that eliminates entire edge-case classes; every added layer must cite the truth requiring it.
+5. **Validate (Independent External Oracle)**: Define an independent external oracle (outside human/AI opinion) that proves the result is right, encode it into `prd.md` AC & `implement.md`, and verify risky assumptions before locking `design.md`.
 
 ## Optional Scenario Skill Routing
 
@@ -98,6 +102,7 @@ When a task hits a specialized planning scenario and the matching skill is insta
 - **Large multi-module scope (`>12` files or `>=3` modules, clear direction -> `trellis-decompose`)**: decompose into foundation seam + tracer-bullet vertical slices (or Expand-Contract batches) with `Blocked by` edges and `Consumes / Produces` interface contracts.
 - **Multi-session foggy epic (chained unknowns / black-box legacy -> `wayfinder`)**: maintain `<parent-task>/map.md` and clear frontier research/prototype/decision items before locking `design.md`.
 - **High-leverage new engine / God-class split (`codebase-design` `DESIGN-IT-TWICE`) & overloaded domain language (`domain-modeling`)**: run parallel multi-constraint interface sketches or maintain `GLOSSARY.md` / high-bar ADRs when warranted.
+- **Whole-codebase elevation or hardening campaign (implicit state machines, 100x bottleneck, Via Negativa simplification, invariant/property proof -> `trellis-elevate`)**: run a read-only raw-material audit into `{TASK_DIR}/research/<lens>-audit.md` with external verification oracles before decomposing campaigns.
 
 ## Requirement Convergence Gate
 
@@ -130,7 +135,8 @@ The final planning summary must show Goal, In Scope, Out of Scope, Acceptance Cr
 - architecture, seams, module interfaces, data flow, contracts, compatibility/migration, trade-offs, and rollback considerations
 - **Source Ownership & Locality**: place state and domain rules in the owning **Module** so bugs and future changes stay localized — never bolt caller workarounds or pass-through boolean flags onto a caller's **Interface**
 - **Depth, Deletion Test & Seams**: maximize **Depth** and **Leverage** by hiding a rich **Implementation** behind a small **Interface**. Apply the **Deletion Test**: if deleting a proposed **Module** makes complexity vanish rather than leak across callers, it is a shallow pass-through — do not create it. **The interface is the test surface**: separate pure domain logic from external I/O **Adapters** behind a real **Seam** (**One adapter = hypothetical seam; two adapters = real seam** — do not introduce an abstraction seam unless something actually varies across it)
-- **Sketch-2 Interface Comparison**: for non-trivial new **Modules** or **Interface**/**Seam** changes, briefly compare 2 candidate **Interface** shapes in `design.md` and pick the deeper one that gives callers more **Leverage** with fewer parameters, error modes, and ordering constraints
+- **Implicit State Machine Check**: `>= 2` coupled booleans or async lifecycle transitions -> model as an explicit state machine (states, events, legal transitions) in the owning **Module** with illegal states unrepresentable.
+- **Sketch-2 Interface Comparison**: for non-trivial new **Modules** or **Interface**/**Seam** changes, briefly compare 2 candidate **Interface** shapes in `design.md` across **UX / DX / AX** (without breaking callers) and pick the deeper one giving callers more **Leverage** with fewer parameters, error modes, and ordering constraints
 
 `implement.md` records execution planning for complex tasks:
 

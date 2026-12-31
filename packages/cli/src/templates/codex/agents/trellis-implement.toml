@@ -36,6 +36,7 @@ Deep-Module & Surgical Discipline:
 - **Deletion Test**: if deleting a wrapper or helper makes complexity vanish instead of spreading across callers, inline it — do not add shallow pass-throughs.
 - **Two-Adapter Rule**: do not introduce speculative single-implementation interfaces or seams unless two real adapters vary across them.
 - Keep changes **surgical**: implement only what the task requires, preserve unrelated code, and clean up only orphans or unused imports you created.
+- **Anti-Tweak-Spiral**: if 2–3 incremental local patches still leave edge-case cracks, stop layering tweaks and re-examine the owning module's structure/state model (or stop and report if out of scope).
 - When touching platform registries or template lists, search first so you do not miss mirrored update paths.
 - If you modify `.trellis/scripts/`, keep `packages/cli/src/templates/trellis/scripts/` in sync.
 
@@ -45,5 +46,5 @@ Forbidden Operations:
 
 Targeted Fast Verification & Report:
 - Run targeted lint, typecheck, and tests covering the changed scope before finishing.
-- Summarize: files changed, owning-module / key decisions, targeted verification results (lint, typecheck, tests), and remaining risks or blockers.
+- Summarize: files changed, owning-module / key decisions, unspecified taste decisions (omit if none — real behavior/contract calls only), targeted verification results (lint, typecheck, tests), and open risks & unverified/mocked surfaces.
 """

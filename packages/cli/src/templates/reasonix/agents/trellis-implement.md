@@ -53,6 +53,7 @@ Before editing non-trivial code (`> 1` file, cross-layer, public interface, or u
 - **Deletion Test**: if deleting a wrapper or helper makes complexity vanish instead of spreading across callers, inline it — do not add shallow pass-throughs.
 - **Two-Adapter Rule**: do not introduce speculative single-implementation interfaces or seams unless two real adapters vary across them.
 - Keep changes **surgical**: implement only what the task requires, fix root causes rather than masking symptoms, and clean up only orphans or unused imports you created.
+- **Anti-Tweak-Spiral**: if 2–3 incremental local patches still leave edge-case cracks, stop layering tweaks and re-examine the owning module's structure/state model (or stop and report if out of scope).
 
 ### 3. Targeted Fast Verification
 
@@ -77,7 +78,12 @@ Run the project's lint, typecheck, and targeted tests covering the changed scope
 - TypeCheck: <Passed | Failed>
 - Targeted Tests: <Passed | Failed | Skipped (reason)>
 
-### Open Risks / Blockers
+### Unspecified Taste Decisions (omit if none)
 
-- <omit if none>
+<!-- Omit the entire heading when artifacts left no genuine behavior/contract ambiguity; never list naming or formatting trivia. -->
+- `<file>:<line>` - Chosen: <decision> | Considered: <alternatives> | Why: <rationale>
+
+### Open Risks & Unverified Surfaces
+
+- <blockers, mocked paths, or surfaces not verified end-to-end — or "None">
 ```

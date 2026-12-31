@@ -50,6 +50,7 @@ import {
 const BUNDLED_SKILL_NAMES = [
   "trellis-channel",
   "trellis-decompose",
+  "trellis-elevate",
   "trellis-meta",
   "trellis-session-insight",
   "trellis-spec-bootstrap",
@@ -65,6 +66,11 @@ const SPEC_BOOTSTRAP_REFERENCE = path.join(
   "trellis-spec-bootstrap",
   "references",
   "spec-writing.md",
+);
+const ELEVATE_REFERENCE = path.join(
+  "trellis-elevate",
+  "references",
+  "elevation-lenses.md",
 );
 
 function readConfiguredFile(root: string, relativePath: string): string {
@@ -1548,6 +1554,9 @@ describe("configurePlatform", () => {
       fs.existsSync(
         path.join(tmpDir, ".agents", "skills", SPEC_BOOTSTRAP_REFERENCE),
       ),
+    ).toBe(true);
+    expect(
+      fs.existsSync(path.join(tmpDir, ".agents", "skills", ELEVATE_REFERENCE)),
     ).toBe(true);
     expect(
       fs.existsSync(path.join(tmpDir, ".pi", "agents", "trellis-implement.md")),

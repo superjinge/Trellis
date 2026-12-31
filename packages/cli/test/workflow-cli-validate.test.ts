@@ -846,6 +846,41 @@ describe("bundled templates & skills guardrail hygiene", () => {
     expect(patternsMd).toContain("Blocked by");
   });
 
+  it("trellis-elevate bundled skill ships with 4 lenses, neutral {{PYTHON_CMD}}, High-Conviction gate, and trellis-decompose handoff", () => {
+    const elevate = getBundledSkillTemplates().find(
+      (s) => s.name === "trellis-elevate",
+    );
+    expect(elevate).toBeDefined();
+
+    const skillMd = elevate?.files.find(
+      (f) => f.relativePath === "SKILL.md",
+    )?.content;
+    const lensesMd = elevate?.files.find(
+      (f) => f.relativePath === "references/elevation-lenses.md",
+    )?.content;
+
+    expect(skillMd).toBeDefined();
+    expect(lensesMd).toBeDefined();
+    expect(skillMd).toContain("name: trellis-elevate");
+    expect(skillMd).toContain(
+      '{{PYTHON_CMD}} ./.trellis/scripts/task.py create "<child title>" --description "<one-line summary>" --slug <slug> --parent <parent-dir> --no-start',
+    );
+    expect(skillMd).not.toContain("--platform");
+    expect(skillMd).toContain("trellis-decompose");
+    expect(skillMd).toContain(
+      "do you have high conviction in your recommendations? would you be willing to risk your life for these decisions?",
+    );
+    expect(skillMd).toContain("references/elevation-lenses.md");
+    for (const lens of [
+      "Implicit State Machine & UX/DX/AX Elevation",
+      "100x Performance & Bottlenecks",
+      "Via Negativa Simplification",
+      "Implicit Invariants, Counterexamples & Property-Test Hardening",
+    ]) {
+      expect(lensesMd).toContain(lens);
+    }
+  });
+
   it("brainstorm, check, and workflow templates include optional scenario skill soft-routing hooks", () => {
     const skills = getSkillTemplates();
     const brainstorm = skills.find((s) => s.name === "brainstorm")?.content ?? "";
@@ -853,10 +888,17 @@ describe("bundled templates & skills guardrail hygiene", () => {
 
     expect(brainstorm).toContain("## Optional Scenario Skill Routing");
     expect(brainstorm).toContain("trellis-decompose");
+    expect(brainstorm).toContain("trellis-elevate");
     expect(brainstorm).toContain("prototype");
     expect(brainstorm).toContain("wayfinder");
     expect(brainstorm).toContain("DESIGN-IT-TWICE");
     expect(brainstorm).toContain("domain-modeling");
+    expect(brainstorm).toContain(
+      "do you have high conviction in your recommendations? would you be willing to risk your life for these decisions?",
+    );
+    expect(brainstorm).toContain("Implicit State Machine Check");
+    expect(brainstorm).toContain("UX / DX / AX");
+    expect(brainstorm.trimEnd().split("\n").length).toBeLessThanOrEqual(178);
 
     expect(check).toContain("## Optional Deep Stack Audit (Pre-Commit / Multi-File)");
     expect(check).toContain("code-review-expert");
@@ -864,20 +906,25 @@ describe("bundled templates & skills guardrail hygiene", () => {
     expect(check).toContain("Spec-Update Candidates");
     expect(check).toContain("Custom-Reference Candidates");
     expect(check).toContain("interrogate");
+    expect(check).toContain("Unspecified Taste Decisions");
+    expect(check).toContain("implicit state machines");
+    expect(check).toContain(
+      "do you have high conviction in your recommendations? would you be willing to risk your life for these decisions?",
+    );
 
     expect(workflowMdTemplate).toContain("trellis-decompose");
     expect(workflowMdTemplate).toContain("Scenario skill: <name>");
     expect(workflowMdTemplate).toContain("code-review-expert");
     expect(workflowMdTemplate).not.toContain("hm-dev-self-test");
 
-    // Body parity between common/skills/{brainstorm,check}.md and copilot/prompts/{brainstorm,check}.prompt.md
+    // Body parity between common/skills/{brainstorm,before-dev,check}.md and copilot/prompts/{brainstorm,before-dev,check}.prompt.md
     const templatesRoot = path.resolve(
       path.dirname(fileURLToPath(import.meta.url)),
       "..",
       "src",
       "templates",
     );
-    for (const name of ["brainstorm", "check"] as const) {
+    for (const name of ["brainstorm", "before-dev", "check"] as const) {
       const commonBody = stripFrontmatter(
         fs.readFileSync(
           path.join(templatesRoot, "common", "skills", `${name}.md`),
@@ -894,6 +941,14 @@ describe("bundled templates & skills guardrail hygiene", () => {
         commonBody,
       );
     }
+
+    const breakLoopPrompt = fs.readFileSync(
+      path.join(templatesRoot, "copilot", "prompts", "break-loop.prompt.md"),
+      "utf-8",
+    );
+    expect(breakLoopPrompt).toContain("implicit invariant");
+    expect(breakLoopPrompt).toContain("property-based");
+    expect(breakLoopPrompt).toContain("/update-spec");
   });
 });
 
@@ -920,6 +975,72 @@ const CHECK_TEMPLATE_REL_PATHS = [
   "kiro/agents/trellis-check.json",
   "trellis/agents/check.md",
 ] as const;
+
+const IMPLEMENT_TEMPLATE_REL_PATHS = [
+  "antigravity/agents/trellis-implement.md",
+  "claude/agents/trellis-implement.md",
+  "codebuddy/agents/trellis-implement.md",
+  "cursor/agents/trellis-implement.md",
+  "droid/droids/trellis-implement.md",
+  "gemini/agents/trellis-implement.md",
+  "grok/agents/trellis-implement.md",
+  "kimi/agents/trellis-implement.md",
+  "omp/agents/trellis-implement.md",
+  "opencode/agents/trellis-implement.md",
+  "pi/agents/trellis-implement.md",
+  "qoder/agents/trellis-implement.md",
+  "reasonix/agents/trellis-implement.md",
+  "snow/agents/trellis-implement.md",
+  "trae/agents/trellis-implement.md",
+  "zcode/agents/trellis-implement.md",
+  "codex/agents/trellis-implement.toml",
+  "kiro/agents/trellis-implement.json",
+  "trellis/agents/implement.md",
+] as const;
+
+const HIGH_CONVICTION_VERBATIM =
+  "do you have high conviction in your recommendations? would you be willing to risk your life for these decisions?";
+
+function assertValidTomlIfAvailable(fullPath: string): void {
+  const candidates =
+    process.platform === "win32"
+      ? [PYTHON_CMD, "py"]
+      : [
+          PYTHON_CMD,
+          "python3.13",
+          "python3.12",
+          "python3.11",
+          "/opt/homebrew/bin/python3.13",
+          "/opt/homebrew/bin/python3.12",
+          "/opt/homebrew/bin/python3.11",
+        ];
+  const probe = [
+    "import sys, tomllib",
+    "with open(sys.argv[1], 'rb') as f:",
+    "    data = tomllib.load(f)",
+    "assert isinstance(data.get('developer_instructions'), str) and data['developer_instructions'].strip()",
+  ].join("\n");
+
+  for (const bin of candidates) {
+    try {
+      execFileSync(bin, ["-c", probe, fullPath], { stdio: "pipe" });
+      return;
+    } catch (error) {
+      const stderr = String(
+        (error as { stderr?: Buffer | string }).stderr ?? "",
+      );
+      if (stderr.includes("ModuleNotFoundError") || (error as NodeJS.ErrnoException).code === "ENOENT") {
+        continue;
+      }
+      throw error;
+    }
+  }
+
+  // Fallback structural check when no Python 3.11+ interpreter exists
+  const content = fs.readFileSync(fullPath, "utf-8");
+  expect(content).toContain('developer_instructions = """');
+  expect(content.trimEnd().endsWith('"""')).toBe(true);
+}
 
 const REQUIRED_CHECK_AUDIT_MARKERS = [
   "Optional Deep Stack Audit",
@@ -1117,12 +1238,38 @@ describe("trellis-check Deep Stack Audit & runtime injection (§3.5)", () => {
   const repoRoot = path.resolve(cliRoot, "..", "..");
   const templatesRoot = path.join(cliRoot, "src", "templates");
 
+  it("all 19 trellis-implement templates include Anti-Tweak-Spiral, Unspecified Taste Decisions, and Unverified Surfaces", () => {
+    expect(IMPLEMENT_TEMPLATE_REL_PATHS).toHaveLength(19);
+    for (const relPath of IMPLEMENT_TEMPLATE_REL_PATHS) {
+      const fullPath = path.join(templatesRoot, relPath);
+      expect(fs.existsSync(fullPath), `Missing implement template: ${relPath}`).toBe(true);
+      const raw = fs.readFileSync(fullPath, "utf-8");
+      if (relPath.endsWith(".toml")) {
+        assertValidTomlIfAvailable(fullPath);
+        expect(raw).toContain('developer_instructions = """');
+        expect(raw.trimEnd().endsWith('"""')).toBe(true);
+      }
+      const text = relPath.endsWith(".json")
+        ? ((JSON.parse(raw) as { prompt?: string }).prompt ?? "")
+        : raw;
+
+      expect(text, `${relPath} missing Anti-Tweak-Spiral`).toContain("Anti-Tweak-Spiral");
+      expect(text.toLowerCase(), `${relPath} missing Unspecified Taste Decisions`).toContain(
+        "unspecified taste decisions",
+      );
+      expect(text.toLowerCase(), `${relPath} missing Unverified disclosure`).toContain("unverified");
+    }
+  });
+
   it("all 19 trellis-check templates & Copilot reuse include Optional Deep Stack Audit rules and anti-silent-skip fields", () => {
     expect(CHECK_TEMPLATE_REL_PATHS).toHaveLength(19);
     for (const relPath of CHECK_TEMPLATE_REL_PATHS) {
       const fullPath = path.join(templatesRoot, relPath);
       expect(fs.existsSync(fullPath), `Missing check template: ${relPath}`).toBe(true);
       const raw = fs.readFileSync(fullPath, "utf-8");
+      if (relPath.endsWith(".toml")) {
+        assertValidTomlIfAvailable(fullPath);
+      }
       const text = relPath.endsWith(".json")
         ? ((JSON.parse(raw) as { prompt?: string }).prompt ?? "")
         : raw;
@@ -1133,6 +1280,38 @@ describe("trellis-check Deep Stack Audit & runtime injection (§3.5)", () => {
           `${relPath} is missing required Deep Stack Audit marker "${marker}"`,
         ).toContain(marker);
       }
+      expect(text, `${relPath} missing High-Conviction verbatim question`).toContain(
+        HIGH_CONVICTION_VERBATIM,
+      );
+      expect(text, `${relPath} missing implicit state machine check`).toContain(
+        "implicit state machine",
+      );
+      expect(text, `${relPath} missing Unspecified Taste Decisions audit`).toContain(
+        "Unspecified Taste Decisions",
+      );
+      expect(text, `${relPath} missing Unverified / Mocked Surfaces`).toContain(
+        "Unverified / Mocked Surfaces",
+      );
+
+      // Zero new ### headings added inside check templates
+      const h3Count = text.split("\n").filter((l) => l.startsWith("### ")).length;
+      const expectedH3 = relPath.endsWith(".toml")
+        ? 0
+        : relPath === "trellis/agents/check.md"
+          ? 8
+          : 13;
+      expect(h3Count, `${relPath} ### heading count changed`).toBe(expectedH3);
+
+      // Confirm Unverified / Mocked Surfaces sits inside Verification section
+      const verificationHeading = relPath.endsWith(".toml")
+        ? "## Verification"
+        : "### Verification Results";
+      const verificationIdx = text.indexOf(verificationHeading);
+      const unverifiedIdx = text.indexOf("- Unverified / Mocked Surfaces:");
+      expect(verificationIdx, `${relPath} missing ${verificationHeading}`).toBeGreaterThan(-1);
+      expect(unverifiedIdx, `${relPath} missing - Unverified / Mocked Surfaces:`).toBeGreaterThan(
+        verificationIdx,
+      );
     }
 
     const copilotFiles = collectCopilotTemplates();
@@ -1145,6 +1324,9 @@ describe("trellis-check Deep Stack Audit & runtime injection (§3.5)", () => {
         `Copilot check agent is missing "${marker}"`,
       ).toContain(marker);
     }
+    expect(copilotCheck).toContain(HIGH_CONVICTION_VERBATIM);
+    expect(copilotCheck).toContain("implicit state machine");
+    expect(copilotCheck).toContain("Unverified / Mocked Surfaces");
   });
 
   it("Python inject-subagent-context.py injects discovered code-review-expert for check/finish/codex and skips implement", () => {

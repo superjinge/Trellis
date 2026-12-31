@@ -44,5 +44,8 @@ Execute these steps:
    If the real scope turns out to be clearly larger than this, say so and why before continuing. Do not widen the change on your own.
 
 8. Understand the coding standards and patterns you need to follow, then proceed with your development plan.
+   - **Anti-Tweak-Spiral**: if 2–3 incremental local patches still leave edge-case cracks, stop layering patches and re-examine the owning **Module**'s state/interface model (or surface scope escalation).
+   - **Unspecified Taste Decisions (omit if none)**: when reporting completion, list only genuine unprompted behavior/contract/fallback trade-offs made (`<file>:<line> - Chosen: <decision> | Considered: <alternatives> | Why: <rationale>`), omitting trivial naming/formatting.
+   - **Unverified Surfaces**: disclose any mocked, untestable, or fragile paths remaining at handoff.
 
 This step is **mandatory** before writing any code.
