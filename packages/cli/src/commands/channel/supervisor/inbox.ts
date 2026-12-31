@@ -23,9 +23,12 @@ import type { WorkerAdapter } from "../adapters/index.js";
 import { appendEvent } from "../store/events.js";
 import { workerFile } from "../store/paths.js";
 import { watchEvents } from "../store/watch.js";
+import type { ShutdownController } from "./shutdown.js";
 import type { TurnTracker } from "./turns.js";
 
 type Child = ChildProcessByStdio<Writable, Readable, Readable>;
+
+const DEFAULT_READINESS_TIMEOUT_MS = 60_000;
 
 export interface InboxWatcherArgs {
   channelName: string;
@@ -37,14 +40,23 @@ export interface InboxWatcherArgs {
   /** Inbox delivery policy. Defaults to `explicitOnly` (legacy behavior). */
   inboxPolicy?: InboxPolicy;
   turnTracker?: TurnTracker;
+  /** Maximum time to wait for `adapter.isReady(ctx)` before recording an error. */
+  readinessTimeoutMs?: number;
+  /** Explicit channel project bucket. */
+  project?: string;
+  /** Optional shutdown hook to reset per-turn completion when a turn starts. */
+  shutdown?: Pick<ShutdownController, "markTurnStarted">;
 }
 
 export async function runInboxWatcher(args: InboxWatcherArgs): Promise<void> {
-  const { channelName, workerName, adapter, ctx, child, signal } = args;
+  const { channelName, workerName, adapter, ctx, child, signal, project } =
+    args;
   const inboxPolicy = args.inboxPolicy ?? DEFAULT_INBOX_POLICY;
+  const readinessTimeoutMs =
+    args.readinessTimeoutMs ?? DEFAULT_READINESS_TIMEOUT_MS;
   // Resume from persisted cursor: first-time spawn → 0 (read full backlog);
   // respawn after kill → last forwarded seq (no replay).
-  let cursor = readInboxCursor(channelName, workerName);
+  let cursor = readInboxCursor(channelName, workerName, project);
 
   for await (const ev of watchEvents(
     channelName,
@@ -55,7 +67,12 @@ export async function runInboxWatcher(args: InboxWatcherArgs): Promise<void> {
     // First run with cursor=0 reads backlog from start; subsequent runs
     // use sinceSeq to skip already-processed events. Both cases tail
     // future events normally.
-    { signal, sinceSeq: cursor, fromStart: cursor === 0 ? true : undefined },
+    {
+      signal,
+      sinceSeq: cursor,
+      fromStart: cursor === 0 ? true : undefined,
+      project,
+    },
   )) {
     if (signal.aborted) return;
     if (ev.kind === "message") {
@@ -73,10 +90,10 @@ export async function runInboxWatcher(args: InboxWatcherArgs): Promise<void> {
     if (!text && (!isInterrupt || !interruptText)) continue;
 
     // Block until the adapter says it can accept input (e.g. codex
-    // thread/start has produced a threadId). Drop the message if we
-    // never get ready before being aborted.
+    // thread/start has produced a threadId). Record a durable error if we
+    // time out before being aborted so undelivered messages are visible.
     if (!adapter.isReady(ctx)) {
-      const deadline = Date.now() + 60_000;
+      const deadline = Date.now() + readinessTimeoutMs;
       while (
         !adapter.isReady(ctx) &&
         Date.now() < deadline &&
@@ -84,11 +101,22 @@ export async function runInboxWatcher(args: InboxWatcherArgs): Promise<void> {
       ) {
         await sleep(25);
       }
+      if (signal.aborted) return;
       if (!adapter.isReady(ctx)) {
-        // never became ready; advance the cursor anyway so we don't
-        // re-attempt this exact event on next start.
+        await appendEvent(
+          channelName,
+          {
+            kind: "error",
+            by: workerName,
+            worker: workerName,
+            message: `worker not ready within ${readinessTimeoutMs}ms; message seq=${ev.seq} could not be delivered`,
+            detail: { reason: "readiness-timeout", messageSeq: ev.seq },
+          },
+          project,
+        ).catch(() => undefined);
+        // Advance the cursor so we don't re-attempt this exact event on next start.
         cursor = ev.seq;
-        writeInboxCursor(channelName, workerName, cursor);
+        writeInboxCursor(channelName, workerName, cursor, project);
         continue;
       }
     }
@@ -101,35 +129,50 @@ export async function runInboxWatcher(args: InboxWatcherArgs): Promise<void> {
     if (isInterrupt) {
       const aborted = args.turnTracker?.abortCurrent();
       if (aborted) {
-        await appendEvent(channelName, {
-          kind: "turn_finished",
+        await appendEvent(
+          channelName,
+          {
+            kind: "turn_finished",
+            by: workerName,
+            worker: workerName,
+            inputSeq: aborted.inputSeq,
+            turnId: aborted.turnId,
+            outcome: "aborted",
+          },
+          project,
+        );
+      }
+      await appendEvent(
+        channelName,
+        {
+          kind: "interrupted",
           by: workerName,
           worker: workerName,
-          inputSeq: aborted.inputSeq,
-          turnId: aborted.turnId,
-          outcome: "aborted",
-        });
-      }
-      await appendEvent(channelName, {
-        kind: "interrupted",
-        by: workerName,
-        worker: workerName,
-        ...(aborted?.turnId ? { turnId: aborted.turnId } : {}),
-        reason: "user",
-        method: "stdin",
-        outcome: aborted ? "interrupted" : "no-active-turn",
-      });
+          ...(aborted?.turnId ? { turnId: aborted.turnId } : {}),
+          reason: "user",
+          method: "stdin",
+          outcome: aborted ? "interrupted" : "no-active-turn",
+        },
+        project,
+      );
     }
     let turn = args.turnTracker?.begin(ev.seq);
+    if (turn) {
+      args.shutdown?.markTurnStarted?.();
+    }
     try {
       if (turn) {
-        await appendEvent(channelName, {
-          kind: "turn_started",
-          by: workerName,
-          worker: workerName,
-          inputSeq: ev.seq,
-          turnId: turn.turnId,
-        });
+        await appendEvent(
+          channelName,
+          {
+            kind: "turn_started",
+            by: workerName,
+            worker: workerName,
+            inputSeq: ev.seq,
+            turnId: turn.turnId,
+          },
+          project,
+        );
       }
       child.stdin.write(
         isInterrupt
@@ -137,18 +180,25 @@ export async function runInboxWatcher(args: InboxWatcherArgs): Promise<void> {
           : adapter.encodeUserMessage(text, ctx),
       );
       cursor = ev.seq;
-      writeInboxCursor(channelName, workerName, cursor);
+      writeInboxCursor(channelName, workerName, cursor, project);
     } catch {
       if (turn) {
-        args.turnTracker?.finish();
-        await appendEvent(channelName, {
-          kind: "turn_finished",
-          by: workerName,
-          worker: workerName,
-          inputSeq: turn.inputSeq,
+        args.turnTracker?.finish({
           turnId: turn.turnId,
-          outcome: "aborted",
-        }).catch(() => undefined);
+          generation: turn.generation,
+        });
+        await appendEvent(
+          channelName,
+          {
+            kind: "turn_finished",
+            by: workerName,
+            worker: workerName,
+            inputSeq: turn.inputSeq,
+            turnId: turn.turnId,
+            outcome: "aborted",
+          },
+          project,
+        ).catch(() => undefined);
         turn = undefined;
       }
       // stdin closed, worker exiting — bail out
@@ -164,10 +214,14 @@ export async function runInboxWatcher(args: InboxWatcherArgs): Promise<void> {
  * process. The cursor is the highest seq we've already turned into a
  * worker stdin write.
  */
-function readInboxCursor(channelName: string, workerName: string): number {
+function readInboxCursor(
+  channelName: string,
+  workerName: string,
+  project?: string,
+): number {
   try {
     const raw = fs.readFileSync(
-      workerFile(channelName, workerName, "inbox-cursor"),
+      workerFile(channelName, workerName, "inbox-cursor", project),
       "utf-8",
     );
     const n = Number(raw.trim());
@@ -181,10 +235,11 @@ function writeInboxCursor(
   channelName: string,
   workerName: string,
   seq: number,
+  project?: string,
 ): void {
   try {
     fs.writeFileSync(
-      workerFile(channelName, workerName, "inbox-cursor"),
+      workerFile(channelName, workerName, "inbox-cursor", project),
       String(seq),
       "utf-8",
     );

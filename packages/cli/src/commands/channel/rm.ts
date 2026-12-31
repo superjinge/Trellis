@@ -9,6 +9,7 @@
 import fs from "node:fs";
 import path from "node:path";
 
+import { pidAlive } from "./store/lock.js";
 import {
   channelDir,
   channelRoot,
@@ -203,7 +204,7 @@ export async function channelPrune(opts: PruneOptions): Promise<void> {
 function hasLiveWorker(dir: string): boolean {
   try {
     for (const f of fs.readdirSync(dir)) {
-      if (!f.endsWith(".pid")) continue;
+      if (!f.endsWith(".pid") && !f.endsWith(".worker-pid")) continue;
       const pid = Number(fs.readFileSync(path.join(dir, f), "utf-8").trim());
       if (pid && pidAlive(pid)) return true;
     }
@@ -211,6 +212,26 @@ function hasLiveWorker(dir: string): boolean {
     // ignore
   }
   return false;
+}
+
+async function terminatePidFile(pidFile: string): Promise<void> {
+  let pid = 0;
+  try {
+    pid = Number(fs.readFileSync(pidFile, "utf-8").trim());
+  } catch {
+    return;
+  }
+  if (!pid || !pidAlive(pid)) return;
+  try {
+    process.kill(pid, "SIGTERM");
+    const deadline = Date.now() + 1500;
+    while (pidAlive(pid) && Date.now() < deadline) {
+      await sleep(50);
+    }
+    if (pidAlive(pid)) process.kill(pid, "SIGKILL");
+  } catch {
+    // already dead
+  }
 }
 
 async function killLiveWorkers(dir: string): Promise<void> {
@@ -222,28 +243,18 @@ async function killLiveWorkers(dir: string): Promise<void> {
   }
   for (const f of entries) {
     if (!f.endsWith(".pid")) continue;
-    const pid = Number(fs.readFileSync(path.join(dir, f), "utf-8").trim());
-    if (pid && pidAlive(pid)) {
-      try {
-        process.kill(pid, "SIGTERM");
-        const deadline = Date.now() + 1500;
-        while (pidAlive(pid) && Date.now() < deadline) {
-          await sleep(50);
-        }
-        if (pidAlive(pid)) process.kill(pid, "SIGKILL");
-      } catch {
-        // already dead
-      }
-    }
+    await terminatePidFile(path.join(dir, f));
   }
-}
-
-function pidAlive(pid: number): boolean {
+  // Terminate any surviving inner worker processes after supervisors stop.
+  let remaining: string[];
   try {
-    process.kill(pid, 0);
-    return true;
+    remaining = fs.readdirSync(dir);
   } catch {
-    return false;
+    remaining = entries;
+  }
+  for (const f of remaining) {
+    if (!f.endsWith(".worker-pid")) continue;
+    await terminatePidFile(path.join(dir, f));
   }
 }
 

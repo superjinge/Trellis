@@ -3,6 +3,8 @@ import {
   readChannelEvents,
 } from "../internal/store/events.js";
 import { DEFAULT_INBOX_POLICY } from "../internal/store/inbox.js";
+import { withLock } from "../internal/store/lock.js";
+import { workerLockPath } from "../internal/store/paths.js";
 import {
   reduceWorkerRegistry,
   type WorkerState,
@@ -36,44 +38,70 @@ export async function spawnWorker(
     ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
   });
 
-  const startInput: WorkerStartInput = {
-    channel: ref,
-    workerId: input.workerId,
-    cwd: input.cwd,
-    systemPrompt: input.systemPrompt,
-    ...(input.model !== undefined ? { model: input.model } : {}),
-    ...(input.resume !== undefined ? { resume: input.resume } : {}),
-  };
-  const handle = await runtime.start(startInput);
+  return withLock(
+    workerLockPath(input.channel, input.workerId, ref.project),
+    async () => {
+      const existingEvents = await readChannelEvents(
+        input.channel,
+        ref.project,
+      );
+      const existingRegistry = reduceWorkerRegistry(existingEvents, ref);
+      const existing = existingRegistry.workers.find(
+        (w) => w.workerId === input.workerId,
+      );
+      if (existing && !existing.terminal) {
+        throw new Error(
+          `Worker '${input.workerId}' is already running in channel '${input.channel}'`,
+        );
+      }
 
-  const inboxPolicy = input.inboxPolicy ?? DEFAULT_INBOX_POLICY;
-  await appendEvent(
-    input.channel,
-    {
-      kind: "spawned",
-      by: input.by,
-      as: input.workerId,
-      inboxPolicy,
-      ...(input.provider ?? handle.provider
-        ? { provider: input.provider ?? handle.provider }
-        : {}),
-      ...(handle.pid !== undefined ? { pid: handle.pid } : {}),
-      ...(input.agent !== undefined ? { agent: input.agent } : {}),
-      ...(input.meta !== undefined ? { meta: input.meta } : {}),
+      const startInput: WorkerStartInput = {
+        channel: ref,
+        workerId: input.workerId,
+        cwd: input.cwd,
+        systemPrompt: input.systemPrompt,
+        ...(input.model !== undefined ? { model: input.model } : {}),
+        ...(input.resume !== undefined ? { resume: input.resume } : {}),
+      };
+      const handle = await runtime.start(startInput);
+
+      const inboxPolicy = input.inboxPolicy ?? DEFAULT_INBOX_POLICY;
+      try {
+        await appendEvent(
+          input.channel,
+          {
+            kind: "spawned",
+            by: input.by,
+            as: input.workerId,
+            inboxPolicy,
+            ...(input.provider ?? handle.provider
+              ? { provider: input.provider ?? handle.provider }
+              : {}),
+            ...(handle.pid !== undefined ? { pid: handle.pid } : {}),
+            ...(input.agent !== undefined ? { agent: input.agent } : {}),
+            ...(input.meta !== undefined ? { meta: input.meta } : {}),
+          },
+          ref.project,
+        );
+      } catch (err) {
+        await runtime
+          .stop?.({ workerId: input.workerId, reason: "crash", force: true })
+          .catch(() => undefined);
+        throw err;
+      }
+
+      const events = await readChannelEvents(input.channel, ref.project);
+      const registry = reduceWorkerRegistry(events, ref);
+      const state = registry.workers.find(
+        (w) => w.workerId === input.workerId,
+      );
+      if (!state) {
+        // Should never happen — we just appended the spawned event.
+        throw new Error(
+          `spawnWorker: worker '${input.workerId}' missing from registry after spawn`,
+        );
+      }
+      return state;
     },
-    ref.project,
   );
-
-  const events = await readChannelEvents(input.channel, ref.project);
-  const registry = reduceWorkerRegistry(events, ref);
-  const state = registry.workers.find(
-    (w) => w.workerId === input.workerId,
-  );
-  if (!state) {
-    // Should never happen — we just appended the spawned event.
-    throw new Error(
-      `spawnWorker: worker '${input.workerId}' missing from registry after spawn`,
-    );
-  }
-  return state;
 }

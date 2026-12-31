@@ -326,6 +326,145 @@ describe("reduceWorkerRegistry", () => {
     ]);
     expect(reg.workers[0].lastSeq).toBe(3);
   });
+
+  it("absorbs late non-spawned events after reaching a terminal lifecycle", () => {
+    reset();
+    const reg = reduceWorkerRegistry([
+      ev("spawned", { as: "w" }), // seq 1
+      ev("killed", { by: "cli:kill", worker: "w", reason: "explicit-kill" }), // seq 2
+      ev("turn_started", { by: "w", worker: "w", inputSeq: 2, turnId: "late" }), // seq 3
+      ev("turn_finished", { by: "w", worker: "w", turnId: "late" }), // seq 4
+      ev("interrupted", {
+        by: "main",
+        worker: "w",
+        method: "stdin",
+        outcome: "interrupted",
+      }), // seq 5
+      ev("done", { by: "w" }), // seq 6
+    ]);
+    expect(reg.workers[0]).toMatchObject({
+      workerId: "w",
+      lifecycle: "killed",
+      terminal: true,
+      activity: "idle",
+      lastSeq: 2,
+      updatedAt: "2026-05-14T00:00:02.000Z",
+    });
+    expect(reg.workers[0].activeTurnId).toBeUndefined();
+    expect(reg.workers[0].idleSince).toBeUndefined();
+  });
+
+  it("allows killed(crash) to refine a prior supervisor error while preserving error message", () => {
+    reset();
+    const reg = reduceWorkerRegistry([
+      ev("spawned", { as: "w" }), // seq 1
+      ev("error", { by: "supervisor:w", message: "boom" }), // seq 2
+      ev("killed", {
+        by: "supervisor:w",
+        reason: "crash",
+        signal: "SIGTERM",
+      }), // seq 3
+    ]);
+    expect(reg.workers[0]).toMatchObject({
+      workerId: "w",
+      lifecycle: "crashed",
+      terminal: true,
+      reason: "crash",
+      signal: "SIGTERM",
+      error: "boom",
+      lastSeq: 3,
+    });
+  });
+
+  it("resets consumedInputSeq on respawn while keeping fresh pre-spawn backlog pending", () => {
+    reset();
+    const fresh = reduceWorkerRegistry([
+      ev("message", { by: "main", to: "w", text: "pre-spawn" }), // seq 1
+      ev("spawned", { as: "w" }), // seq 2
+    ]);
+    expect(fresh.workers[0].pendingMessageCount).toBe(1);
+
+    reset();
+    const respawned = reduceWorkerRegistry([
+      ev("spawned", { as: "w" }), // seq 1
+      ev("message", { by: "main", to: "w", text: "old-life" }), // seq 2
+      ev("killed", { by: "cli:kill", worker: "w", reason: "explicit-kill" }), // seq 3
+      ev("spawned", { as: "w" }), // seq 4
+      ev("message", { by: "main", to: "w", text: "new-life" }), // seq 5
+    ]);
+    expect(respawned.workers[0].pendingMessageCount).toBe(1);
+  });
+
+  it("keeps worker mid-turn for non-aborting interrupt outcomes and idles for aborting or omitted outcomes", () => {
+    for (const outcome of ["failed", "unsupported", "queued"]) {
+      reset();
+      const reg = reduceWorkerRegistry([
+        ev("spawned", { as: "w" }), // seq 1
+        ev("turn_started", { by: "w", worker: "w", inputSeq: 0, turnId: "t1" }), // seq 2
+        ev("interrupted", {
+          by: "main",
+          worker: "w",
+          method: "provider",
+          outcome,
+        }), // seq 3
+      ]);
+      expect(reg.workers[0]).toMatchObject({
+        activity: "mid-turn",
+        activeTurnId: "t1",
+      });
+      expect(reg.workers[0].idleSince).toBeUndefined();
+    }
+
+    for (const extra of [{ outcome: "interrupted" }, {}]) {
+      reset();
+      const reg = reduceWorkerRegistry([
+        ev("spawned", { as: "w" }), // seq 1
+        ev("turn_started", { by: "w", worker: "w", inputSeq: 0, turnId: "t1" }), // seq 2
+        ev("interrupted", {
+          by: "main",
+          worker: "w",
+          method: "provider",
+          ...extra,
+        }), // seq 3
+      ]);
+      expect(reg.workers[0].activity).toBe("idle");
+      expect(reg.workers[0].activeTurnId).toBeUndefined();
+      expect(reg.workers[0].idleSince).toBe("2026-05-14T00:00:03.000Z");
+    }
+  });
+
+  it("ignores stale turnId done/error/turn_finished/interrupted for an active newer turn", () => {
+    reset();
+    const reg = reduceWorkerRegistry([
+      ev("spawned", { as: "w" }), // seq 1
+      ev("turn_started", { by: "w", worker: "w", inputSeq: 1, turnId: "t1" }), // seq 2
+      ev("turn_finished", {
+        by: "w",
+        worker: "w",
+        turnId: "t1",
+        outcome: "aborted",
+      }), // seq 3
+      ev("turn_started", { by: "w", worker: "w", inputSeq: 2, turnId: "t2" }), // seq 4
+      ev("done", { by: "w", turnId: "t1" }), // seq 5
+      ev("error", { by: "w", turnId: "t1", message: "late-t1-err" }), // seq 6
+      ev("turn_finished", { by: "w", worker: "w", turnId: "t1" }), // seq 7
+      ev("interrupted", {
+        by: "main",
+        worker: "w",
+        turnId: "t1",
+        method: "stdin",
+        outcome: "interrupted",
+      }), // seq 8
+    ]);
+    expect(reg.workers[0]).toMatchObject({
+      lifecycle: "running",
+      terminal: false,
+      activity: "mid-turn",
+      activeTurnId: "t2",
+    });
+    expect(reg.workers[0].idleSince).toBeUndefined();
+    expect(reg.workers[0].error).toBeUndefined();
+  });
 });
 
 describe("isTerminalLifecycle", () => {

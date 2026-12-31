@@ -409,10 +409,11 @@ export interface AppendablePartial {
  *   must go through the typed mutation APIs (`createChannel`,
  *   `sendMessage`, etc.).
  */
-export async function appendEvent(
+export async function appendEventWithGuard(
   name: string,
   partial: AppendablePartial,
-  project?: string,
+  project: string | undefined,
+  guard?: (events: ChannelEvent[]) => void,
 ): Promise<ChannelEvent> {
   validateEventBase(partial);
   await ensureChannelDir(name, project);
@@ -420,8 +421,14 @@ export async function appendEvent(
   const sidecar = seqSidecarPath(name, project);
   return withLock(lockPath(name, project), async () => {
     await truncateIncompleteTail(jsonl);
-    const existing = findIdempotentEvent(jsonl, partial);
-    if (existing !== undefined) return existing;
+    if (guard !== undefined || partial.idempotencyKey !== undefined) {
+      const allEvents = readAllEvents(jsonl);
+      const existing = findIdempotentEvent(allEvents, partial);
+      if (existing !== undefined) return existing;
+      if (guard) {
+        guard(allEvents);
+      }
+    }
 
     const lastSeq = await reconcileSeq(jsonl, sidecar);
     const event = {
@@ -435,14 +442,22 @@ export async function appendEvent(
   });
 }
 
+export async function appendEvent(
+  name: string,
+  partial: AppendablePartial,
+  project?: string,
+): Promise<ChannelEvent> {
+  return appendEventWithGuard(name, partial, project);
+}
+
 function findIdempotentEvent(
-  file: string,
+  events: ChannelEvent[],
   partial: AppendablePartial,
 ): ChannelEvent | undefined {
   const key = partial.idempotencyKey;
   if (key === undefined) return undefined;
 
-  for (const ev of readAllEvents(file)) {
+  for (const ev of events) {
     if (ev.idempotencyKey !== key) continue;
     if (ev.kind !== partial.kind) {
       throw new Error(

@@ -10,6 +10,12 @@ import { describe, it, expect } from "vitest";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { execFileSync } from "node:child_process";
+import {
+  reduceChannelMetadata,
+  reduceThreads,
+  reduceWorkerRegistry,
+  type ChannelEvent,
+} from "@mindfoldhq/trellis-core/channel";
 
 const REPO_ROOT = path.resolve(__dirname, "../../../..");
 const GOLDEN_DIR = path.join(REPO_ROOT, "contracts", "golden");
@@ -610,6 +616,60 @@ print(json.dumps(res))
   });
 });
 
+interface ChannelWorkerGolden {
+  description: string;
+  workerLifecycleCases: {
+    id: string;
+    events: ChannelEvent[];
+    expectedWorkerId: string;
+    expected: {
+      lifecycle: string;
+      terminal: boolean;
+      activity: string;
+      activeTurnId: string | null;
+      idleSince: string | null;
+      pendingMessageCount: number;
+      reason: string | null;
+      signal: string | null;
+      error: string | null;
+      exitCode: number | null;
+      lastSeq: number;
+    };
+  }[];
+  threadRenameCases: {
+    id: string;
+    events: ChannelEvent[];
+    expectedThread: string;
+    expectedTitle: string;
+    expectedAliases: string[];
+    expectedComments: number;
+  }[];
+  oversizedLogPreservationCase: {
+    id: string;
+    prefixEvents: ChannelEvent[];
+    fillerCount: number;
+    fillerPayloadBytes: number;
+    tailEvents: ChannelEvent[];
+    expected: {
+      type: string;
+      title: string;
+      worker: {
+        workerId: string;
+        lifecycle: string;
+        terminal: boolean;
+        inboxPolicy: string;
+        pendingMessageCount: number;
+      };
+      thread: {
+        thread: string;
+        title: string;
+        aliases: string[];
+        comments: number;
+      };
+    };
+  };
+}
+
 describe("cross-repo golden contracts (schema-only)", () => {
   it("session-lifecycle-v1.json conforms to cross-repo session & focus contract schema", () => {
     const fixture = loadGolden<SessionLifecycleGolden>(
@@ -679,5 +739,90 @@ describe("cross-repo golden contracts (schema-only)", () => {
     for (const tp of fc.taskStatusPriority) {
       expect(validStatuses.has(tp.expectedStatus), tp.id).toBe(true);
     }
+  });
+
+  it("channel-worker-v1.json matches core reduceWorkerRegistry, reduceThreads & reduceChannelMetadata", () => {
+    const fixture = loadGolden<ChannelWorkerGolden>("channel-worker-v1.json");
+    expect(fixture.workerLifecycleCases.length).toBeGreaterThanOrEqual(11);
+
+    for (const c of fixture.workerLifecycleCases) {
+      const reg = reduceWorkerRegistry(c.events);
+      const w = reg.workers.find((item) => item.workerId === c.expectedWorkerId);
+      expect(w, `${c.id}: missing worker`).toBeDefined();
+      expect(w?.lifecycle, `${c.id}: lifecycle`).toBe(c.expected.lifecycle);
+      expect(w?.terminal, `${c.id}: terminal`).toBe(c.expected.terminal);
+      expect(w?.activity, `${c.id}: activity`).toBe(c.expected.activity);
+      expect(w?.activeTurnId ?? null, `${c.id}: activeTurnId`).toBe(
+        c.expected.activeTurnId,
+      );
+      expect(w?.idleSince ?? null, `${c.id}: idleSince`).toBe(
+        c.expected.idleSince,
+      );
+      expect(w?.pendingMessageCount, `${c.id}: pendingMessageCount`).toBe(
+        c.expected.pendingMessageCount,
+      );
+      expect(w?.reason ?? null, `${c.id}: reason`).toBe(c.expected.reason);
+      expect(w?.signal ?? null, `${c.id}: signal`).toBe(c.expected.signal);
+      expect(w?.error ?? null, `${c.id}: error`).toBe(c.expected.error);
+      expect(w?.exitCode ?? null, `${c.id}: exitCode`).toBe(
+        c.expected.exitCode,
+      );
+      expect(w?.lastSeq, `${c.id}: lastSeq`).toBe(c.expected.lastSeq);
+    }
+
+    for (const tc of fixture.threadRenameCases) {
+      const threads = reduceThreads(tc.events);
+      expect(threads, `${tc.id}: thread count`).toHaveLength(1);
+      expect(threads[0].thread, `${tc.id}: thread`).toBe(tc.expectedThread);
+      expect(threads[0].title, `${tc.id}: title`).toBe(tc.expectedTitle);
+      expect([...threads[0].aliases].sort(), `${tc.id}: aliases`).toEqual(
+        [...tc.expectedAliases].sort(),
+      );
+      expect(threads[0].comments, `${tc.id}: comments`).toBe(
+        tc.expectedComments,
+      );
+    }
+
+    const big = fixture.oversizedLogPreservationCase;
+    const fillerText = "x".repeat(big.fillerPayloadBytes);
+    const filler: ChannelEvent[] = Array.from(
+      { length: big.fillerCount },
+      (_, i) =>
+        ({
+          seq: 6 + i,
+          ts: "2026-12-31T10:05:00.000Z",
+          kind: "progress",
+          by: "long-lived",
+          detail: { text: fillerText },
+        }) as ChannelEvent,
+    );
+    const allEvents: ChannelEvent[] = [
+      ...big.prefixEvents,
+      ...filler,
+      ...big.tailEvents,
+    ];
+    const meta = reduceChannelMetadata(allEvents);
+    expect(meta.type, `${big.id}: type`).toBe(big.expected.type);
+    expect(meta.title, `${big.id}: title`).toBe(big.expected.title);
+    const reg = reduceWorkerRegistry(allEvents);
+    const worker = reg.workers.find(
+      (item) => item.workerId === big.expected.worker.workerId,
+    );
+    expect(worker, `${big.id}: worker`).toBeDefined();
+    expect(worker).toMatchObject(big.expected.worker);
+    const threads = reduceThreads(allEvents);
+    const thread = threads.find(
+      (item) => item.thread === big.expected.thread.thread,
+    );
+    expect(thread, `${big.id}: thread`).toBeDefined();
+    expect(thread?.title, `${big.id}: thread.title`).toBe(
+      big.expected.thread.title,
+    );
+    expect([...(thread?.aliases ?? [])].sort(), `${big.id}: thread.aliases`).toEqual(
+      [...big.expected.thread.aliases].sort(),
+    );
+    expect(thread?.comments, `${big.id}: thread.comments`).toBe(
+      big.expected.thread.comments,
+    );
   });
 });

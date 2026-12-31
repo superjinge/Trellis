@@ -269,7 +269,6 @@ export function resolveExistingChannelRef(
         `Channel '${name}' not found in ${opts.scope} scope (${project})`,
       );
     }
-    process.env.TRELLIS_CHANNEL_PROJECT = project;
     return { name, scope: opts.scope, project, dir: channelDir(name, project) };
   }
 
@@ -286,7 +285,6 @@ export function resolveExistingChannelRef(
   }
 
   if (globalExists) {
-    process.env.TRELLIS_CHANNEL_PROJECT = GLOBAL_PROJECT_KEY;
     return {
       name,
       scope: "global",
@@ -296,7 +294,6 @@ export function resolveExistingChannelRef(
   }
 
   if (fs.existsSync(eventsPath(name, current))) {
-    process.env.TRELLIS_CHANNEL_PROJECT = current;
     return {
       name,
       scope: "project",
@@ -306,7 +303,6 @@ export function resolveExistingChannelRef(
   }
 
   if (projectMatches.length === 1) {
-    process.env.TRELLIS_CHANNEL_PROJECT = projectMatches[0];
     return {
       name,
       scope: "project",

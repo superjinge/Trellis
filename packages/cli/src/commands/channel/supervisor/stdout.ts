@@ -192,32 +192,53 @@ export async function applyParseResult(
   child: Child,
   shutdown: ShutdownController,
   turnTracker?: TurnTracker,
+  project?: string,
 ): Promise<void> {
   for (const ev of result.events) {
-    // Claim the terminal slot SYNCHRONOUSLY before the await so a
-    // racing `child.on("exit") → finalizeOnExit` can't see
-    // `terminalEmitted=false` and synthesise a duplicate fallback while
-    // we're in the middle of writing the real terminal event.
-    if (ev.kind === "done" || ev.kind === "error") {
-      shutdown.markTerminalEmitted();
+    const evTurnId =
+      typeof ev.payload?.turnId === "string" ? ev.payload.turnId : undefined;
+    const isAbortedTurnEvent =
+      evTurnId !== undefined && turnTracker?.isAbortedTurn(evTurnId) === true;
+    // Record per-turn completion synchronously before awaiting so a racing
+    // caller can observe it, without disabling Turn 2+ warnings or exit synthesis.
+    // Skip stale completion frames for already-aborted turns.
+    if ((ev.kind === "done" || ev.kind === "error") && !isAbortedTurnEvent) {
+      if (typeof shutdown.markTurnCompleted === "function") {
+        shutdown.markTurnCompleted();
+      } else {
+        shutdown.markTerminalEmitted();
+      }
     }
-    await appendEvent(channelName, {
-      kind: ev.kind,
-      by: workerName,
-      ...(ev.payload ?? {}),
-    });
+    await appendEvent(
+      channelName,
+      {
+        kind: ev.kind,
+        by: workerName,
+        ...(ev.payload ?? {}),
+      },
+      project,
+    );
     if (ev.kind === "done" || ev.kind === "error") {
-      const turn = turnTracker?.finish();
+      if (isAbortedTurnEvent) {
+        continue;
+      }
+      const turn = turnTracker?.finish(
+        evTurnId ? { turnId: evTurnId } : undefined,
+      );
       if (turn) {
         const outcome: TurnOutcome = ev.kind === "done" ? "done" : "error";
-        await appendEvent(channelName, {
-          kind: "turn_finished",
-          by: workerName,
-          worker: workerName,
-          inputSeq: turn.inputSeq,
-          turnId: turn.turnId,
-          outcome,
-        });
+        await appendEvent(
+          channelName,
+          {
+            kind: "turn_finished",
+            by: workerName,
+            worker: workerName,
+            inputSeq: turn.inputSeq,
+            turnId: turn.turnId,
+            outcome,
+          },
+          project,
+        );
       }
     }
   }
@@ -225,13 +246,13 @@ export async function applyParseResult(
     const { reply, persistSessionId, persistThreadId } = result.side;
     if (persistSessionId) {
       fs.writeFileSync(
-        workerFile(channelName, workerName, "session-id"),
+        workerFile(channelName, workerName, "session-id", project),
         persistSessionId,
       );
     }
     if (persistThreadId) {
       fs.writeFileSync(
-        workerFile(channelName, workerName, "thread-id"),
+        workerFile(channelName, workerName, "thread-id", project),
         persistThreadId,
       );
     }
@@ -263,6 +284,7 @@ export function startStdoutPump(args: {
   turnTracker?: TurnTracker;
   processLines?: Promise<boolean>;
   signal?: AbortSignal;
+  project?: string;
 }): Promise<void> {
   const {
     channelName,
@@ -275,6 +297,7 @@ export function startStdoutPump(args: {
     turnTracker,
     processLines,
     signal,
+    project,
   } = args;
   const drained = pumpStdout(
     child.stdout,
@@ -289,15 +312,20 @@ export function startStdoutPump(args: {
         child,
         shutdown,
         turnTracker,
+        project,
       );
     },
     async (err) => {
       log.write(`[supervisor] stdout line handler failed: ${err.message}\n`);
-      await appendEvent(channelName, {
-        kind: "error",
-        by: `supervisor:${workerName}`,
-        message: `stdout pipeline error: ${err.message}`,
-      }).catch(() => undefined);
+      await appendEvent(
+        channelName,
+        {
+          kind: "error",
+          by: `supervisor:${workerName}`,
+          message: `stdout pipeline error: ${err.message}`,
+        },
+        project,
+      ).catch(() => undefined);
     },
     signal,
   );

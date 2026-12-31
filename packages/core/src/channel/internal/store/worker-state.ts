@@ -25,6 +25,12 @@ const TERMINAL_LIFECYCLES: ReadonlySet<WorkerLifecycle> = new Set([
   "crashed",
 ]);
 
+const NON_ABORTING_INTERRUPT_OUTCOMES: ReadonlySet<string> = new Set([
+  "failed",
+  "unsupported",
+  "queued",
+]);
+
 export interface WorkerState {
   workerId: string;
   /** Channel the worker belongs to. Stamped by the API layer. */
@@ -140,6 +146,15 @@ function blankWorker(id: string, ev: ChannelEvent): WorkerAcc {
   };
 }
 
+function isStaleTurnEvent(ev: ChannelEvent, w: WorkerAcc): boolean {
+  const evTurnId = strField(ev, "turnId");
+  return (
+    evTurnId !== undefined &&
+    w.activeTurnId !== undefined &&
+    evTurnId !== w.activeTurnId
+  );
+}
+
 /**
  * Project durable channel events into the worker registry. Pure — only
  * the event log feeds the projection (no pid files, no inbox cursors).
@@ -153,11 +168,19 @@ export function reduceWorkerRegistry(
   for (const ev of events) {
     const ident = identifyWorker(ev);
     if (!ident) continue;
+    const existedBefore = acc.has(ident.id);
     let w = acc.get(ident.id);
     if (!w) {
       if (!ident.canCreate) continue;
       w = blankWorker(ident.id, ev);
       acc.set(ident.id, w);
+    }
+    if (
+      w.terminal &&
+      ev.kind !== "spawned" &&
+      !(ev.kind === "killed" && w.lifecycle === "error")
+    ) {
+      continue;
     }
     w.updatedAt = ev.ts;
     w.lastSeq = ev.seq;
@@ -173,6 +196,9 @@ export function reduceWorkerRegistry(
         delete w.signal;
         delete w.reason;
         delete w.error;
+        if (existedBefore) {
+          w.consumedInputSeq = Math.max(0, ev.seq - 1);
+        }
         w.spawnedAt = ev.ts;
         w.idleSince = ev.ts;
         w.startedBy = ev.by;
@@ -195,6 +221,7 @@ export function reduceWorkerRegistry(
         break;
       }
       case "turn_finished": {
+        if (isStaleTurnEvent(ev, w)) break;
         w.activity = "idle";
         delete w.activeTurnId;
         delete w.activeTurnStartedAt;
@@ -202,45 +229,59 @@ export function reduceWorkerRegistry(
         break;
       }
       case "interrupted": {
-        // An interrupt aborts the active turn.
-        w.activity = "idle";
-        delete w.activeTurnId;
-        delete w.activeTurnStartedAt;
-        w.idleSince = ev.ts;
+        // Ignore stale interrupts targeting a superseded turn.
+        if (isStaleTurnEvent(ev, w)) break;
+        // Only aborting / completed interrupt outcomes return the worker to idle.
+        const outcome = strField(ev, "outcome");
+        if (!outcome || !NON_ABORTING_INTERRUPT_OUTCOMES.has(outcome)) {
+          w.activity = "idle";
+          delete w.activeTurnId;
+          delete w.activeTurnStartedAt;
+          w.idleSince = ev.ts;
+        }
         break;
       }
       case "interrupt_requested":
         // Durable intent only — no lifecycle/activity change.
         break;
       case "done": {
-        w.activity = "idle";
-        delete w.activeTurnId;
-        delete w.activeTurnStartedAt;
         if ((ev as { synthesized?: unknown }).synthesized === true) {
+          w.activity = "idle";
+          delete w.activeTurnId;
+          delete w.activeTurnStartedAt;
           w.lifecycle = "done";
           w.terminal = true;
           w.exitCode = numField(ev, "exit_code") ?? w.exitCode;
           delete w.idleSince;
         } else {
+          if (isStaleTurnEvent(ev, w)) break;
+          w.activity = "idle";
+          delete w.activeTurnId;
+          delete w.activeTurnStartedAt;
           w.idleSince = ev.ts;
         }
         break;
       }
       case "error": {
-        w.activity = "idle";
-        delete w.activeTurnId;
-        delete w.activeTurnStartedAt;
-        w.error = strField(ev, "message") ?? w.error;
         if (
           (ev as { synthesized?: unknown }).synthesized === true ||
           ev.by.startsWith("supervisor:")
         ) {
+          w.activity = "idle";
+          delete w.activeTurnId;
+          delete w.activeTurnStartedAt;
+          w.error = strField(ev, "message") ?? w.error;
           w.lifecycle = "error";
           w.terminal = true;
           w.exitCode = numField(ev, "exit_code") ?? w.exitCode;
           w.signal = strField(ev, "exit_signal") ?? w.signal;
           delete w.idleSince;
         } else {
+          if (isStaleTurnEvent(ev, w)) break;
+          w.activity = "idle";
+          delete w.activeTurnId;
+          delete w.activeTurnStartedAt;
+          w.error = strField(ev, "message") ?? w.error;
           w.idleSince = ev.ts;
         }
         break;

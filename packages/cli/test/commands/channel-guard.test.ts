@@ -14,6 +14,7 @@ import {
   enforceSpawnBudget,
   formatBudgetOverflowError,
   isIdleCleanupEligible,
+  isSupervisorProcess,
   parseWorkerGuardSection,
   resolveWorkerGuardConfig,
   scanLiveWorkers,
@@ -580,5 +581,15 @@ describe("scanLiveWorkers + enforceSpawnBudget (integration)", () => {
       isSupervisorProcess: verifySupervisor,
     });
     expect(result.allowed).toBe(true);
+  });
+
+  it("isSupervisorProcess rejects non-integer, non-positive, and injected pid values", () => {
+    expect(isSupervisorProcess(0, "c", "w")).toBe(false);
+    expect(isSupervisorProcess(-1, "c", "w")).toBe(false);
+    expect(isSupervisorProcess(1.5, "c", "w")).toBe(false);
+    expect(isSupervisorProcess(Number.NaN, "c", "w")).toBe(false);
+    expect(
+      isSupervisorProcess("1); echo injected; #" as unknown as number, "c", "w"),
+    ).toBe(false);
   });
 });

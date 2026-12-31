@@ -263,6 +263,7 @@ export async function runSupervisor(
     ...(config.idleTimeoutMs !== undefined
       ? { idleTimeoutMs: config.idleTimeoutMs }
       : {}),
+    project,
   });
 
   const stdoutDrain = createStdoutDrainControl();
@@ -289,6 +290,7 @@ export async function runSupervisor(
     turnTracker,
     processLines: stdoutDrain.processLines,
     signal: stdoutDrain.signal,
+    project,
   });
 
   // Gate the `spawned` event behind whichever child lifecycle event fires
@@ -341,7 +343,7 @@ export async function runSupervisor(
         } catch {
           // ignore — we're exiting anyway
         }
-        await cleanup(channelName, workerName).catch(() => undefined);
+        await cleanup(channelName, workerName, project).catch(() => undefined);
         process.exit(1);
       })();
       return;
@@ -387,7 +389,7 @@ export async function runSupervisor(
           `[supervisor] stdout did not close within ${SHUTDOWN_GRACE_MS}ms; draining buffered lines and exiting\n`,
         ),
       finalizeOnExit: () => shutdown.finalizeOnExit(code, sig),
-      cleanup: () => cleanup(channelName, workerName),
+      cleanup: () => cleanup(channelName, workerName, project),
       exit: () => process.exit(0),
     });
   });
@@ -510,6 +512,8 @@ export async function runSupervisor(
     signal: abort.signal,
     inboxPolicy: config.inboxPolicy ?? DEFAULT_INBOX_POLICY,
     turnTracker,
+    project,
+    shutdown,
   });
 
   // ── adapter handshake (no initial user prompt) ──
@@ -544,7 +548,11 @@ export async function runSupervisor(
   }
 }
 
-async function cleanup(channelName: string, workerName: string): Promise<void> {
+async function cleanup(
+  channelName: string,
+  workerName: string,
+  project?: string,
+): Promise<void> {
   // Remove ephemeral runtime files. Keep `log` (forensic), `session-id` /
   // `thread-id` (future resume). The .spawnlock should already be gone
   // because `withLock` released it; we delete it defensively in case the
@@ -565,14 +573,7 @@ async function cleanup(channelName: string, workerName: string): Promise<void> {
     "reservation",
   ]) {
     try {
-      fs.unlinkSync(
-        workerFile(
-          channelName,
-          workerName,
-          suffix,
-          process.env.TRELLIS_CHANNEL_PROJECT,
-        ),
-      );
+      fs.unlinkSync(workerFile(channelName, workerName, suffix, project));
     } catch {
       // already gone
     }

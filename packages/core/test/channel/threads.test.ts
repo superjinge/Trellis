@@ -194,6 +194,42 @@ describe("thread reducer and lifecycle", () => {
       ).rejects.toThrow(/not found/);
     });
 
+    it("rejects one of two concurrent renames targeting the same key", async () => {
+      await createChannel({ channel: "race-rename", by: "main", type: "forum" });
+      await postThread({
+        channel: "race-rename",
+        by: "main",
+        action: "opened",
+        thread: "a",
+      });
+      await postThread({
+        channel: "race-rename",
+        by: "main",
+        action: "opened",
+        thread: "b",
+      });
+
+      const results = await Promise.allSettled([
+        renameThread({
+          channel: "race-rename",
+          by: "main",
+          thread: "a",
+          newThread: "target",
+        }),
+        renameThread({
+          channel: "race-rename",
+          by: "main",
+          thread: "b",
+          newThread: "target",
+        }),
+      ]);
+
+      expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+      expect(results.filter((r) => r.status === "rejected")).toHaveLength(1);
+      const states = await listForumThreads({ channel: "race-rename" });
+      expect(states).toHaveLength(2);
+    });
+
     it("flattens chains a -> b -> c into c", async () => {
       await createChannel({ channel: "ch", by: "main", type: "forum" });
       await postThread({

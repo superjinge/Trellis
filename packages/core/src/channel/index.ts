@@ -1,5 +1,20 @@
 // Public channel API surface.
 
+export {
+  acquireLock,
+  releaseLock,
+  withLock,
+  tryAcquireLockSync,
+  stealStaleLockSync,
+  pidAlive,
+  parseLockPid,
+} from "./internal/store/lock.js";
+
+export type {
+  AcquireLockOptions,
+  TryAcquireLockResult,
+} from "./internal/store/lock.js";
+
 export type {
   ChannelScope,
   ChannelType,

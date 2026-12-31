@@ -64,7 +64,7 @@
 | `matchesEventFilter` / `parseCsv` | shared matching across `messages` & `watchEvents`; CSV trims & drops empties |
 | `post` / `context` / metadata | `post` on chat leaves `events.jsonl` untouched; abs file OK, rel/empty raw rejected; `linkedContext` normalized; channel context add/delete, title set/clear, legacy `type:"thread"` → `"chat"` |
 | `migrateLegacyChannels` | flat dir → `_legacy/<name>/`; marker/`_legacy`/`_default` skipped; idempotent |
-| `selectExistingChannelProject` | current bucket, unique cross-bucket (mutates env), ≥2 ambiguous, missing (names current bucket) |
+| `selectExistingChannelProject` | current bucket, unique cross-bucket (side-effect-free; never mutates `TRELLIS_CHANNEL_PROJECT`), ≥2 ambiguous, missing (names current bucket) |
 | `appendEvent` / `.seq` / `withLock` | parallel appends strictly 1..N; missing/non-int/low/high `.seq` repair; dead-pid lock recovers |
 | `watchEvents` & `to` filter | default EOF, `fromStart` byte 0, `sinceSeq` skips `<= N`; missing `to` passes, mismatch rejects, `to="exclusive"` requires explicit `to` |
 | Spawn-fail / happy turn / cold exit / kill | ENOENT → `[create, error]`, supervisor exits, pid gone; happy `create → spawned → message(to) → ...progress... → message(by:worker) → done`; direct child kill synthesizes `by=workerName, synthesized:true`; `kill` emits `killed{reason:"explicit-kill", signal:"SIGTERM"}`, gone <6s |
@@ -80,8 +80,8 @@
 1. **Terminal claim**: call `shutdown.markTerminalEmitted()` synchronously BEFORE `await appendEvent({kind:"done"|"error"})` (else `finalizeOnExit` races and synthesizes a duplicate).
 2. **Post-spawn error ordering**: call `shutdown.claim("crash")`, `await appendEvent({kind:"error"})`, THEN `await shutdown.request("SIGTERM", "crash")` (guard `if (spawnFailed) return`).
 3. **Kill ladder liveness**: check `child.exitCode === null && child.signalCode === null`, never `!child.killed`.
-4. **Cross-cwd addressing**: call `selectExistingChannelProject(name)` BEFORE `channelDir(name)` so `TRELLIS_CHANNEL_PROJECT` is locked.
-5. **Synthesized author**: use `by: workerName`, never `` `supervisor:${workerName}` ``, so `wait --from <worker>` wakes.
+4. **Cross-cwd addressing**: call `resolveExistingChannelRef(name)` (side-effect-free; never mutates `TRELLIS_CHANNEL_PROJECT`) and pass `ref.project` explicitly to `channelDir`/`eventsPath`/`watchEvents`/`appendEvent`/`workerFile`.
+5. **Synthesized author**: use `by: workerName`, never `` `supervisor:${workerName}` ``, so `wait --from <worker>` wakes. (For dead-supervisor `kill.ts` recovery and `reconcileWorkerLiveness`, `by: supervisor:<worker>` with `synthesized: true` marks the worker terminal; `channelRun` watches `startSeq`/`sinceSeq` from before spawn/send and accepts `workerName`, `supervisor:<worker>`, and `cli:kill` matching `worker === workerName`.)
 6. **Forum vs chat**: `post` is forum-only; `send` rejects `--thread`.
 
 ## Layout & Out of Scope

@@ -5,6 +5,7 @@ import {
   appendEvent,
   type CreateChannelEvent,
 } from "../internal/store/events.js";
+import { pidAlive } from "../internal/store/lock.js";
 import {
   channelDir,
   ensureBucketMarker,
@@ -71,6 +72,26 @@ export async function createChannel(
   return event as CreateChannelEvent;
 }
 
+async function terminatePidFile(pidFile: string): Promise<void> {
+  let pid = 0;
+  try {
+    pid = Number(fs.readFileSync(pidFile, "utf-8").trim());
+  } catch {
+    return;
+  }
+  if (!pid || !pidAlive(pid)) return;
+  try {
+    process.kill(pid, "SIGTERM");
+    const deadline = Date.now() + 1500;
+    while (pidAlive(pid) && Date.now() < deadline) {
+      await sleep(50);
+    }
+    if (pidAlive(pid)) process.kill(pid, "SIGKILL");
+  } catch {
+    // already dead
+  }
+}
+
 async function forceCleanChannel(name: string, project: string): Promise<void> {
   const dir = channelDir(name, project);
   let entries: string[];
@@ -81,25 +102,18 @@ async function forceCleanChannel(name: string, project: string): Promise<void> {
   }
   for (const f of entries) {
     if (!f.endsWith(".pid")) continue;
-    const pidFile = path.join(dir, f);
-    let pid = 0;
-    try {
-      pid = Number(fs.readFileSync(pidFile, "utf-8").trim());
-    } catch {
-      continue;
-    }
-    if (pid && pidAlive(pid)) {
-      try {
-        process.kill(pid, "SIGTERM");
-        const deadline = Date.now() + 1500;
-        while (pidAlive(pid) && Date.now() < deadline) {
-          await sleep(50);
-        }
-        if (pidAlive(pid)) process.kill(pid, "SIGKILL");
-      } catch {
-        // already dead
-      }
-    }
+    await terminatePidFile(path.join(dir, f));
+  }
+  // Terminate any surviving inner worker processes after supervisors stop.
+  let remaining: string[];
+  try {
+    remaining = fs.readdirSync(dir);
+  } catch {
+    remaining = entries;
+  }
+  for (const f of remaining) {
+    if (!f.endsWith(".worker-pid")) continue;
+    await terminatePidFile(path.join(dir, f));
   }
 
   try {
@@ -108,15 +122,6 @@ async function forceCleanChannel(name: string, project: string): Promise<void> {
     process.stderr.write(
       `[channel create --force] warning: failed to fully clean ${dir}: ${err instanceof Error ? err.message : err}\n`,
     );
-  }
-}
-
-function pidAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
   }
 }
 

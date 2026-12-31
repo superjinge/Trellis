@@ -5,6 +5,7 @@ import {
   readChannelEvents,
   type ChannelEvent,
 } from "../internal/store/events.js";
+import { pidAlive } from "../internal/store/lock.js";
 import { workerFile } from "../internal/store/paths.js";
 import type { ChannelScope } from "../internal/store/schema.js";
 import { watchEvents } from "../internal/store/watch.js";
@@ -110,15 +111,6 @@ export interface WorkerRuntimeObservation {
   source: "local-pid-files";
 }
 
-function pidAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 function readPidFile(path: string): number | undefined {
   try {
     const n = Number(fs.readFileSync(path, "utf-8").trim());
@@ -204,16 +196,30 @@ export async function reconcileWorkerLiveness(
   for (const w of registry.workers) {
     if (w.terminal) continue;
     const obs = obsById.get(w.workerId);
-    // A non-terminal worker whose supervisor pid is gone is a crash that
-    // never wrote a terminal event.
+    // A non-terminal worker whose supervisor pid is dead/missing (without an
+    // active spawn reservation) or whose inner worker pid is dead never wrote
+    // a terminal event.
+    let message: string | undefined;
     if (obs?.supervisorAlive === false) {
+      message = "supervisor process not alive (reconciled)";
+    } else if (
+      obs?.pid === undefined &&
+      !fs.existsSync(
+        workerFile(input.channel, w.workerId, "reservation", ref.project),
+      )
+    ) {
+      message = "supervisor pid file missing (reconciled)";
+    } else if (obs?.workerAlive === false) {
+      message = `worker process (pid ${obs.workerPid}) not alive (reconciled)`;
+    }
+    if (message !== undefined) {
       proposedEvents.push({
         seq: 0,
         ts: now.toISOString(),
         kind: "error",
         by: `supervisor:${w.workerId}`,
         worker: w.workerId,
-        message: "supervisor process not alive (reconciled)",
+        message,
         synthesized: true,
       } as ChannelEvent);
     }

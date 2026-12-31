@@ -47,9 +47,15 @@ export interface ShutdownController {
   isShuttingDown(): boolean;
   reason(): ShutdownReason | null;
 
-  /** Mark that the adapter has produced a `done` or `error` event, so
-   *  `finalizeOnExit` won't synthesise a fallback. */
+  /** Mark that a new worker turn has started, clearing per-turn completion. */
+  markTurnStarted(): void;
+  /** Mark that the active turn emitted a `done` or `error` event. */
+  markTurnCompleted(): void;
+  /** Back-compat alias for `markTurnCompleted()`. */
   markTerminalEmitted(): void;
+  hasActiveTurnCompleted(): boolean;
+  /** True only after `finalizeOnExit` has claimed process-exit synthesis,
+   *  so timeout warnings remain active during Turn 2+. */
   hasTerminalEvent(): boolean;
 
   /** Call from `child.on("exit")` — synthesises a fallback terminal
@@ -77,6 +83,8 @@ export interface CreateShutdownArgs {
   timeoutMs?: number;
   /** Recorded on the `killed` event when reason is `"idle-timeout"`. */
   idleTimeoutMs?: number;
+  /** Explicit channel project bucket. */
+  project?: string;
 }
 
 export function createShutdown(args: CreateShutdownArgs): ShutdownController {
@@ -88,11 +96,13 @@ export function createShutdown(args: CreateShutdownArgs): ShutdownController {
     graceMs,
     timeoutMs,
     idleTimeoutMs,
+    project,
   } = args;
 
   let shutdownReason: ShutdownReason | null = null;
   let requestSignal: NodeJS.Signals | null = null;
-  let terminalEmitted = false;
+  let processTerminalEmitted = false;
+  let activeTurnCompleted = false;
   let killedPromise: Promise<void> | null = null;
 
   const childStillRunning = (child: Child): boolean =>
@@ -130,16 +140,20 @@ export function createShutdown(args: CreateShutdownArgs): ShutdownController {
     reason: ShutdownReason,
     signal: NodeJS.Signals,
   ): Promise<void> => {
-    await appendEvent(channelName, {
-      kind: "killed",
-      by: `supervisor:${workerName}`,
-      reason,
-      signal,
-      ...(reason === "timeout" && timeoutMs ? { timeout_ms: timeoutMs } : {}),
-      ...(reason === "idle-timeout" && idleTimeoutMs
-        ? { idle_timeout_ms: idleTimeoutMs }
-        : {}),
-    });
+    await appendEvent(
+      channelName,
+      {
+        kind: "killed",
+        by: `supervisor:${workerName}`,
+        reason,
+        signal,
+        ...(reason === "timeout" && timeoutMs ? { timeout_ms: timeoutMs } : {}),
+        ...(reason === "idle-timeout" && idleTimeoutMs
+          ? { idle_timeout_ms: idleTimeoutMs }
+          : {}),
+      },
+      project,
+    );
   };
 
   const claim = (reason: ShutdownReason): boolean => {
@@ -188,24 +202,32 @@ export function createShutdown(args: CreateShutdownArgs): ShutdownController {
     // duplicate synthetic events. `by` is the worker name (not
     // `supervisor:<name>`) so `wait --from <worker> --kind done` wakes
     // for the synthesised event same as for an adapter-emitted one.
-    if (!terminalEmitted && shutdownReason === null) {
-      terminalEmitted = true;
-      if (code === 0) {
-        await appendEvent(channelName, {
-          kind: "done",
-          by: workerName,
-          synthesized: true,
-          exit_code: code,
-        });
+    if (!processTerminalEmitted && shutdownReason === null) {
+      processTerminalEmitted = true;
+      if (code === 0 && signal === null) {
+        await appendEvent(
+          channelName,
+          {
+            kind: "done",
+            by: workerName,
+            synthesized: true,
+            exit_code: code,
+          },
+          project,
+        );
       } else {
-        await appendEvent(channelName, {
-          kind: "error",
-          by: workerName,
-          message: `worker exited without terminal event (code=${code ?? "null"}, signal=${signal ?? "null"})`,
-          synthesized: true,
-          exit_code: code,
-          exit_signal: signal,
-        });
+        await appendEvent(
+          channelName,
+          {
+            kind: "error",
+            by: workerName,
+            message: `worker exited without terminal event (code=${code ?? "null"}, signal=${signal ?? "null"})`,
+            synthesized: true,
+            exit_code: code,
+            exit_signal: signal,
+          },
+          project,
+        );
       }
     }
     // #2 fix: wait for any in-progress `killed` append from a concurrent
@@ -213,15 +235,22 @@ export function createShutdown(args: CreateShutdownArgs): ShutdownController {
     if (killedPromise) await killedPromise.catch(() => undefined);
   };
 
+  const markTurnCompleted = (): void => {
+    activeTurnCompleted = true;
+  };
+
   return {
     request,
     claim,
     isShuttingDown: () => shutdownReason !== null,
     reason: () => shutdownReason,
-    markTerminalEmitted: () => {
-      terminalEmitted = true;
+    markTurnStarted: () => {
+      activeTurnCompleted = false;
     },
-    hasTerminalEvent: () => terminalEmitted,
+    markTurnCompleted,
+    markTerminalEmitted: markTurnCompleted,
+    hasActiveTurnCompleted: () => activeTurnCompleted,
+    hasTerminalEvent: () => processTerminalEmitted,
     finalizeOnExit,
     awaitFinalize: () => killedPromise ?? Promise.resolve(),
   };

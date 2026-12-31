@@ -1,0 +1,337 @@
+{
+  "schemaVersion": 1,
+  "description": "Cross-repo golden contract for Trellis channel worker reducer, thread rename chains, and >2 MiB log header preservation (TS core <-> Swift ChannelReader).",
+  "workerLifecycleCases": [
+    {
+      "id": "terminal-absorbs-late-events",
+      "events": [
+        { "seq": 1, "ts": "2026-12-31T08:00:01.000Z", "kind": "spawned", "by": "main", "as": "w", "provider": "codex", "inboxPolicy": "explicitOnly" },
+        { "seq": 2, "ts": "2026-12-31T08:00:02.000Z", "kind": "killed", "by": "cli:kill", "worker": "w", "reason": "explicit-kill", "signal": "SIGTERM" },
+        { "seq": 3, "ts": "2026-12-31T08:00:03.000Z", "kind": "turn_started", "by": "w", "worker": "w", "inputSeq": 1, "turnId": "t-late" },
+        { "seq": 4, "ts": "2026-12-31T08:00:04.000Z", "kind": "turn_finished", "by": "w", "worker": "w", "turnId": "t-late" },
+        { "seq": 5, "ts": "2026-12-31T08:00:05.000Z", "kind": "interrupted", "by": "main", "worker": "w", "method": "stdin", "outcome": "interrupted" },
+        { "seq": 6, "ts": "2026-12-31T08:00:06.000Z", "kind": "done", "by": "w" },
+        { "seq": 7, "ts": "2026-12-31T08:00:07.000Z", "kind": "error", "by": "w", "message": "late-error" },
+        { "seq": 8, "ts": "2026-12-31T08:00:08.000Z", "kind": "done", "by": "w", "synthesized": true, "exit_code": 0 }
+      ],
+      "expectedWorkerId": "w",
+      "expected": {
+        "lifecycle": "killed",
+        "terminal": true,
+        "activity": "idle",
+        "activeTurnId": null,
+        "idleSince": null,
+        "pendingMessageCount": 0,
+        "reason": "explicit-kill",
+        "signal": "SIGTERM",
+        "error": null,
+        "exitCode": null,
+        "lastSeq": 2
+      }
+    },
+    {
+      "id": "supervisor-error-refined-by-crash-killed",
+      "events": [
+        { "seq": 1, "ts": "2026-12-31T08:01:01.000Z", "kind": "spawned", "by": "main", "as": "w", "provider": "codex" },
+        { "seq": 2, "ts": "2026-12-31T08:01:02.000Z", "kind": "error", "by": "supervisor:w", "message": "handshake failed" },
+        { "seq": 3, "ts": "2026-12-31T08:01:03.000Z", "kind": "killed", "by": "supervisor:w", "reason": "crash", "signal": "SIGTERM" },
+        { "seq": 4, "ts": "2026-12-31T08:01:04.000Z", "kind": "turn_started", "by": "w", "worker": "w", "inputSeq": 1, "turnId": "t-late" }
+      ],
+      "expectedWorkerId": "w",
+      "expected": {
+        "lifecycle": "crashed",
+        "terminal": true,
+        "activity": "idle",
+        "activeTurnId": null,
+        "idleSince": null,
+        "pendingMessageCount": 0,
+        "reason": "crash",
+        "signal": "SIGTERM",
+        "error": "handshake failed",
+        "exitCode": null,
+        "lastSeq": 3
+      }
+    },
+    {
+      "id": "dead-supervisor-kill-synthesized-error",
+      "events": [
+        { "seq": 1, "ts": "2026-12-31T08:02:01.000Z", "kind": "spawned", "by": "main", "as": "w", "provider": "claude" },
+        { "seq": 2, "ts": "2026-12-31T08:02:02.000Z", "kind": "error", "by": "supervisor:w", "worker": "w", "message": "supervisor lost (pid 99999)", "synthesized": true }
+      ],
+      "expectedWorkerId": "w",
+      "expected": {
+        "lifecycle": "error",
+        "terminal": true,
+        "activity": "idle",
+        "activeTurnId": null,
+        "idleSince": null,
+        "pendingMessageCount": 0,
+        "reason": null,
+        "signal": null,
+        "error": "supervisor lost (pid 99999)",
+        "exitCode": null,
+        "lastSeq": 2
+      }
+    },
+    {
+      "id": "respawn-resets-consumed-input-seq",
+      "events": [
+        { "seq": 1, "ts": "2026-12-31T08:03:01.000Z", "kind": "spawned", "by": "main", "as": "w", "provider": "codex" },
+        { "seq": 2, "ts": "2026-12-31T08:03:02.000Z", "kind": "message", "by": "main", "to": "w", "text": "old-life" },
+        { "seq": 3, "ts": "2026-12-31T08:03:03.000Z", "kind": "turn_started", "by": "w", "worker": "w", "inputSeq": 100, "turnId": "t1" },
+        { "seq": 4, "ts": "2026-12-31T08:03:04.000Z", "kind": "killed", "by": "cli:kill", "worker": "w", "reason": "explicit-kill", "signal": "SIGTERM" },
+        { "seq": 5, "ts": "2026-12-31T08:03:05.000Z", "kind": "message", "by": "main", "to": "w", "text": "while-dead" },
+        { "seq": 6, "ts": "2026-12-31T08:03:06.000Z", "kind": "spawned", "by": "main", "as": "w", "provider": "codex" },
+        { "seq": 7, "ts": "2026-12-31T08:03:07.000Z", "kind": "message", "by": "main", "to": "w", "text": "new-life" }
+      ],
+      "expectedWorkerId": "w",
+      "expected": {
+        "lifecycle": "running",
+        "terminal": false,
+        "activity": "idle",
+        "activeTurnId": null,
+        "idleSince": "2026-12-31T08:03:06.000Z",
+        "pendingMessageCount": 1,
+        "reason": null,
+        "signal": null,
+        "error": null,
+        "exitCode": null,
+        "lastSeq": 6
+      }
+    },
+    {
+      "id": "fresh-spawn-counts-prespawn-backlog",
+      "events": [
+        { "seq": 1, "ts": "2026-12-31T08:04:01.000Z", "kind": "create", "by": "main", "type": "chat" },
+        { "seq": 2, "ts": "2026-12-31T08:04:02.000Z", "kind": "message", "by": "main", "to": "w", "text": "queued-before-spawn" },
+        { "seq": 3, "ts": "2026-12-31T08:04:03.000Z", "kind": "spawned", "by": "main", "as": "w", "provider": "claude" }
+      ],
+      "expectedWorkerId": "w",
+      "expected": {
+        "lifecycle": "running",
+        "terminal": false,
+        "activity": "idle",
+        "activeTurnId": null,
+        "idleSince": "2026-12-31T08:04:03.000Z",
+        "pendingMessageCount": 1,
+        "reason": null,
+        "signal": null,
+        "error": null,
+        "exitCode": null,
+        "lastSeq": 3
+      }
+    },
+    {
+      "id": "interrupt-failed-keeps-mid-turn",
+      "events": [
+        { "seq": 1, "ts": "2026-12-31T08:05:01.000Z", "kind": "spawned", "by": "main", "as": "w" },
+        { "seq": 2, "ts": "2026-12-31T08:05:02.000Z", "kind": "turn_started", "by": "w", "worker": "w", "inputSeq": 1, "turnId": "t1" },
+        { "seq": 3, "ts": "2026-12-31T08:05:03.000Z", "kind": "interrupted", "by": "main", "worker": "w", "method": "provider", "outcome": "failed" }
+      ],
+      "expectedWorkerId": "w",
+      "expected": {
+        "lifecycle": "running",
+        "terminal": false,
+        "activity": "mid-turn",
+        "activeTurnId": "t1",
+        "idleSince": null,
+        "pendingMessageCount": 0,
+        "reason": null,
+        "signal": null,
+        "error": null,
+        "exitCode": null,
+        "lastSeq": 3
+      }
+    },
+    {
+      "id": "interrupt-unsupported-keeps-mid-turn",
+      "events": [
+        { "seq": 1, "ts": "2026-12-31T08:06:01.000Z", "kind": "spawned", "by": "main", "as": "w" },
+        { "seq": 2, "ts": "2026-12-31T08:06:02.000Z", "kind": "turn_started", "by": "w", "worker": "w", "inputSeq": 1, "turnId": "t1" },
+        { "seq": 3, "ts": "2026-12-31T08:06:03.000Z", "kind": "interrupted", "by": "main", "worker": "w", "method": "none", "outcome": "unsupported" }
+      ],
+      "expectedWorkerId": "w",
+      "expected": {
+        "lifecycle": "running",
+        "terminal": false,
+        "activity": "mid-turn",
+        "activeTurnId": "t1",
+        "idleSince": null,
+        "pendingMessageCount": 0,
+        "reason": null,
+        "signal": null,
+        "error": null,
+        "exitCode": null,
+        "lastSeq": 3
+      }
+    },
+    {
+      "id": "interrupt-queued-keeps-mid-turn",
+      "events": [
+        { "seq": 1, "ts": "2026-12-31T08:07:01.000Z", "kind": "spawned", "by": "main", "as": "w" },
+        { "seq": 2, "ts": "2026-12-31T08:07:02.000Z", "kind": "turn_started", "by": "w", "worker": "w", "inputSeq": 1, "turnId": "t1" },
+        { "seq": 3, "ts": "2026-12-31T08:07:03.000Z", "kind": "interrupted", "by": "main", "worker": "w", "method": "stdin", "outcome": "queued" }
+      ],
+      "expectedWorkerId": "w",
+      "expected": {
+        "lifecycle": "running",
+        "terminal": false,
+        "activity": "mid-turn",
+        "activeTurnId": "t1",
+        "idleSince": null,
+        "pendingMessageCount": 0,
+        "reason": null,
+        "signal": null,
+        "error": null,
+        "exitCode": null,
+        "lastSeq": 3
+      }
+    },
+    {
+      "id": "interrupt-succeeded-clears-mid-turn",
+      "events": [
+        { "seq": 1, "ts": "2026-12-31T08:08:01.000Z", "kind": "spawned", "by": "main", "as": "w" },
+        { "seq": 2, "ts": "2026-12-31T08:08:02.000Z", "kind": "turn_started", "by": "w", "worker": "w", "inputSeq": 1, "turnId": "t1" },
+        { "seq": 3, "ts": "2026-12-31T08:08:03.000Z", "kind": "interrupted", "by": "main", "worker": "w", "method": "provider", "outcome": "interrupted" }
+      ],
+      "expectedWorkerId": "w",
+      "expected": {
+        "lifecycle": "running",
+        "terminal": false,
+        "activity": "idle",
+        "activeTurnId": null,
+        "idleSince": "2026-12-31T08:08:03.000Z",
+        "pendingMessageCount": 0,
+        "reason": null,
+        "signal": null,
+        "error": null,
+        "exitCode": null,
+        "lastSeq": 3
+      }
+    },
+    {
+      "id": "interrupt-omitted-outcome-legacy-clears",
+      "events": [
+        { "seq": 1, "ts": "2026-12-31T08:09:01.000Z", "kind": "spawned", "by": "main", "as": "w" },
+        { "seq": 2, "ts": "2026-12-31T08:09:02.000Z", "kind": "turn_started", "by": "w", "worker": "w", "inputSeq": 1, "turnId": "t1" },
+        { "seq": 3, "ts": "2026-12-31T08:09:03.000Z", "kind": "interrupted", "by": "main", "worker": "w", "method": "stdin" }
+      ],
+      "expectedWorkerId": "w",
+      "expected": {
+        "lifecycle": "running",
+        "terminal": false,
+        "activity": "idle",
+        "activeTurnId": null,
+        "idleSince": "2026-12-31T08:09:03.000Z",
+        "pendingMessageCount": 0,
+        "reason": null,
+        "signal": null,
+        "error": null,
+        "exitCode": null,
+        "lastSeq": 3
+      }
+    },
+    {
+      "id": "turn-1-done-turn-2-synthesized-crash",
+      "events": [
+        { "seq": 1, "ts": "2026-12-31T08:10:01.000Z", "kind": "spawned", "by": "main", "as": "w", "provider": "claude" },
+        { "seq": 2, "ts": "2026-12-31T08:10:02.000Z", "kind": "turn_started", "by": "w", "worker": "w", "inputSeq": 1, "turnId": "t1" },
+        { "seq": 3, "ts": "2026-12-31T08:10:03.000Z", "kind": "done", "by": "w" },
+        { "seq": 4, "ts": "2026-12-31T08:10:04.000Z", "kind": "turn_finished", "by": "w", "worker": "w", "turnId": "t1", "outcome": "done" },
+        { "seq": 5, "ts": "2026-12-31T08:10:05.000Z", "kind": "turn_started", "by": "w", "worker": "w", "inputSeq": 4, "turnId": "t2" },
+        { "seq": 6, "ts": "2026-12-31T08:10:06.000Z", "kind": "error", "by": "w", "message": "worker exited without terminal event (code=1, signal=null)", "synthesized": true, "exit_code": 1 }
+      ],
+      "expectedWorkerId": "w",
+      "expected": {
+        "lifecycle": "error",
+        "terminal": true,
+        "activity": "idle",
+        "activeTurnId": null,
+        "idleSince": null,
+        "pendingMessageCount": 0,
+        "reason": null,
+        "signal": null,
+        "error": "worker exited without terminal event (code=1, signal=null)",
+        "exitCode": 1,
+        "lastSeq": 6
+      }
+    },
+    {
+      "id": "stale-aborted-turn-done-keeps-turn-2-mid-turn",
+      "events": [
+        { "seq": 1, "ts": "2026-12-31T08:11:01.000Z", "kind": "spawned", "by": "main", "as": "w", "provider": "codex" },
+        { "seq": 2, "ts": "2026-12-31T08:11:02.000Z", "kind": "turn_started", "by": "w", "worker": "w", "inputSeq": 1, "turnId": "t1" },
+        { "seq": 3, "ts": "2026-12-31T08:11:03.000Z", "kind": "turn_finished", "by": "w", "worker": "w", "turnId": "t1", "outcome": "aborted" },
+        { "seq": 4, "ts": "2026-12-31T08:11:04.000Z", "kind": "interrupted", "by": "main", "worker": "w", "turnId": "t1", "method": "stdin", "outcome": "interrupted" },
+        { "seq": 5, "ts": "2026-12-31T08:11:05.000Z", "kind": "turn_started", "by": "w", "worker": "w", "inputSeq": 4, "turnId": "t2" },
+        { "seq": 6, "ts": "2026-12-31T08:11:06.000Z", "kind": "done", "by": "w", "turnId": "t1" },
+        { "seq": 7, "ts": "2026-12-31T08:11:07.000Z", "kind": "error", "by": "w", "turnId": "t1", "message": "stale-turn-1-error" },
+        { "seq": 8, "ts": "2026-12-31T08:11:08.000Z", "kind": "turn_finished", "by": "w", "worker": "w", "turnId": "t1", "outcome": "done" }
+      ],
+      "expectedWorkerId": "w",
+      "expected": {
+        "lifecycle": "running",
+        "terminal": false,
+        "activity": "mid-turn",
+        "activeTurnId": "t2",
+        "idleSince": null,
+        "pendingMessageCount": 0,
+        "reason": null,
+        "signal": null,
+        "error": null,
+        "exitCode": null,
+        "lastSeq": 8
+      }
+    }
+  ],
+  "threadRenameCases": [
+    {
+      "id": "chain-and-late-old-key",
+      "events": [
+        { "seq": 1, "ts": "2026-12-31T09:00:01.000Z", "kind": "create", "by": "main", "type": "forum" },
+        { "seq": 2, "ts": "2026-12-31T09:00:02.000Z", "kind": "thread", "by": "main", "action": "opened", "thread": "a", "title": "Chain" },
+        { "seq": 3, "ts": "2026-12-31T09:00:03.000Z", "kind": "thread", "by": "main", "action": "comment", "thread": "a", "text": "first" },
+        { "seq": 4, "ts": "2026-12-31T09:00:04.000Z", "kind": "thread", "by": "main", "action": "rename", "thread": "a", "newThread": "b" },
+        { "seq": 5, "ts": "2026-12-31T09:00:05.000Z", "kind": "thread", "by": "main", "action": "rename", "thread": "b", "newThread": "c" },
+        { "seq": 6, "ts": "2026-12-31T09:00:06.000Z", "kind": "thread", "by": "main", "action": "comment", "thread": "a", "text": "late-on-old-key" }
+      ],
+      "expectedThread": "c",
+      "expectedTitle": "Chain",
+      "expectedAliases": ["a", "b"],
+      "expectedComments": 2
+    }
+  ],
+  "oversizedLogPreservationCase": {
+    "id": "preserve-spawned-title-and-thread-rename-over-2mb",
+    "prefixEvents": [
+      { "seq": 1, "ts": "2026-12-31T10:00:01.000Z", "kind": "create", "by": "main", "type": "forum", "description": "Large log test" },
+      { "seq": 2, "ts": "2026-12-31T10:00:02.000Z", "kind": "channel", "by": "main", "action": "title", "title": "Big Channel" },
+      { "seq": 3, "ts": "2026-12-31T10:00:03.000Z", "kind": "spawned", "by": "main", "as": "long-lived", "provider": "codex", "inboxPolicy": "broadcastAndExplicit" },
+      { "seq": 4, "ts": "2026-12-31T10:00:04.000Z", "kind": "thread", "by": "main", "action": "opened", "thread": "t-early", "title": "Early Thread" },
+      { "seq": 5, "ts": "2026-12-31T10:00:05.000Z", "kind": "thread", "by": "main", "action": "rename", "thread": "t-early", "newThread": "t-final" }
+    ],
+    "fillerCount": 600,
+    "fillerPayloadBytes": 4000,
+    "tailEvents": [
+      { "seq": 606, "ts": "2026-12-31T10:20:06.000Z", "kind": "message", "by": "main", "text": "tail broadcast" },
+      { "seq": 607, "ts": "2026-12-31T10:20:07.000Z", "kind": "thread", "by": "main", "action": "comment", "thread": "t-final", "text": "still here" }
+    ],
+    "expected": {
+      "type": "forum",
+      "title": "Big Channel",
+      "worker": {
+        "workerId": "long-lived",
+        "lifecycle": "running",
+        "terminal": false,
+        "inboxPolicy": "broadcastAndExplicit",
+        "pendingMessageCount": 1
+      },
+      "thread": {
+        "thread": "t-final",
+        "title": "Early Thread",
+        "aliases": ["t-early"],
+        "comments": 1
+      }
+    }
+  }
+}

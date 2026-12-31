@@ -15,7 +15,7 @@ import {
   formatBudgetOverflowError,
   resolveWorkerGuardConfig,
 } from "./guard.js";
-import { withLock } from "./store/lock.js";
+import { pidAlive, withLock } from "./store/lock.js";
 import {
   channelDir,
   projectDir,
@@ -242,7 +242,7 @@ async function spawnLocked(
   const pidPath = workerFile(channelName, resolved.as, "pid", project);
   if (fs.existsSync(pidPath)) {
     const existing = Number(fs.readFileSync(pidPath, "utf-8").trim());
-    if (existing && processAlive(existing)) {
+    if (existing && pidAlive(existing)) {
       throw new Error(
         `Worker '${resolved.as}' is already running in channel '${channelName}' (pid ${existing})`,
       );
@@ -364,15 +364,6 @@ async function spawnLocked(
   };
   console.log(JSON.stringify(result));
   return result;
-}
-
-function processAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 function resolveCliEntry(): string {

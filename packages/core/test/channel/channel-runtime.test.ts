@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -6,6 +7,7 @@ import {
   interruptWorker,
   listWorkers,
   readChannelEvents,
+  reconcileWorkerLiveness,
   requestInterrupt,
   sendMessage,
   spawnWorker,
@@ -16,6 +18,10 @@ import {
   type WorkerState,
 } from "../../src/channel/index.js";
 import { appendEvent } from "../../src/channel/internal/store/events.js";
+import {
+  projectKey,
+  workerFile,
+} from "../../src/channel/internal/store/paths.js";
 import { setupChannelTmp, type TmpEnv } from "./setup.js";
 
 const fakeRuntime: WorkerRuntime = {
@@ -345,6 +351,96 @@ describe("spawnWorker / interrupt APIs", () => {
       fakeRuntime,
     );
     expect(result.delivery).toBe("interrupted-current-turn");
+  });
+
+  it("spawnWorker rejects duplicate active workerId and rolls back on append failure", async () => {
+    await createChannel({ channel: "dup", by: "main" });
+    await spawnWorker(
+      { channel: "dup", cwd: env.projectDir, by: "main", workerId: "w", systemPrompt: "x" },
+      fakeRuntime,
+    );
+
+    await expect(
+      spawnWorker(
+        { channel: "dup", cwd: env.projectDir, by: "main", workerId: "w", systemPrompt: "x" },
+        fakeRuntime,
+      ),
+    ).rejects.toThrow(/already running/);
+
+    const stop = vi.fn(async () => ({ stopped: true }));
+    const failingRuntime: WorkerRuntime = {
+      start: async (input) => ({
+        workerId: input.workerId,
+        provider: "claude",
+        pid: 4242,
+        startedAt: new Date().toISOString(),
+      }),
+      stop,
+    };
+
+    await expect(
+      spawnWorker(
+        {
+          channel: "dup",
+          cwd: env.projectDir,
+          by: "main",
+          workerId: "bad",
+          systemPrompt: "x",
+          meta: [] as unknown as Record<string, unknown>,
+        },
+        failingRuntime,
+      ),
+    ).rejects.toThrow(/meta must be a plain JSON object/);
+    expect(stop).toHaveBeenCalledWith({
+      workerId: "bad",
+      reason: "crash",
+      force: true,
+    });
+  });
+
+  it("reconcileWorkerLiveness covers live, dead pid, missing pid, reservation, dead worker-pid, and appendTerminalEvents", async () => {
+    await createChannel({ channel: "rec", by: "main" });
+    const proj = projectKey(env.projectDir);
+    for (const id of ["live", "dead-sup", "missing-pid", "reserved", "dead-child"]) {
+      await spawnWorker(
+        { channel: "rec", cwd: env.projectDir, by: "main", workerId: id, systemPrompt: "x" },
+        fakeRuntime,
+      );
+    }
+
+    const deadPid = 999999;
+    vi.spyOn(process, "kill").mockImplementation((pid) => {
+      if (pid === deadPid) {
+        throw Object.assign(new Error("no such process"), { code: "ESRCH" });
+      }
+      return true;
+    });
+
+    fs.writeFileSync(workerFile("rec", "live", "pid", proj), String(process.pid));
+    fs.writeFileSync(workerFile("rec", "live", "worker-pid", proj), String(process.pid));
+    fs.writeFileSync(workerFile("rec", "dead-sup", "pid", proj), String(deadPid));
+    fs.writeFileSync(workerFile("rec", "reserved", "reservation", proj), "{}");
+    fs.writeFileSync(workerFile("rec", "dead-child", "pid", proj), String(process.pid));
+    fs.writeFileSync(workerFile("rec", "dead-child", "worker-pid", proj), String(deadPid));
+
+    const dry = await reconcileWorkerLiveness({ channel: "rec" });
+    expect(dry.appended).toHaveLength(0);
+    const byWorker = new Map(
+      dry.proposedEvents.map((e) => [String(e.worker), String(e.message)]),
+    );
+    expect(byWorker.has("live")).toBe(false);
+    expect(byWorker.has("reserved")).toBe(false);
+    expect(byWorker.get("dead-sup")).toContain("supervisor process not alive");
+    expect(byWorker.get("missing-pid")).toContain("supervisor pid file missing");
+    expect(byWorker.get("dead-child")).toContain(`worker process (pid ${deadPid}) not alive`);
+
+    const applied = await reconcileWorkerLiveness({
+      channel: "rec",
+      appendTerminalEvents: true,
+    });
+    expect(applied.appended).toHaveLength(3);
+    const active = await listWorkers({ channel: "rec" });
+    expect(active.map((w) => w.workerId).sort()).toEqual(["live", "reserved"]);
   });
 });
 

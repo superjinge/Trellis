@@ -1,5 +1,7 @@
+import { reduceChannelMetadata } from "../internal/store/channel-metadata.js";
 import {
   appendEvent,
+  appendEventWithGuard,
   type ThreadChannelEvent,
 } from "../internal/store/events.js";
 import { normalizeThreadKey } from "../internal/store/schema.js";
@@ -93,43 +95,13 @@ export async function renameThread(
     ...(opts.projectKey !== undefined ? { projectKey: opts.projectKey } : {}),
     ...(opts.cwd !== undefined ? { cwd: opts.cwd } : {}),
   });
-  const events = await readForumChannelEvents(
-    opts.channel,
-    ref.project,
-    "thread rename",
-  );
   const oldKey = normalizeThreadKey(opts.thread);
   const newKey = normalizeThreadKey(opts.newThread);
   if (oldKey === newKey) {
     throw new Error("Old and new thread keys are identical");
   }
-  // Reject renames that would silently merge two existing threads.
-  const resolver = buildThreadAliasResolver(events);
-  const oldCurrent = resolver.resolve(oldKey);
-  const currentTarget = resolver.resolve(newKey);
-  const knownKeys = new Set<string>();
-  for (const ev of events) {
-    if (
-      ev.kind === "thread" &&
-      typeof (ev as ThreadChannelEvent).thread === "string"
-    ) {
-      knownKeys.add(
-        resolver.resolve((ev as ThreadChannelEvent).thread),
-      );
-    }
-  }
-  if (!knownKeys.has(oldCurrent)) {
-    throw new Error(
-      `Thread '${oldKey}' not found in channel '${opts.channel}'.`,
-    );
-  }
-  if (knownKeys.has(currentTarget) && currentTarget !== oldCurrent) {
-    throw new Error(
-      `Thread '${newKey}' already exists in channel '${opts.channel}'. Refusing to merge two timelines.`,
-    );
-  }
 
-  const event = await appendEvent(
+  const event = await appendEventWithGuard(
     opts.channel,
     {
       kind: "thread",
@@ -141,6 +113,37 @@ export async function renameThread(
       ...(opts.meta !== undefined ? { meta: opts.meta } : {}),
     },
     ref.project,
+    (events) => {
+      const metadata = reduceChannelMetadata(events);
+      if (metadata.type !== "forum") {
+        throw new Error(
+          `Channel '${opts.channel}' is type '${metadata.type}'. 'thread rename' requires a forum channel.`,
+        );
+      }
+      // Reject renames that would silently merge two existing threads.
+      const resolver = buildThreadAliasResolver(events);
+      const oldCurrent = resolver.resolve(oldKey);
+      const currentTarget = resolver.resolve(newKey);
+      const knownKeys = new Set<string>();
+      for (const ev of events) {
+        if (
+          ev.kind === "thread" &&
+          typeof (ev as ThreadChannelEvent).thread === "string"
+        ) {
+          knownKeys.add(resolver.resolve((ev as ThreadChannelEvent).thread));
+        }
+      }
+      if (!knownKeys.has(oldCurrent)) {
+        throw new Error(
+          `Thread '${oldKey}' not found in channel '${opts.channel}'.`,
+        );
+      }
+      if (knownKeys.has(currentTarget) && currentTarget !== oldCurrent) {
+        throw new Error(
+          `Thread '${newKey}' already exists in channel '${opts.channel}'. Refusing to merge two timelines.`,
+        );
+      }
+    },
   );
   return event as ThreadChannelEvent;
 }

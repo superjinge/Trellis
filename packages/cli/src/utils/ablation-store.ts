@@ -13,6 +13,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { z } from "zod";
+import {
+  pidAlive,
+  releaseLock,
+  stealStaleLockSync,
+  tryAcquireLockSync,
+} from "@mindfoldhq/trellis-core/channel";
 
 import { VERSION } from "../constants/version.js";
 import { writeFileAtomic } from "./atomic-write.js";
@@ -603,61 +609,22 @@ function mayAlreadyBeRestored(state: AblationStateV1): boolean {
   return state.status === "preparing" || state.status === "restoring";
 }
 
-function pidAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function acquireProjectLock(paths: TransactionPaths): void {
+function acquireProjectLock(paths: TransactionPaths): string {
   ensurePrivateDirectory(paths.stateRoot);
   for (let attempt = 0; attempt < 2; attempt += 1) {
-    try {
-      const fd = fs.openSync(paths.lockFile, "wx", 0o600);
-      try {
-        fs.writeSync(fd, String(process.pid));
-      } finally {
-        fs.closeSync(fd);
-      }
-      return;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-    }
+    const res = tryAcquireLockSync(paths.lockFile, { mode: 0o600 });
+    if (res.acquired) return res.token;
 
-    let holderPid = 0;
-    try {
-      holderPid = Number(fs.readFileSync(paths.lockFile, "utf-8").trim());
-    } catch {
-      continue;
-    }
-    if (holderPid && pidAlive(holderPid)) {
+    if (res.holderPid !== null && pidAlive(res.holderPid)) {
       throw new Error(
-        `Another Trellis ablation operation is already in progress for this project (pid ${holderPid}).`,
+        `Another Trellis ablation operation is already in progress for this project (pid ${res.holderPid}).`,
       );
     }
-    try {
-      fs.unlinkSync(paths.lockFile);
-    } catch {
-      // A concurrent process changed the lock; retry the atomic create once.
-    }
+    stealStaleLockSync(paths.lockFile, { logPrefix: "" });
   }
   throw new Error(
     "Unable to acquire the Trellis ablation-operation lock; retry the command.",
   );
-}
-
-function releaseProjectLock(paths: TransactionPaths): void {
-  try {
-    const holder = fs.readFileSync(paths.lockFile, "utf-8").trim();
-    if (holder === String(process.pid)) {
-      fs.unlinkSync(paths.lockFile);
-    }
-  } catch {
-    // Already released or replaced by another process.
-  }
 }
 
 /** Serialize ablate/restore state and project mutations for one project. */
@@ -665,11 +632,11 @@ export function withAblationProjectLock<T>(
   paths: TransactionPaths,
   operation: () => T,
 ): T {
-  acquireProjectLock(paths);
+  const token = acquireProjectLock(paths);
   try {
     return operation();
   } finally {
-    releaseProjectLock(paths);
+    releaseLock(paths.lockFile, token);
   }
 }
 
@@ -935,7 +902,7 @@ export function restoreAblationTransaction(
 ): void {
   const projectRoot = canonicalProjectRoot(transaction.state.projectRoot);
   const paths = getTransactionPaths(projectRoot, transaction.paths.stateRoot);
-  acquireProjectLock(paths);
+  const token = acquireProjectLock(paths);
   try {
     const reloaded = loadAblationTransaction(projectRoot, paths.stateRoot);
     if (!reloaded) {
@@ -961,7 +928,7 @@ export function restoreAblationTransaction(
     verifyRestoredState(transaction);
     if (options.deleteAfterRestore) deleteAblationTransaction(transaction);
   } finally {
-    releaseProjectLock(paths);
+    releaseLock(paths.lockFile, token);
   }
 }
 

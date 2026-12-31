@@ -25,6 +25,7 @@ import {
 
 import { DIR_NAMES } from "../../constants/paths.js";
 
+import { pidAlive } from "./store/lock.js";
 import {
   channelDir,
   channelRoot,
@@ -432,36 +433,43 @@ function readPid(p: string): number | undefined {
   }
 }
 
-function pidAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 export function isSupervisorProcess(
   pid: number,
   channel: string,
   worker: string,
 ): boolean {
-  if (process.platform === "win32") return false;
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  const pattern = new RegExp(
+    [
+      "(?:^|\\s)channel\\s+__supervisor\\s+",
+      escapeRegExp(channel),
+      "\\s+",
+      escapeRegExp(worker),
+      "(?:\\s|$)",
+    ].join(""),
+  );
   try {
-    const command = execFileSync("ps", ["-p", String(pid), "-o", "command="], {
-      encoding: "utf-8",
-      timeout: 1000,
-      stdio: ["ignore", "pipe", "ignore"],
-    }).trim();
-    const pattern = new RegExp(
-      [
-        "(?:^|\\s)channel\\s+__supervisor\\s+",
-        escapeRegExp(channel),
-        "\\s+",
-        escapeRegExp(worker),
-        "(?:\\s|$)",
-      ].join(""),
-    );
+    const command =
+      process.platform === "win32"
+        ? execFileSync(
+            "powershell.exe",
+            [
+              "-NoProfile",
+              "-Command",
+              `(Get-CimInstance Win32_Process -Filter "ProcessId=${pid}").CommandLine`,
+            ],
+            {
+              encoding: "utf-8",
+              timeout: 1000,
+              stdio: ["ignore", "pipe", "ignore"],
+              windowsHide: true,
+            },
+          ).trim()
+        : execFileSync("ps", ["-p", String(pid), "-o", "command="], {
+            encoding: "utf-8",
+            timeout: 1000,
+            stdio: ["ignore", "pipe", "ignore"],
+          }).trim();
     return pattern.test(command);
   } catch {
     return false;

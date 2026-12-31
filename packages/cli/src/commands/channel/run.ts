@@ -18,8 +18,13 @@ import { createChannel } from "./create.js";
 import { channelRm } from "./rm.js";
 import { channelSend } from "./send.js";
 import { channelSpawn } from "./spawn.js";
-import { channelDir, eventsPath } from "./store/paths.js";
-import type { ChannelEvent } from "./store/events.js";
+import {
+  channelDir,
+  currentProjectKey,
+  eventsPath,
+  projectKey,
+} from "./store/paths.js";
+import { readLastSeq, type ChannelEvent } from "./store/events.js";
 import { watchEvents } from "./store/watch.js";
 
 export interface RunOptions {
@@ -49,6 +54,8 @@ export async function channelRun(opts: RunOptions): Promise<void> {
     ephemeral: true,
     origin: "run",
   });
+  const project = opts.cwd ? projectKey(opts.cwd) : currentProjectKey();
+  const startSeq = await readLastSeq(name, project);
 
   let workerName: string | null = null;
   let succeeded = false;
@@ -73,18 +80,18 @@ export async function channelRun(opts: RunOptions): Promise<void> {
       stdin: opts.stdin,
     });
 
-    await waitForDone(name, workerName, timeoutMs);
-    await printFinalMessage(name, workerName);
+    await waitForDone(name, workerName, timeoutMs, startSeq, project);
+    await printFinalMessage(name, workerName, project);
     succeeded = true;
   } finally {
     if (succeeded) {
       // Clean removal — the channel served its purpose.
-      await channelRm(name, { force: true });
+      await channelRm(name, { force: true, project });
     } else {
       // Failure path: keep the channel so the user can inspect events.jsonl,
       // logs, pid state etc. The ephemeral flag remains, so a later
       // `channel prune --ephemeral` will still clean it.
-      const dir = channelDir(name);
+      const dir = channelDir(name, project);
       process.stderr.write(
         `channel kept for inspection: ${dir}\n` +
           `(ephemeral — will be removed by \`channel prune --ephemeral\`)\n`,
@@ -102,6 +109,8 @@ async function waitForDone(
   channelName: string,
   workerName: string,
   timeoutMs: number,
+  sinceSeq: number,
+  project: string,
 ): Promise<void> {
   const abort = new AbortController();
   const timer = setTimeout(() => abort.abort(), timeoutMs);
@@ -110,10 +119,20 @@ async function waitForDone(
       channelName,
       {
         self: "main",
-        from: [workerName],
+        from: [workerName, `supervisor:${workerName}`, "cli:kill"],
       },
-      { signal: abort.signal },
+      { signal: abort.signal, sinceSeq, project },
     )) {
+      if (ev.by === "cli:kill") {
+        const target =
+          (ev as { worker?: string; as?: string }).worker ??
+          (ev as { as?: string }).as;
+        if (ev.kind === "killed" && target === workerName) {
+          const reason = (ev as { reason?: string }).reason ?? "(unknown)";
+          throw new Error(`worker ${workerName} killed before done: ${reason}`);
+        }
+        continue;
+      }
       if (ev.kind === "done") return;
       if (ev.kind === "error") {
         const msg = (ev as { message?: string }).message ?? "(no message)";
@@ -137,8 +156,9 @@ async function waitForDone(
 async function printFinalMessage(
   channelName: string,
   workerName: string,
+  project: string,
 ): Promise<void> {
-  const file = eventsPath(channelName);
+  const file = eventsPath(channelName, project);
   if (!fs.existsSync(file)) return;
   const lines = fs
     .readFileSync(file, "utf-8")

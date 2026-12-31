@@ -57,9 +57,7 @@ fs.writeFileSync(hashesPath, JSON.stringify(payload, null, 2));
 writeFileAtomic(hashesPath, JSON.stringify(payload, null, 2));
 ```
 
-> **Note**: atomic write fixes the *crash window*. It does **not** fix
-> concurrent last-writer-wins (multiple processes RMW the same file). File
-> locking / seq reconciliation is a separate, still-open concern.
+> **Note**: atomic write fixes the *crash window*, not concurrent RMW. Use the single advisory lock in `@mindfoldhq/trellis-core/channel` (`packages/core/src/channel/internal/store/lock.ts`; re-exported by `cli/.../channel/store/lock.ts`, reused by `ablation-store.ts`): temp file + `linkSync` (`${pid}:${nonce}`, `openSync("wx")` only on `ENOSYS`/`ENOTSUP`/`EXDEV`), `EPERM`-safe `pidAlive`, `parseLockPid`, token-checked `releaseLock`, and `.steal` mutex serializing dead-PID recovery.
 
 ---
 
@@ -76,11 +74,7 @@ delete escapes the store.
 | `task.py archive <name>` target | `is_within_tasks_dir(task_dir_abs, repo_root)` — dir must be a direct child of `.trellis/tasks/` | `scripts/common/task_utils.py` |
 | rename-dir migration source | `dirHasManifestEntries(fromDir, hashes)` — only auto-move a dir Trellis provably created | `commands/update.ts` |
 
-> **Why the chokepoint, not the entrypoint**: validating inside `channelDir`
-> (not in each of create/rm/run) means one guard covers every current and future
-> caller. `spawn.ts` had long *asserted* this — a "CLI layer already validates
-> names" comment — while no such validation existed; adding the guard at the
-> `channelDir` chokepoint is what finally made that comment true.
+> **Why chokepoint**: validating inside `channelDir` covers every caller (preventing drift like `spawn.ts`'s old comment claiming unimplemented CLI validation).
 
 ```ts
 // Correct: guard lives in the shared path builder

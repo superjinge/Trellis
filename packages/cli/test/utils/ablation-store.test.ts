@@ -290,6 +290,25 @@ describe("ablation-store", () => {
     verifyRestoredState(transaction);
   });
 
+  it("treats an EPERM lock holder as alive and refuses to steal it", () => {
+    const transaction = stage();
+    removeManagedState();
+    transitionAblationState(transaction, "applied");
+    fs.writeFileSync(transaction.paths.lockFile, "888888:abcdef012345", {
+      mode: 0o600,
+    });
+    vi.spyOn(process, "kill").mockImplementation(() => {
+      throw Object.assign(new Error("operation not permitted"), {
+        code: "EPERM",
+      });
+    });
+
+    expect(() => restoreAblationTransaction(transaction)).toThrow(
+      /ablation operation is already in progress for this project \(pid 888888\)/,
+    );
+    expect(fs.existsSync(transaction.paths.lockFile)).toBe(true);
+  });
+
   it("reserves the project before a separate process can stage a concurrent ablation", async () => {
     const lockFile = getTransactionPaths(projectDir).lockFile;
     fs.mkdirSync(path.dirname(lockFile), { recursive: true });

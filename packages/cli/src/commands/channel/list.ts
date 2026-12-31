@@ -16,6 +16,7 @@ import {
   type ChannelEvent,
   type CreateChannelEvent,
 } from "./store/events.js";
+import { pidAlive } from "./store/lock.js";
 import {
   channelDir,
   currentProjectKey,
@@ -198,15 +199,6 @@ function summarize(name: string, project: string): ChannelSummary | null {
     totalEvents,
     ephemeral: firstEvent?.ephemeral === true,
   };
-}
-
-function pidAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 function printTable(rows: ChannelSummary[]): void {

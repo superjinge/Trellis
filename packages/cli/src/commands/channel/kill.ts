@@ -1,7 +1,7 @@
 import fs from "node:fs";
 
 import { appendEvent } from "./store/events.js";
-import { withLock } from "./store/lock.js";
+import { pidAlive, withLock } from "./store/lock.js";
 import {
   resolveExistingChannelRef,
   workerFile,
@@ -47,17 +47,19 @@ async function killLocked(
     );
   }
   const supervisorPid = Number(fs.readFileSync(pidPath, "utf-8").trim());
-  if (!supervisorPid || !alive(supervisorPid)) {
+  if (!supervisorPid || !pidAlive(supervisorPid)) {
     await appendEvent(
       channelName,
       {
         kind: "error",
-        by: `cli:kill`,
-        message: `supervisor lost (pid ${supervisorPid})`,
+        by: `supervisor:${opts.as}`,
         worker: opts.as,
+        message: `supervisor lost (pid ${supervisorPid})`,
+        synthesized: true,
       },
       project,
     );
+    await terminateWorkerPidIfAlive(channelName, opts.as, project);
     cleanupFiles(channelName, opts.as, project);
     return;
   }
@@ -72,7 +74,7 @@ async function killLocked(
     );
     if (fs.existsSync(workerPidPath)) {
       const wpid = Number(fs.readFileSync(workerPidPath, "utf-8").trim());
-      if (wpid && alive(wpid)) {
+      if (wpid && pidAlive(wpid)) {
         try {
           process.kill(wpid, "SIGKILL");
         } catch {
@@ -109,11 +111,11 @@ async function killLocked(
 
   // Wait for supervisor to actually exit
   const deadline = Date.now() + KILL_GRACE_MS;
-  while (alive(supervisorPid) && Date.now() < deadline) {
+  while (pidAlive(supervisorPid) && Date.now() < deadline) {
     await sleep(POLL_INTERVAL_MS);
   }
 
-  if (alive(supervisorPid)) {
+  if (pidAlive(supervisorPid)) {
     // Grace expired — force kill. Supervisor's onShutdown handler never
     // got to fire (or it deadlocked), so we write the `killed` event from
     // the CLI side to keep the channel log truthful.
@@ -122,6 +124,7 @@ async function killLocked(
     } catch {
       // already dead
     }
+    await terminateWorkerPidIfAlive(channelName, opts.as, project);
     await appendEvent(
       channelName,
       {
@@ -139,12 +142,28 @@ async function killLocked(
   cleanupFiles(channelName, opts.as, project);
 }
 
-function alive(pid: number): boolean {
+async function terminateWorkerPidIfAlive(
+  channelName: string,
+  worker: string,
+  project: string,
+): Promise<void> {
+  const workerPidPath = workerFile(channelName, worker, "worker-pid", project);
+  let wpid = 0;
   try {
-    process.kill(pid, 0);
-    return true;
+    wpid = Number(fs.readFileSync(workerPidPath, "utf-8").trim());
   } catch {
-    return false;
+    return;
+  }
+  if (!wpid || !pidAlive(wpid)) return;
+  try {
+    process.kill(wpid, "SIGTERM");
+    const deadline = Date.now() + 1500;
+    while (pidAlive(wpid) && Date.now() < deadline) {
+      await sleep(50);
+    }
+    if (pidAlive(wpid)) process.kill(wpid, "SIGKILL");
+  } catch {
+    // already dead
   }
 }
 
@@ -163,6 +182,8 @@ function cleanupFiles(
     "config",
     "system-prompt.md",
     "spawnlock",
+    "shutdown-reason",
+    "reservation",
   ]) {
     try {
       fs.unlinkSync(workerFile(channelName, worker, suffix, project));
