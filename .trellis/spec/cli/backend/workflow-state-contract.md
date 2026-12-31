@@ -75,7 +75,8 @@ Every writer of `task.json.status` (hooks never write it; `linear_sync.py` write
 
 ## Lifecycle Events, Reachability & Custom Statuses
 
-- **`after_create`** → `"planning"`; **`after_start`** → `"in_progress"` (if prior `"planning"`); **`after_finish`** → status **unchanged** (clears session pointer only — use `after_archive` for external "done" sync); **`after_archive`** → `"completed"` then archived.
+- **`after_create`** → `"planning"` (`--force` refuses overwriting tasks with active children); **`after_start`** → `"in_progress"` (if prior `"planning"`; `cmd_start` rejects archived/non-active tasks via `is_within_tasks_dir` and terminal statuses via `can_start_task_status` before pointer/hook writes); **`after_finish`** → status **unchanged** (clears session pointer only — use `after_archive` for external "done" sync); **`after_archive`** → `"completed"` then archived (rolls back `task.json` and child `parent` links on move/unlink failure).
+- Canonical cross-language lifecycle/status/progress contract lives in `contracts/golden/task-lifecycle-v1.json` (paired with `task-hierarchy-v1.json` and `workflow-selection-v1.json` `capabilityCases`, mirrored byte-for-byte into `trellis-hud`). `is_terminal_task_status` / `isTerminalTaskStatus` normalize trim + lowercase for `completed` and `done`.
 - Reachable breadcrumbs: `no_task`, `task_error`, `planning`/`planning-inline`, `in_progress`/`in_progress-inline`, `stale_<source_type>` (generic fallback). **`completed` is dead in normal flow** (`clear_task_from_sessions` clears pointer before `mv`).
 - `test/regression.test.ts` pins: `no_task` asks creation consent; `planning` states artifact gate (PRD-only vs `prd.md`/`design.md`/`implement.md`); `in_progress` mentions commit (Phase 3.4).
 - Custom statuses: add `[workflow-state:my-status]` to `.trellis/workflow.md` + a `task.json.hooks.after_*` writer + writer-table row.

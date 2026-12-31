@@ -194,6 +194,7 @@ describe("update() integration", () => {
   });
 
   afterEach(() => {
+    process.exitCode = undefined;
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -1984,6 +1985,84 @@ describe("update() integration", () => {
           computeHash(readProjectFile(relativePath)),
         );
       }
+    });
+  });
+
+  describe("manifest integrity & ordering transactions", () => {
+    it("aborts without wiping on corrupt .template-hashes.json and sets exitCode = 1", async () => {
+      await setupProject();
+      const rawCorrupt = "{ definitely not valid json";
+      fs.writeFileSync(hashFilePath(), rawCorrupt, "utf-8");
+
+      await update({ force: true });
+
+      expect(process.exitCode).toBe(1);
+      expect(fs.readFileSync(hashFilePath(), "utf-8")).toBe(rawCorrupt);
+      const output = vi.mocked(console.log).mock.calls.flat().join("\n");
+      expect(output).toContain(".template-hashes.json");
+    });
+
+    it("aborts without wiping on unsupported schema version and sets exitCode = 1", async () => {
+      await setupProject();
+      const rawFuture = JSON.stringify({ __version: 99, hashes: {} }, null, 2);
+      fs.writeFileSync(hashFilePath(), rawFuture, "utf-8");
+
+      await update({ force: true });
+
+      expect(process.exitCode).toBe(1);
+      expect(fs.readFileSync(hashFilePath(), "utf-8")).toBe(rawFuture);
+    });
+
+    it("commits updated hashes before stamping .version", async () => {
+      await setupProject();
+      fs.writeFileSync(versionFilePath(), "0.6.16", "utf-8");
+      writeProjectFile(MANAGED_FILE, "# old template\n");
+      const hashes = readHashesV2(hashFilePath());
+      hashes[MANAGED_FILE] = computeHash("# old template\n");
+      writeHashesV2(hashFilePath(), hashes);
+
+      const writeOrder: string[] = [];
+      const realWriteFileSync = fs.writeFileSync.bind(fs);
+      vi.spyOn(fs, "writeFileSync").mockImplementation(((
+        filePath: fs.PathOrFileDescriptor,
+        data: string | NodeJS.ArrayBufferView,
+        options?: fs.WriteFileOptions,
+      ) => {
+        const p = String(filePath);
+        if (p.includes(".template-hashes.json")) {
+          writeOrder.push("hashes");
+        } else if (p.includes(".version")) {
+          writeOrder.push("version");
+        }
+        return realWriteFileSync(filePath, data, options);
+      }) as typeof fs.writeFileSync);
+
+      await update({ force: true });
+
+      const lastHashesIdx = writeOrder.lastIndexOf("hashes");
+      const lastVersionIdx = writeOrder.lastIndexOf("version");
+      expect(lastHashesIdx).toBeGreaterThanOrEqual(0);
+      expect(lastVersionIdx).toBeGreaterThan(lastHashesIdx);
+    });
+
+    it("prunes userDeletedFiles from hashes while preserving deletion protection on the next update", async () => {
+      await setupProject();
+      const target = projectFile(MANAGED_FILE);
+      expect(readHashesV2(hashFilePath())[MANAGED_FILE]).toBeDefined();
+      fs.unlinkSync(target);
+
+      await update({ force: true });
+
+      const parsedAfterFirst = JSON.parse(
+        fs.readFileSync(hashFilePath(), "utf-8"),
+      ) as { hashes: Record<string, string>; userDeleted?: string[] };
+      expect(parsedAfterFirst.hashes[MANAGED_FILE]).toBeUndefined();
+      expect(parsedAfterFirst.userDeleted).toContain(MANAGED_FILE);
+      expect(fs.existsSync(target)).toBe(false);
+
+      // Next update still respects the deletion and does not recreate the file.
+      await update({ force: true });
+      expect(fs.existsSync(target)).toBe(false);
     });
   });
 });

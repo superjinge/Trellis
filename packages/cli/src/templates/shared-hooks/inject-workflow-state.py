@@ -454,6 +454,7 @@ def _compute_antigravity_state_fingerprint(
         (".trellis/config.yaml", trellis_dir / "config.yaml"),
         (".trellis/.developer", trellis_dir / ".developer"),
         (".trellis/workflow.md", trellis_dir / "workflow.md"),
+        (".trellis/.runtime/workflow-health.json", trellis_dir / ".runtime" / "workflow-health.json"),
     ):
         _record(rel, path)
 
@@ -697,28 +698,6 @@ def main() -> int:
         print("{}")
         return 0
 
-    agy_turn: tuple[str, int | None, str | None] | None = None
-    agy_state_fingerprint: str | None = None
-    agy_marker: dict | None = None
-    if platform == "antigravity":
-        agy_turn = _antigravity_turn_identity(data)
-        if agy_turn is not None:
-            conv_id, user_turn_step, last_user_input_hash = agy_turn
-            agy_state_fingerprint = _compute_antigravity_state_fingerprint(
-                root, code_root=code_root
-            )
-            agy_marker = _read_antigravity_marker(
-                _antigravity_marker_path(root, conv_id)
-            )
-            if (
-                agy_marker is not None
-                and agy_marker.get("stateFingerprint") == agy_state_fingerprint
-                and agy_marker.get("userTurnStep") == user_turn_step
-                and agy_marker.get("lastUserInputHash") == last_user_input_hash
-            ):
-                print("{}")
-                return 0
-
     scripts_dir = root / ".trellis" / "scripts"
     if str(scripts_dir) not in sys.path:
         sys.path.insert(0, str(scripts_dir))
@@ -743,6 +722,28 @@ def main() -> int:
         if is_agy:
             print("{}")
         return 0  # user opted out of the per-turn breadcrumb for this turn
+
+    agy_turn: tuple[str, int | None, str | None] | None = None
+    agy_state_fingerprint: str | None = None
+    agy_marker: dict | None = None
+    if platform == "antigravity":
+        agy_turn = _antigravity_turn_identity(data)
+        if agy_turn is not None:
+            conv_id, user_turn_step, last_user_input_hash = agy_turn
+            agy_state_fingerprint = _compute_antigravity_state_fingerprint(
+                root, code_root=code_root
+            )
+            agy_marker = _read_antigravity_marker(
+                _antigravity_marker_path(root, conv_id)
+            )
+            if (
+                agy_marker is not None
+                and agy_marker.get("stateFingerprint") == agy_state_fingerprint
+                and agy_marker.get("userTurnStep") == user_turn_step
+                and agy_marker.get("lastUserInputHash") == last_user_input_hash
+            ):
+                print("{}")
+                return 0
 
     workflow_path = _rt.resolve_workflow_md(root, data)
     workflow_rel = _workflow_rel_path(root, workflow_path)

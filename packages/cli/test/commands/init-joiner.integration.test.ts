@@ -358,4 +358,44 @@ describe("init() joiner onboarding", () => {
       fs.existsSync(path.join(tmpDir, PATHS.TASKS, "00-bootstrap-guidelines")),
     ).toBe(false);
   });
+
+  it("#9 mature repo with .version + .template-hashes.json + empty tasks/ is not misclassified as aborted init", async () => {
+    const workflow = path.join(tmpDir, DIR_NAMES.WORKFLOW);
+    fs.mkdirSync(path.join(workflow, DIR_NAMES.TASKS), { recursive: true });
+    fs.mkdirSync(path.join(workflow, DIR_NAMES.SPEC), { recursive: true });
+    fs.mkdirSync(path.join(workflow, DIR_NAMES.WORKSPACE), { recursive: true });
+    fs.writeFileSync(path.join(workflow, ".version"), "0.8.0\n", "utf-8");
+    fs.writeFileSync(
+      path.join(workflow, ".template-hashes.json"),
+      JSON.stringify({ __version: 2, hashes: {} }),
+      "utf-8",
+    );
+
+    // 1. --yes alone goes to handleReinit (joiner task for new dev, NOT bootstrap)
+    await init({ yes: true, user: "heidi" });
+    expect(
+      fs.existsSync(path.join(tmpDir, PATHS.TASKS, "00-bootstrap-guidelines")),
+    ).toBe(false);
+    expect(
+      fs.existsSync(path.join(tmpDir, PATHS.TASKS, "00-join-heidi")),
+    ).toBe(true);
+
+    // 2. Clean tasks/ again, add .developer, re-run with --force: still NOT bootstrap
+    fs.rmSync(path.join(tmpDir, PATHS.TASKS, "00-join-heidi"), {
+      recursive: true,
+      force: true,
+    });
+    fs.writeFileSync(
+      path.join(tmpDir, PATHS.DEVELOPER_FILE),
+      "heidi\n",
+      "utf-8",
+    );
+    await init({ yes: true, user: "heidi", force: true });
+    expect(
+      fs.existsSync(path.join(tmpDir, PATHS.TASKS, "00-bootstrap-guidelines")),
+    ).toBe(false);
+    expect(
+      fs.existsSync(path.join(tmpDir, PATHS.TASKS, "00-join-heidi")),
+    ).toBe(false);
+  });
 });

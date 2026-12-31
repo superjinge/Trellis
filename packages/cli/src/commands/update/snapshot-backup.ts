@@ -4,13 +4,22 @@ import path from "node:path";
 import { DIR_NAMES, FILE_NAMES } from "../../constants/paths.js";
 import { VERSION, PACKAGE_NAME } from "../../constants/version.js";
 import { ALL_MANAGED_DIRS } from "../../configurators/index.js";
+import { writeFileAtomic } from "../../utils/atomic-write.js";
 
 /**
- * Create a timestamped backup directory path
+ * Create a unique millisecond-precision timestamped backup directory path.
  */
 function createBackupDirPath(cwd: string): string {
-  const timestamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
-  return path.join(cwd, DIR_NAMES.WORKFLOW, `.backup-${timestamp}`);
+  const timestamp = new Date().toISOString().slice(0, 23).replace(/[:.]/g, "-");
+  const base = path.join(cwd, DIR_NAMES.WORKFLOW, `.backup-${timestamp}`);
+  if (!fs.existsSync(base)) {
+    return base;
+  }
+  let suffix = 1;
+  while (fs.existsSync(`${base}-${suffix}`)) {
+    suffix += 1;
+  }
+  return `${base}-${suffix}`;
 }
 
 /**
@@ -129,7 +138,7 @@ export function createFullBackup(cwd: string): string | null {
  */
 export function updateVersionFile(cwd: string): void {
   const versionPath = path.join(cwd, DIR_NAMES.WORKFLOW, ".version");
-  fs.writeFileSync(versionPath, VERSION);
+  writeFileAtomic(versionPath, VERSION);
 }
 
 /**

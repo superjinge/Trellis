@@ -2,7 +2,11 @@
 
 ## Hashing & Idempotency
 
-`.trellis/.template-hashes.json` tracks "Trellis-installed bytes" via `utils/template-hash.ts` (`loadHashes`, `computeHash`, `isTemplateModified`, `renameHash`, `removeHash`, `updateHashes`). `saveHashes` writes through `writeFileAtomic` (same-dir temp file + rename) so a mid-write crash cannot truncate the manifest to `{}` (see [Filesystem Safety § 1](../filesystem-safety.md)).
+`.trellis/.template-hashes.json` tracks "Trellis-installed bytes" via `utils/template-hash.ts` (`loadHashes`, `loadHashesChecked`, `commitHashManifestChanges`, `computeHash`, `isTemplateModified`, `renameHash`, `removeHash`, `updateHashes`). `saveHashes` writes v2 `{ __version: 2, hashes, userDeleted? }` through `writeFileAtomic` (`userDeleted` omitted when empty).
+
+- **Manifest mutation invariant**: every writer (`updateHashes`, `updateHashFromFile`, `removeHash`, `renameHash`, `initializeHashes(merge: true)`, `pruneOrphanManifestKeys`, `executeShadowedLegacySkillDeletes`, `migrations-runner.ts`, `commitUpdatedHashes`) MUST load via `loadHashesChecked()` (refusing `corrupt` or `unsupported_version` without silently wiping), preserve `userDeleted`, and remove re-hashed/renamed-into keys from `userDeleted` so `hashes` and `userDeleted` stay disjoint.
+- **Update ordering invariant**: `update.ts` aborts with exit code 1 on `corrupt`/`unsupported_version` manifests, commits hashes (and prunes `userDeletedFiles` from `hashes` into `userDeleted`) strictly **before** calling atomic `updateVersionFile()`, and uses millisecond + collision-suffix `.backup-YYYY-MM-DDTHH-MM-SS-mmm[-N]` dirs.
+- `loadHashes()` stays backwards-compatible (returns `{}` on missing/legacy/corrupt/unsupported); `update.ts` and `ablate.ts` use `loadHashesChecked()`.
 
 - `allowed_hashes` (in `safe-file-delete` manifests) is a separate set of "known-pristine bytes" blessed for auto-deletion — having a recorded hash does not imply `allowed_hashes` eligibility.
 - Idempotency ("re-run on clean repo writes nothing") requires:

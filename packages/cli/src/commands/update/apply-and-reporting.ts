@@ -5,7 +5,11 @@ import inquirer from "inquirer";
 
 import { DIR_NAMES } from "../../constants/paths.js";
 import { emptyTaskJson } from "../../utils/task-json.js";
-import { updateHashes } from "../../utils/template-hash.js";
+import { toPosix } from "../../utils/posix.js";
+import {
+  commitHashManifestChanges,
+  loadHashesChecked,
+} from "../../utils/template-hash.js";
 import { printFileDiff } from "../update-diff.js";
 import type { ShadowedLegacySkillClassified } from "../update-legacy-skills.js";
 import type {
@@ -493,8 +497,26 @@ export function commitUpdatedHashes(
       }
     }
   }
+  const prunedUserDeleted = changes.userDeletedFiles.map(
+    (file) => file.relativePath,
+  );
   if (filesToHash.size > 0) {
-    updateHashes(cwd, filesToHash);
+    commitHashManifestChanges(cwd, filesToHash, prunedUserDeleted);
+    return;
+  }
+  if (prunedUserDeleted.length === 0) {
+    return;
+  }
+  const loaded = loadHashesChecked(cwd);
+  if (loaded.status === "corrupt" || loaded.status === "unsupported_version") {
+    throw new Error(`Refusing to update ${loaded.path}: ${loaded.message}`);
+  }
+  if (
+    prunedUserDeleted.some(
+      (relativePath) => loaded.hashes[toPosix(relativePath)] !== undefined,
+    )
+  ) {
+    commitHashManifestChanges(cwd, filesToHash, prunedUserDeleted);
   }
 }
 

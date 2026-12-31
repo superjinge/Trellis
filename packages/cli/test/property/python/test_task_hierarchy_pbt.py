@@ -24,7 +24,13 @@ if str(SCRIPTS_DIR) not in sys.path:
 import task as task_cli  # noqa: E402
 from common import task_store  # noqa: E402
 from common.io import write_json  # noqa: E402
-from common.tasks import display_task_status, get_archived_task_names, iter_active_tasks  # noqa: E402
+from common.tasks import (
+    TERMINAL_TASK_STATUSES,
+    children_progress,
+    display_task_status,
+    get_archived_task_names,
+    iter_active_tasks,
+)  # noqa: E402
 
 
 def _run_silent(fn, args: argparse.Namespace) -> tuple[int, str, str]:
@@ -210,7 +216,7 @@ class TaskHierarchyMachine(RuleBasedStateMachine):
                     f"Active task {name} still points to archived parent {info.parent}"
                 )
 
-        # 4. display_task_status parity invariant.
+        # 4. display_task_status & children_progress parity invariants.
         statuses = {n: t.status for n, t in tasks.items()}
         for name, info in tasks.items():
             actual_display = display_task_status(
@@ -224,6 +230,19 @@ class TaskHierarchyMachine(RuleBasedStateMachine):
                 assert actual_display == "active"
             else:
                 assert actual_display == info.status
+
+            actual_progress = children_progress(
+                info.children, statuses, archived_names=archived_names
+            )
+            if not info.children:
+                assert actual_progress == ""
+            else:
+                expected_done = sum(
+                    1
+                    for c in info.children
+                    if c in archived_names or statuses.get(c) in TERMINAL_TASK_STATUSES
+                )
+                assert actual_progress == f" [{expected_done}/{len(info.children)} done]"
 
         # 5. cmd_list text output count == --json count and preserves descendants.
         filter_combos = [
@@ -309,3 +328,33 @@ def test_cmd_list_handles_hand_corrupted_cycles_without_loss_or_recursion_error(
         assert sorted(text_names) == sorted(names)
         assert sorted(json_names) == sorted(names)
         assert f"Total: {cycle_size} task(s)" in out_t
+
+
+def test_children_progress_counts_archived_and_rejects_missing_refs() -> None:
+    """Missing/typoed child refs count 0; archived & terminal active count 1."""
+    statuses = {
+        "c-plan": "planning",
+        "c-prog": "in_progress",
+        "c-comp": "completed",
+        "c-done": "done",
+    }
+    archived = {"c-arch"}
+    assert (
+        children_progress(
+            ["c-plan", "c-prog", "c-comp", "c-done", "c-arch", "c-typo"],
+            statuses,
+            archived_names=archived,
+        )
+        == " [3/6 done]"
+    )
+    assert children_progress(["c-typo"], {}, archived_names=set()) == " [0/1 done]"
+    assert children_progress(["c-arch"], {}, archived_names=archived) == " [1/1 done]"
+    assert children_progress([], statuses, archived_names=archived) == ""
+    assert (
+        children_progress(
+            ["c-upper", "c-padded", "c-open"],
+            {"c-upper": "Completed", "c-padded": " done ", "c-open": "planning"},
+            archived_names=set(),
+        )
+        == " [2/3 done]"
+    )

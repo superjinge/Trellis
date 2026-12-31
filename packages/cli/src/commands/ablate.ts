@@ -42,7 +42,7 @@ import {
   type ManagedRemovalPlan,
 } from "../utils/managed-removal.js";
 import { pruneOrphanManifestKeys } from "../utils/manifest-prune.js";
-import { loadHashes } from "../utils/template-hash.js";
+import { loadHashesChecked } from "../utils/template-hash.js";
 
 export interface AblateOptions {
   yes?: boolean;
@@ -371,8 +371,18 @@ export async function ablate(options: AblateOptions = {}): Promise<void> {
     console.log(chalk.gray("Trellis is not installed in this project."));
     return;
   }
-  const hashes = loadHashes(projectRoot);
-  if (Object.keys(hashes).length === 0) {
+  const loaded = loadHashesChecked(projectRoot);
+  if (loaded.status === "corrupt" || loaded.status === "unsupported_version") {
+    throw new Error(
+      `Trellis manifest at ${loaded.path} is invalid: ${loaded.message}`,
+    );
+  }
+  const hashes = loaded.hashes;
+  if (
+    loaded.status === "missing" ||
+    loaded.status === "legacy" ||
+    Object.keys(hashes).length === 0
+  ) {
     throw new Error(
       "Trellis manifest is missing or not v2. Run the current `trellis update` before ablation.",
     );

@@ -396,6 +396,26 @@ def _extract_invoked_script_paths(command: str) -> list[str]:
     return paths
 
 
+def _extract_start_task_ref(tokens: list[str], start_arg_index: int) -> str | None:
+    """Return the positional ``task_ref`` after ``task.py start``, skipping flags."""
+    idx = start_arg_index
+    after_double_dash = False
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if _is_shell_operator(tok):
+            return None
+        if not after_double_dash:
+            if tok == "--":
+                after_double_dash = True
+                idx += 1
+                continue
+            if tok.startswith("-") and tok != "-":
+                idx += 1
+                continue
+        return tok
+    return None
+
+
 def _extract_task_subcommands(command: str) -> list[dict[str, str]]:
     try:
         tokens = _tokenize_shell_command(command)
@@ -414,12 +434,10 @@ def _extract_task_subcommands(command: str) -> list[dict[str, str]]:
             if name not in SESSION_SUBCOMMANDS:
                 continue
             item = {"name": name}
-            if (
-                name == "start"
-                and index + 2 < len(tokens)
-                and not _is_shell_operator(tokens[index + 2])
-            ):
-                item["task_ref"] = tokens[index + 2]
+            if name == "start":
+                task_ref = _extract_start_task_ref(tokens, index + 2)
+                if task_ref is not None:
+                    item["task_ref"] = task_ref
             subcommands.append(item)
         elif script_name in {"get_context.py", "add_session.py"} and _is_script_invocation(tokens, index):
             subcommands.append({"script": script_name, "name": script_name[:-3]})
@@ -507,10 +525,19 @@ def _write_ticket(
         "created_at_epoch": now,
         "expires_at_epoch": now + TICKET_TTL_SECONDS,
     }
-    ticket_path.write_text(
-        json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-    )
+    tmp_path = ticket_dir / f".{ticket_path.name}.{os.getpid()}.tmp"
+    try:
+        tmp_path.write_text(
+            json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        os.replace(tmp_path, ticket_path)
+    except BaseException:
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass  # Best-effort cleanup of temp ticket file.
+        raise
 
 
 def _mentions_trellis_session_script(command: str) -> bool:

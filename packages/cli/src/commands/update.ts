@@ -13,7 +13,12 @@ import {
   getConfigSectionsAddedBetween,
 } from "../migrations/index.js";
 import type { ClassifiedMigrations } from "../types/migration.js";
-import { loadHashes, updateHashes } from "../utils/template-hash.js";
+import {
+  commitHashManifestChanges,
+  loadHashesChecked,
+  saveHashes,
+} from "../utils/template-hash.js";
+import { toPosix } from "../utils/posix.js";
 import { compareVersions } from "../utils/compare-versions.js";
 import { setupProxy } from "../utils/proxy.js";
 import { getConfiguredPlatforms } from "../configurators/index.js";
@@ -157,8 +162,28 @@ export async function update(options: UpdateOptions): Promise<void> {
 
   // Migration metadata is displayed at the end to prevent scrolling off screen
 
-  // Load template hashes for modification detection
-  let hashes = loadHashes(cwd);
+  // Load template hashes for modification detection — abort on corrupt or
+  // unsupported manifests instead of silently wiping them.
+  const loadedHashes = loadHashesChecked(cwd);
+  if (
+    loadedHashes.status === "corrupt" ||
+    loadedHashes.status === "unsupported_version"
+  ) {
+    console.log(
+      chalk.red(
+        `Error: Cannot read .trellis/.template-hashes.json: ${loadedHashes.message}`,
+      ),
+    );
+    console.log(
+      chalk.gray(
+        "Repair or remove .trellis/.template-hashes.json (or restore from git / .trellis/.backup-*) before re-running 'trellis update'.",
+      ),
+    );
+    process.exitCode = 1;
+    return;
+  }
+  let hashes = loadedHashes.hashes;
+  const userDeleted = loadedHashes.userDeleted;
   const zcodeConfigured = getConfiguredPlatforms(cwd).has("zcode");
   const isFirstHashTracking = Object.keys(hashes).length === 0;
 
@@ -181,7 +206,7 @@ export async function update(options: UpdateOptions): Promise<void> {
   // detector reads the raw manifest looking for .agents/skills/ markers that
   // the prune step would otherwise consider orphans (codex hasn't been added
   // to configuredPlatforms yet at this point).
-  const codexUpgradeNeeded = needsCodexUpgrade(cwd);
+  const codexUpgradeNeeded = needsCodexUpgrade(cwd, hashes);
   if (codexUpgradeNeeded) {
     console.log(
       chalk.yellow(
@@ -202,6 +227,7 @@ export async function update(options: UpdateOptions): Promise<void> {
       cwd,
       [...configuredPlatforms],
       hashes,
+      { persist: false },
     );
     if (prune.pruned.length > 0) {
       console.log(
@@ -210,6 +236,7 @@ export async function update(options: UpdateOptions): Promise<void> {
         ),
       );
       hashes = prune.hashes;
+      saveHashes(cwd, hashes, userDeleted);
     }
   }
 
@@ -346,8 +373,8 @@ export async function update(options: UpdateOptions): Promise<void> {
   const { templates: effectiveTemplates, skippedAliases } =
     deduplicateSymlinkAliasTemplates(cwd, templates, hashes);
 
-  // Analyze changes (pass hashes for modification detection)
-  const changes = analyzeChanges(cwd, hashes, effectiveTemplates);
+  // Analyze changes (pass hashes + userDeleted for modification/deletion detection)
+  const changes = analyzeChanges(cwd, hashes, effectiveTemplates, userDeleted);
   const unchangedFileHashRepairs = collectUnchangedFileHashRepairs(
     changes,
     hashes,
@@ -420,8 +447,18 @@ export async function update(options: UpdateOptions): Promise<void> {
     !hasShadowedLegacySkills &&
     !hasPendingConfigSections
   ) {
-    if (!options.dryRun && unchangedFileHashRepairs.size > 0) {
-      updateHashes(cwd, unchangedFileHashRepairs);
+    const userDeletedToPrune = changes.userDeletedFiles
+      .filter((file) => hashes[toPosix(file.relativePath)] !== undefined)
+      .map((file) => file.relativePath);
+    if (
+      !options.dryRun &&
+      (unchangedFileHashRepairs.size > 0 || userDeletedToPrune.length > 0)
+    ) {
+      commitHashManifestChanges(
+        cwd,
+        unchangedFileHashRepairs,
+        userDeletedToPrune,
+      );
     }
     if (!options.dryRun && skippedAliases.length > 0) {
       pruneStaleAliasHashes(cwd, skippedAliases);
@@ -578,11 +615,11 @@ export async function update(options: UpdateOptions): Promise<void> {
     configSectionsAppended = appended;
   }
 
-  updateVersionFile(cwd);
   commitUpdatedHashes(cwd, changes, unchangedFileHashRepairs);
   if (skippedAliases.length > 0) {
     pruneStaleAliasHashes(cwd, skippedAliases);
   }
+  updateVersionFile(cwd);
   if (!options.dryRun) {
     installWorktreeBootstrapHook(cwd);
     syncLinkedWorktreeCustomizations(cwd);

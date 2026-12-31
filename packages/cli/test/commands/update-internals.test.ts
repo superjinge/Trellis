@@ -5,10 +5,12 @@
  * to cover command-level behavior that was previously untested.
  */
 
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+
+import { createFullBackup } from "../../src/commands/update/snapshot-backup.js";
 
 import {
   DEFAULT_MAX_UPDATE_BACKUPS,
@@ -641,6 +643,39 @@ describe("pruneOldBackups", () => {
       }
     } finally {
       fs.rmSync(external, { recursive: true, force: true });
+    }
+  });
+
+  it("creates distinct backup dirs within the same millisecond and prunes ms/suffix dirs", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-31T08:30:00.123Z"));
+    try {
+      fs.writeFileSync(path.join(trellisDir, "config.yaml"), "v: 1\n");
+      const first = createFullBackup(tmpDir);
+      const second = createFullBackup(tmpDir);
+      const third = createFullBackup(tmpDir);
+
+      expect(first).not.toBeNull();
+      expect(second).not.toBeNull();
+      expect(third).not.toBeNull();
+      if (!first || !second || !third) {
+        throw new Error("Expected all three backups to be created");
+      }
+      expect(path.basename(first)).toBe(".backup-2026-12-31T08-30-00-123");
+      expect(path.basename(second)).toBe(".backup-2026-12-31T08-30-00-123-1");
+      expect(path.basename(third)).toBe(".backup-2026-12-31T08-30-00-123-2");
+
+      const legacyOld = path.join(trellisDir, ".backup-2026-12-30T08-30-00");
+      fs.mkdirSync(legacyOld, { recursive: true });
+
+      const pruned = pruneOldBackups(tmpDir, 2, third);
+      expect(pruned).toHaveLength(2);
+      expect(fs.existsSync(third)).toBe(true);
+      expect(fs.existsSync(second)).toBe(true);
+      expect(fs.existsSync(first)).toBe(false);
+      expect(fs.existsSync(legacyOld)).toBe(false);
+    } finally {
+      vi.useRealTimers();
     }
   });
 });

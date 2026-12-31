@@ -9,6 +9,7 @@ import type { TemplateHashes } from "../../types/migration.js";
 import {
   computeHash,
   loadHashes,
+  loadHashesChecked,
   saveHashes,
   shouldExcludeFromHash,
 } from "../../utils/template-hash.js";
@@ -81,7 +82,10 @@ function pathExistsOrSymlink(targetPath: string): boolean {
  * Returns true if upgrade is needed. Does NOT perform the upgrade —
  * caller should run configurePlatform("codex") after backup/confirm.
  */
-export function needsCodexUpgrade(cwd: string): boolean {
+export function needsCodexUpgrade(
+  cwd: string,
+  preloadedHashes?: TemplateHashes,
+): boolean {
   if (fs.existsSync(path.join(cwd, ".codex"))) {
     return false;
   }
@@ -91,7 +95,7 @@ export function needsCodexUpgrade(cwd: string): boolean {
   // A current or future non-Codex platform may own those paths too, so do not
   // trigger the Codex backfill when a configured non-Codex platform declares
   // the marker paths in its templates.
-  const hashes = loadHashes(cwd);
+  const hashes = preloadedHashes ?? loadHashes(cwd);
 
   // Already upgraded/initialized with `.codex/` in hashes — if `.codex/` is
   // now absent on disk, the user intentionally removed it; do not re-trigger.
@@ -475,7 +479,11 @@ export function pruneStaleAliasHashes(
   skippedAliases: { aliasPath: string; canonicalPath: string }[],
 ): string[] {
   if (skippedAliases.length === 0) return [];
-  const currentHashes = loadHashes(cwd);
+  const loaded = loadHashesChecked(cwd);
+  if (loaded.status === "corrupt" || loaded.status === "unsupported_version") {
+    throw new Error(`Refusing to update ${loaded.path}: ${loaded.message}`);
+  }
+  const currentHashes = loaded.hashes;
   const aliasKeys = new Set(skippedAliases.map((a) => toPosix(a.aliasPath)));
   const removed: string[] = [];
   const nextHashes: TemplateHashes = {};
@@ -489,7 +497,7 @@ export function pruneStaleAliasHashes(
   }
 
   if (removed.length > 0) {
-    saveHashes(cwd, nextHashes);
+    saveHashes(cwd, nextHashes, loaded.userDeleted);
   }
   return removed;
 }
@@ -506,6 +514,7 @@ export function analyzeChanges(
   cwd: string,
   hashes: TemplateHashes,
   templates: Map<string, string>,
+  userDeleted?: ReadonlySet<string>,
 ): ChangeAnalysis {
   const result: ChangeAnalysis = {
     newFiles: [],
@@ -528,8 +537,9 @@ export function analyzeChanges(
     };
 
     if (!exists) {
-      const storedHash = hashes[relativePath];
-      if (storedHash) {
+      const posixKey = toPosix(relativePath);
+      const storedHash = hashes[posixKey] ?? hashes[relativePath];
+      if (storedHash !== undefined || userDeleted?.has(posixKey)) {
         // Previously installed but user deleted — respect deletion
         result.userDeletedFiles.push(change);
       } else {

@@ -16,6 +16,14 @@ import {
   reduceWorkerRegistry,
   type ChannelEvent,
 } from "@mindfoldhq/trellis-core/channel";
+import {
+  canStartTaskStatus,
+  inferTaskPhase,
+  isTerminalTaskStatus,
+  KNOWN_TASK_STATUSES,
+  TERMINAL_TASK_STATUSES,
+} from "@mindfoldhq/trellis-core/task";
+import { validateWorkflowContent } from "../../src/utils/workflow-validator.js";
 
 const REPO_ROOT = path.resolve(__dirname, "../../../..");
 const GOLDEN_DIR = path.join(REPO_ROOT, "contracts", "golden");
@@ -64,7 +72,6 @@ interface TaskHierarchyGolden {
     expectedDisplayStatus: string;
     expectedCompleted: number;
     expectedTotal: number;
-    pythonOnlySkipProgress?: boolean;
   }[];
   cycleCases: {
     id: string;
@@ -159,6 +166,45 @@ interface WorkflowSelectionGolden {
     input: string;
     cap: number;
     expectedHex: string;
+  }[];
+  capabilityCases: {
+    id: string;
+    markdown: string;
+    expectedFrontmatterCapabilities: {
+      requireContextManifests: boolean;
+      requireBranchOnArchive: boolean;
+      subagents: boolean;
+    };
+  }[];
+}
+
+interface TaskLifecycleGolden {
+  knownStatuses: string[];
+  terminalStatuses: string[];
+  startEligibilityCases: {
+    id: string;
+    status: string;
+    archived: boolean;
+    allowed: boolean;
+    expectedStatusAfterStart: string | null;
+  }[];
+  phaseProjectionCases: {
+    id: string;
+    status: string;
+    archived: boolean;
+    hasPrd: boolean;
+    recordCommit: string | null;
+    isTaskBranchClean: boolean | null;
+    expectedCorePhase: string;
+    expectedSwiftPhase: string;
+  }[];
+  childrenProgressCases: {
+    id: string;
+    children: string[];
+    activeStatuses: Record<string, string>;
+    archivedNames: string[];
+    expectedCompleted: number;
+    expectedTotal: number;
   }[];
 }
 
@@ -282,7 +328,7 @@ for c in fx["displayStatusCases"]:
         raw={},
     )
     ds = display_task_status(pinfo, all_statuses, archived_names=archived)
-    prog = children_progress(pinfo.children, all_statuses)
+    prog = children_progress(pinfo.children, all_statuses, archived_names=archived)
     results["display"].append({"id": c["id"], "displayStatus": ds, "progress": prog})
 
 for cc in fx["cycleCases"]:
@@ -347,11 +393,9 @@ print(json.dumps(results))
       expect(actual.display[idx]?.displayStatus, c.id).toBe(
         c.expectedDisplayStatus,
       );
-      if (!c.pythonOnlySkipProgress) {
-        expect(actual.display[idx]?.progress, `${c.id} progress`).toBe(
-          ` [${c.expectedCompleted}/${c.expectedTotal} done]`,
-        );
-      }
+      expect(actual.display[idx]?.progress, `${c.id} progress`).toBe(
+        ` [${c.expectedCompleted}/${c.expectedTotal} done]`,
+      );
     });
     fixture.cycleCases.forEach((cc, idx) => {
       expect(actual.cycles[idx]?.rc, cc.id).toBe(0);
@@ -523,6 +567,7 @@ from contextlib import redirect_stderr
 from pathlib import Path
 sys.path.insert(0, ${JSON.stringify(SCRIPTS_DIR)})
 from common.workflow_selection import workflow_md_for_task, resolve_workflow_selection_detail
+from common.workflow_check import parse_workflow_capabilities
 from common.config import get_context_injection_limits, get_spec_soft_max_chars
 from common.io import write_json
 
@@ -531,7 +576,7 @@ inj = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(inj)
 
 fx = json.load(sys.stdin)
-res = {"precedence": [], "budgets": [], "utf8": []}
+res = {"precedence": [], "budgets": [], "utf8": [], "capabilities": []}
 
 for c in fx["precedenceCases"]:
     with tempfile.TemporaryDirectory() as td:
@@ -582,6 +627,15 @@ for uc in fx["utf8TruncationCases"]:
         "hex": inj.truncate_utf8(uc["input"].encode("utf-8"), uc["cap"]).hex(),
     })
 
+for cap_case in fx["capabilityCases"]:
+    caps = parse_workflow_capabilities(cap_case["markdown"])
+    res["capabilities"].append({
+        "id": cap_case["id"],
+        "requireContextManifests": caps.require_context_manifests,
+        "requireBranchOnArchive": caps.require_branch_on_archive,
+        "subagents": caps.subagents,
+    })
+
 print(json.dumps(res))
 `;
     const actual = runPyJson<{
@@ -593,6 +647,12 @@ print(json.dumps(res))
       }[];
       budgets: { id: string; hard: number; soft: number }[];
       utf8: { id: string; hex: string }[];
+      capabilities: {
+        id: string;
+        requireContextManifests: boolean;
+        requireBranchOnArchive: boolean;
+        subagents: boolean;
+      }[];
     }>(pyScript, fixture);
 
     fixture.precedenceCases.forEach((c, idx) => {
@@ -612,6 +672,146 @@ print(json.dumps(res))
     });
     fixture.utf8TruncationCases.forEach((uc, idx) => {
       expect(actual.utf8[idx]?.hex, uc.id).toBe(uc.expectedHex);
+    });
+    fixture.capabilityCases.forEach((cc, idx) => {
+      expect(actual.capabilities[idx], `python capability ${cc.id}`).toEqual({
+        id: cc.id,
+        ...cc.expectedFrontmatterCapabilities,
+      });
+      const tsReport = validateWorkflowContent(cc.markdown);
+      expect(tsReport.ok, `ts validateWorkflowContent ${cc.id}: ${JSON.stringify(tsReport.errors)}`).toBe(true);
+      expect(
+        {
+          requireContextManifests: tsReport.capabilities.require_context_manifests,
+          requireBranchOnArchive: tsReport.capabilities.require_branch_on_archive,
+          subagents: tsReport.capabilities.subagents,
+        },
+        `ts capability ${cc.id}`,
+      ).toEqual(cc.expectedFrontmatterCapabilities);
+    });
+  });
+
+  it("task-lifecycle-v1.json matches core TS task helpers and Python task.py/tasks.py", () => {
+    const fixture = loadGolden<TaskLifecycleGolden>("task-lifecycle-v1.json");
+    expect([...KNOWN_TASK_STATUSES]).toEqual(fixture.knownStatuses);
+    expect([...TERMINAL_TASK_STATUSES].sort()).toEqual(
+      [...fixture.terminalStatuses].sort(),
+    );
+
+    for (const sc of fixture.startEligibilityCases) {
+      expect(
+        canStartTaskStatus(sc.status, sc.archived),
+        `core canStartTaskStatus ${sc.id}`,
+      ).toBe(sc.allowed);
+      expect(
+        isTerminalTaskStatus(sc.status),
+        `core isTerminalTaskStatus ${sc.id}`,
+      ).toBe(fixture.terminalStatuses.includes(sc.status));
+    }
+
+    for (const pc of fixture.phaseProjectionCases) {
+      expect(inferTaskPhase(pc.status), `core inferTaskPhase ${pc.id}`).toBe(
+        pc.expectedCorePhase,
+      );
+    }
+
+    const pyScript = `
+import argparse, io, json, os, sys, tempfile
+from contextlib import redirect_stdout, redirect_stderr
+from pathlib import Path
+sys.path.insert(0, ${JSON.stringify(SCRIPTS_DIR)})
+import task as task_cli
+from common.tasks import is_terminal_task_status, can_start_task_status, children_progress
+from common.io import write_json
+
+fx = json.load(sys.stdin)
+res = {"start": [], "progress": []}
+
+for sc in fx["startEligibilityCases"]:
+    with tempfile.TemporaryDirectory() as td:
+        repo = Path(td).resolve()
+        trellis = repo / ".trellis"
+        tasks = trellis / "tasks"
+        tasks.mkdir(parents=True)
+        (trellis / "config.yaml").write_text("session_auto_commit: false\\n", encoding="utf-8")
+        (trellis / "workflow.md").write_text("minimal stub\\n", encoding="utf-8")
+        task_name = f"12-31-{sc['id']}"
+        task_dir = (tasks / "archive" / "2026-12" / task_name) if sc["archived"] else (tasks / task_name)
+        task_dir.mkdir(parents=True)
+        write_json(task_dir / "task.json", {
+            "id": sc["id"], "name": sc["id"], "title": sc["id"],
+            "description": "d", "status": sc["status"], "assignee": "alice",
+            "priority": "P2", "parent": None, "children": [], "subtasks": [],
+        })
+        prev_cwd = os.getcwd()
+        prev_ctx = os.environ.get("TRELLIS_CONTEXT_ID")
+        os.environ["TRELLIS_CONTEXT_ID"] = f"golden-{sc['id']}"
+        os.chdir(repo)
+        try:
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                rc = task_cli.cmd_start(argparse.Namespace(
+                    dir=str(task_dir), switch=False, allow_empty_context=True
+                ))
+        finally:
+            os.chdir(prev_cwd)
+            if prev_ctx is None:
+                os.environ.pop("TRELLIS_CONTEXT_ID", None)
+            else:
+                os.environ["TRELLIS_CONTEXT_ID"] = prev_ctx
+        after_status = json.loads((task_dir / "task.json").read_text(encoding="utf-8"))["status"]
+        res["start"].append({
+            "id": sc["id"],
+            "helperTerminal": is_terminal_task_status(sc["status"]),
+            "helperAllowed": can_start_task_status(sc["status"], archived=sc["archived"]),
+            "rc": rc,
+            "afterStatus": after_status,
+        })
+
+for cp in fx["childrenProgressCases"]:
+    res["progress"].append({
+        "id": cp["id"],
+        "progress": children_progress(
+            cp["children"],
+            cp["activeStatuses"],
+            archived_names=set(cp["archivedNames"]),
+        ),
+    })
+
+print(json.dumps(res))
+`;
+    const actual = runPyJson<{
+      start: {
+        id: string;
+        helperTerminal: boolean;
+        helperAllowed: boolean;
+        rc: number;
+        afterStatus: string;
+      }[];
+      progress: { id: string; progress: string }[];
+    }>(pyScript, fixture);
+
+    fixture.startEligibilityCases.forEach((sc, idx) => {
+      const got = actual.start[idx];
+      expect(got?.helperTerminal, `py terminal ${sc.id}`).toBe(
+        fixture.terminalStatuses.includes(sc.status),
+      );
+      expect(got?.helperAllowed, `py can_start ${sc.id}`).toBe(sc.allowed);
+      expect(got?.rc, `py cmd_start rc ${sc.id}`).toBe(sc.allowed ? 0 : 1);
+      if (sc.allowed && sc.expectedStatusAfterStart) {
+        expect(got?.afterStatus, `py cmd_start status ${sc.id}`).toBe(
+          sc.expectedStatusAfterStart,
+        );
+      } else {
+        expect(got?.afterStatus, `py cmd_start unchanged ${sc.id}`).toBe(
+          sc.status,
+        );
+      }
+    });
+
+    fixture.childrenProgressCases.forEach((cp, idx) => {
+      expect(actual.progress[idx]?.progress, `py children_progress ${cp.id}`).toBe(
+        ` [${cp.expectedCompleted}/${cp.expectedTotal} done]`,
+      );
     });
   });
 });

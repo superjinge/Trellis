@@ -105,5 +105,87 @@
     { "id": "cap-zero-unlimited", "input": "你好", "cap": 0, "expectedHex": "e4bda0e5a5bd" },
     { "id": "cap-negative-unlimited", "input": "a🎉", "cap": -1, "expectedHex": "61f09f8e89" },
     { "id": "cap-smaller-than-first-char", "input": "🎉", "cap": 2, "expectedHex": "" }
+  ],
+  "capabilityCases": [
+    {
+      "id": "default-no-frontmatter-with-step-1-3",
+      "markdown": "## Phase Index\n### Phase 1: Plan\n- 1.0 Create task `[required · once]`\n- 1.1 Requirement exploration `[required · repeatable]`\n- 1.3 Configure context `[required · once]`\n- 1.4 Activate task `[required · once]`\n### Phase 2: Execute\n- 2.1 Implement `[required · repeatable]`\n[workflow-state:no_task]\nAsk consent.\n[/workflow-state:no_task]\n[workflow-state:task_error]\nFix task.\n[/workflow-state:task_error]\n[workflow-state:planning]\nPlan.\n[/workflow-state:planning]\n[workflow-state:in_progress]\nRun.\n[/workflow-state:in_progress]\n[workflow-state:planning-inline]\nPlan inline.\n[/workflow-state:planning-inline]\n[workflow-state:in_progress-inline]\nRun inline.\n[/workflow-state:in_progress-inline]\n[trellis-continuation]\nContinue.\n[/trellis-continuation]\n## Phase 1: Plan\n#### 1.0 Create\nBody.\n#### 1.1 Explore\nBody.\n#### 1.3 Context\nBody.\n#### 1.4 Activate\nBody.\n#### 2.1 Impl\nBody.\n",
+      "expectedFrontmatterCapabilities": {
+        "requireContextManifests": true,
+        "requireBranchOnArchive": true,
+        "subagents": true
+      },
+      "expectedSwiftFrontmatter": {
+        "requireContextManifests": null,
+        "requireBranchOnArchive": null,
+        "subagents": null
+      },
+      "expectedSwiftRequiresContextCuration": true,
+      "expectedSwiftRequiresBranchOnArchive": true
+    },
+    {
+      "id": "frontmatter-disables-manifests-despite-step-1-3",
+      "markdown": "---\nrequire_context_manifests: false\n---\n## Phase Index\n### Phase 1: Plan\n- 1.0 Create task `[required · once]`\n- 1.3 Configure context `[required · once]`\n### Phase 2: Execute\n- 2.1 Implement `[required · repeatable]`\n[workflow-state:no_task]\nAsk consent.\n[/workflow-state:no_task]\n[workflow-state:task_error]\nFix task.\n[/workflow-state:task_error]\n[workflow-state:planning]\nPlan.\n[/workflow-state:planning]\n[workflow-state:in_progress]\nRun.\n[/workflow-state:in_progress]\n[workflow-state:planning-inline]\nPlan inline.\n[/workflow-state:planning-inline]\n[workflow-state:in_progress-inline]\nRun inline.\n[/workflow-state:in_progress-inline]\n[trellis-continuation]\nContinue.\n[/trellis-continuation]\n## Phase 1: Plan\n#### 1.0 Create\nBody.\n#### 1.3 Context\nBody.\n#### 2.1 Impl\nBody.\n",
+      "expectedFrontmatterCapabilities": {
+        "requireContextManifests": false,
+        "requireBranchOnArchive": true,
+        "subagents": true
+      },
+      "expectedSwiftFrontmatter": {
+        "requireContextManifests": false,
+        "requireBranchOnArchive": null,
+        "subagents": null
+      },
+      "expectedSwiftRequiresContextCuration": false,
+      "expectedSwiftRequiresBranchOnArchive": true
+    },
+    {
+      "id": "frontmatter-enables-manifests-without-step-1-3",
+      "markdown": "---\nrequire_context_manifests: true\n---\n## Phase Index\n### Phase 1: Plan\n- 1.0 Create task `[required · once]`\n- 1.1 Explore `[required · repeatable]`\n- 1.4 Activate task `[required · once]`\n### Phase 2: Execute\n- 2.1 Implement `[required · repeatable]`\n[workflow-state:no_task]\nAsk consent.\n[/workflow-state:no_task]\n[workflow-state:task_error]\nFix task.\n[/workflow-state:task_error]\n[workflow-state:planning]\nPlan.\n[/workflow-state:planning]\n[workflow-state:in_progress]\nRun.\n[/workflow-state:in_progress]\n[workflow-state:planning-inline]\nPlan inline.\n[/workflow-state:planning-inline]\n[workflow-state:in_progress-inline]\nRun inline.\n[/workflow-state:in_progress-inline]\n[trellis-continuation]\nContinue.\n[/trellis-continuation]\n## Phase 1: Plan\n#### 1.0 Create\nBody.\n#### 1.1 Explore\nBody.\n#### 1.4 Activate\nBody.\n#### 2.1 Impl\nBody.\n",
+      "expectedFrontmatterCapabilities": {
+        "requireContextManifests": true,
+        "requireBranchOnArchive": true,
+        "subagents": true
+      },
+      "expectedSwiftFrontmatter": {
+        "requireContextManifests": true,
+        "requireBranchOnArchive": null,
+        "subagents": null
+      },
+      "expectedSwiftRequiresContextCuration": true,
+      "expectedSwiftRequiresBranchOnArchive": true
+    },
+    {
+      "id": "frontmatter-disables-branch-and-subagents-with-comments-quotes",
+      "markdown": "\ufeff---\nrequire_context_manifests: \"no\" # verify-only\nrequire_branch_on_archive: off\nsubagents: false\n...\n## Phase Index\n### Phase 1: Plan\n- 1.0 Create task `[required · once]`\n### Phase 2: Execute\n- 2.1 Implement `[required · repeatable]`\n[workflow-state:no_task]\nAsk consent.\n[/workflow-state:no_task]\n[workflow-state:task_error]\nFix task.\n[/workflow-state:task_error]\n[workflow-state:planning]\nPlan.\n[/workflow-state:planning]\n[workflow-state:in_progress]\nRun.\n[/workflow-state:in_progress]\n[trellis-continuation]\nContinue.\n[/trellis-continuation]\n## Phase 1: Plan\n#### 1.0 Create\nBody.\n#### 2.1 Impl\nBody.\n",
+      "expectedFrontmatterCapabilities": {
+        "requireContextManifests": false,
+        "requireBranchOnArchive": false,
+        "subagents": false
+      },
+      "expectedSwiftFrontmatter": {
+        "requireContextManifests": false,
+        "requireBranchOnArchive": false,
+        "subagents": false
+      },
+      "expectedSwiftRequiresContextCuration": false,
+      "expectedSwiftRequiresBranchOnArchive": false
+    },
+    {
+      "id": "no-frontmatter-omits-step-1-3-swift-fallback",
+      "markdown": "## Phase Index\n### Phase 1: Plan\n- 1.0 Create task `[required · once]`\n- 1.1 Explore `[required · repeatable]`\n- 1.4 Activate task `[required · once]`\n### Phase 2: Execute\n- 2.1 Implement `[required · repeatable]`\n[workflow-state:no_task]\nAsk consent.\n[/workflow-state:no_task]\n[workflow-state:task_error]\nFix task.\n[/workflow-state:task_error]\n[workflow-state:planning]\nPlan.\n[/workflow-state:planning]\n[workflow-state:in_progress]\nRun.\n[/workflow-state:in_progress]\n[workflow-state:planning-inline]\nPlan inline.\n[/workflow-state:planning-inline]\n[workflow-state:in_progress-inline]\nRun inline.\n[/workflow-state:in_progress-inline]\n[trellis-continuation]\nContinue.\n[/trellis-continuation]\n## Phase 1: Plan\n#### 1.0 Create\nBody.\n#### 1.1 Explore\nBody.\n#### 1.4 Activate\nBody.\n#### 2.1 Impl\nBody.\n",
+      "expectedFrontmatterCapabilities": {
+        "requireContextManifests": true,
+        "requireBranchOnArchive": true,
+        "subagents": true
+      },
+      "expectedSwiftFrontmatter": {
+        "requireContextManifests": null,
+        "requireBranchOnArchive": null,
+        "subagents": null
+      },
+      "expectedSwiftRequiresContextCuration": false,
+      "expectedSwiftRequiresBranchOnArchive": true
+    }
   ]
 }

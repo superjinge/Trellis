@@ -56,6 +56,7 @@ import {
   zcodeListSessions,
   zcodeSearch,
 } from "./adapters/zcode.js";
+import type { MemPreparedStoreScope } from "./internal/sqlite-adapter.js";
 import type {
   DialogueTurn,
   MemFilter,
@@ -73,16 +74,29 @@ export interface MemTurnsAndEvents {
 
 export interface MemPlatformAdapter {
   list: (f: MemFilter, warnings: MemWarning[]) => MemSessionInfo[];
-  extract: (s: MemSessionInfo, warnings: MemWarning[]) => DialogueTurn[];
+  extract: (
+    s: MemSessionInfo,
+    warnings: MemWarning[],
+    scope?: MemPreparedStoreScope,
+  ) => DialogueTurn[];
   search: (
     s: MemSessionInfo,
     kw: string,
     warnings: MemWarning[],
+    scope?: MemPreparedStoreScope,
   ) => SearchHit;
-  collect: (s: MemSessionInfo, warnings: MemWarning[]) => MemTurnsAndEvents;
+  collect: (
+    s: MemSessionInfo,
+    warnings: MemWarning[],
+    scope?: MemPreparedStoreScope,
+  ) => MemTurnsAndEvents;
   phaseSupported: boolean;
-  prepare?: (dbPath: string, warnings: MemWarning[]) => void;
-  release?: () => void;
+  prepare?: (
+    dbPath: string,
+    warnings: MemWarning[],
+    scope?: MemPreparedStoreScope,
+  ) => void;
+  release?: (dbPath?: string, scope?: MemPreparedStoreScope) => void;
 }
 
 export const MEM_PLATFORMS: Record<MemSourceKind, MemPlatformAdapter> = {
@@ -117,10 +131,10 @@ export const MEM_PLATFORMS: Record<MemSourceKind, MemPlatformAdapter> = {
   opencode: {
     phaseSupported: false,
     list: (f, warnings) => opencodeListSessions(f, warnings),
-    extract: (s, warnings) => opencodeExtractDialogue(s, warnings),
-    search: (s, kw, warnings) => opencodeSearch(s, kw, warnings),
-    collect: (s, warnings) => ({
-      turns: opencodeExtractDialogue(s, warnings),
+    extract: (s, warnings, scope) => opencodeExtractDialogue(s, warnings, scope),
+    search: (s, kw, warnings, scope) => opencodeSearch(s, kw, warnings, scope),
+    collect: (s, warnings, scope) => ({
+      turns: opencodeExtractDialogue(s, warnings, scope),
       events: [],
     }),
     prepare: prepareOpencodeSessionStore,
@@ -136,18 +150,20 @@ export const MEM_PLATFORMS: Record<MemSourceKind, MemPlatformAdapter> = {
   zcode: {
     phaseSupported: true,
     list: (f, warnings) => zcodeListSessions(f, warnings),
-    extract: (s, warnings) => zcodeExtractDialogue(s, warnings),
-    search: (s, kw, warnings) => zcodeSearch(s, kw, warnings),
-    collect: (s, warnings) => collectZcodeTurnsAndEvents(s, warnings),
+    extract: (s, warnings, scope) => zcodeExtractDialogue(s, warnings, scope),
+    search: (s, kw, warnings, scope) => zcodeSearch(s, kw, warnings, scope),
+    collect: (s, warnings, scope) =>
+      collectZcodeTurnsAndEvents(s, warnings, scope),
     prepare: prepareZcodeSessionStore,
     release: releaseZcodeSessionStore,
   },
   devin: {
     phaseSupported: true,
     list: (f, warnings) => devinListSessions(f, warnings),
-    extract: (s, warnings) => devinExtractDialogue(s, warnings),
-    search: (s, kw, warnings) => devinSearch(s, kw, warnings),
-    collect: (s, warnings) => collectDevinTurnsAndEvents(s, warnings),
+    extract: (s, warnings, scope) => devinExtractDialogue(s, warnings, scope),
+    search: (s, kw, warnings, scope) => devinSearch(s, kw, warnings, scope),
+    collect: (s, warnings, scope) =>
+      collectDevinTurnsAndEvents(s, warnings, scope),
     prepare: prepareDevinSessionStore,
     release: releaseDevinSessionStore,
   },

@@ -34,6 +34,15 @@ export const ABLATION_STATE_ROOT_ENV = "TRELLIS_ABLATION_STATE_ROOT";
 
 export type AblationStatus = "preparing" | "applied" | "restoring" | "conflict";
 
+export const ALLOWED_ABLATION_TRANSITIONS: Readonly<
+  Record<AblationStatus, ReadonlySet<AblationStatus>>
+> = {
+  preparing: new Set<AblationStatus>(["applied", "restoring", "conflict"]),
+  applied: new Set<AblationStatus>(["restoring", "conflict"]),
+  restoring: new Set<AblationStatus>(["conflict"]),
+  conflict: new Set<AblationStatus>(["restoring", "conflict"]),
+};
+
 export interface AbsentFingerprint {
   kind: "absent";
 }
@@ -592,6 +601,12 @@ export function transitionAblationState(
   transaction: LoadedAblationTransaction,
   status: AblationStatus,
 ): AblationStateV1 {
+  const current = transaction.state.status;
+  if (!ALLOWED_ABLATION_TRANSITIONS[current].has(status)) {
+    throw new Error(
+      `Invalid ablation state transition: ${current} -> ${status}`,
+    );
+  }
   const next: AblationStateV1 = { ...transaction.state, status };
   writeState(transaction.paths, next);
   transaction.state = next;
@@ -606,7 +621,11 @@ function currentPathForEntry(
 }
 
 function mayAlreadyBeRestored(state: AblationStateV1): boolean {
-  return state.status === "preparing" || state.status === "restoring";
+  return (
+    state.status === "preparing" ||
+    state.status === "restoring" ||
+    state.status === "conflict"
+  );
 }
 
 function acquireProjectLock(paths: TransactionPaths): string {
@@ -923,7 +942,9 @@ export function restoreAblationTransaction(
 
     if (options.dryRun) return;
 
-    transitionAblationState(transaction, "restoring");
+    if (transaction.state.status !== "restoring") {
+      transitionAblationState(transaction, "restoring");
+    }
     restoreTransactionFiles(transaction, { verifyExpectedState: true });
     verifyRestoredState(transaction);
     if (options.deleteAfterRestore) deleteAblationTransaction(transaction);

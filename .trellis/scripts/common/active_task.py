@@ -42,7 +42,17 @@ ARCHIVED_BRANCH_HINT_TTL_SECONDS = 900
 # platform that works today.
 DIR_LEGACY_CURSOR_SHELL_TICKETS = "cursor-shell"
 SHELL_TICKET_TTL_SECONDS = 30
+SESSION_STALE_TTL_SECONDS = 7 * 24 * 60 * 60
+SESSION_MISSING_TASK_GC_SECONDS = 24 * 60 * 60
 TASK_SESSION_COMMANDS = {"create", "start", "current", "finish", "workflow"}
+_CONSUMED_TICKET_CACHE: dict[
+    tuple[int, tuple[str, ...], str, str], tuple[str, float]
+] = {}
+
+
+def _reset_consumed_ticket_cache() -> None:
+    """Clear the intra-process consumed shell-ticket cache (for tests)."""
+    _CONSUMED_TICKET_CACHE.clear()
 _STANDALONE_TICKET_SCRIPTS = {
     "get_context.py": "get_context",
     "add_session.py": "add_session",
@@ -425,46 +435,64 @@ def _task_refs_match(left: str | None, right: str | None, repo_root: Path) -> bo
     return normalize_task_ref(left) == normalize_task_ref(right)
 
 
-def _pending_ticket_matches_args(ticket: dict[str, Any], repo_root: Path) -> bool:
+def _extract_start_task_ref(args: tuple[str, ...]) -> str | None:
+    """Return the positional ``task_ref`` for ``task.py start``, skipping flags."""
+    after_double_dash = False
+    for tok in args[1:]:
+        if not after_double_dash:
+            if tok == "--":
+                after_double_dash = True
+                continue
+            if tok.startswith("-") and tok != "-":
+                continue
+        return tok
+    return None
+
+
+def _matching_subcommand_index(ticket: dict[str, Any], repo_root: Path) -> int | None:
     script_name = Path(sys.argv[0]).name
     subcommands = ticket.get("subcommands")
     if not isinstance(subcommands, list):
-        return False
+        return None
 
     if script_name in _STANDALONE_TICKET_SCRIPTS:
         expected_name = _STANDALONE_TICKET_SCRIPTS[script_name]
-        for subcommand in subcommands:
+        for idx, subcommand in enumerate(subcommands):
             if not isinstance(subcommand, dict):
                 continue
             if (
                 _string_value(subcommand.get("name")) == expected_name
                 or _string_value(subcommand.get("script")) == script_name
             ):
-                return True
-        return False
+                return idx
+        return None
 
     if script_name != "task.py":
-        return False
+        return None
     args = tuple(sys.argv[1:])
     if not args:
-        return False
+        return None
 
     command_name = args[0]
     if command_name not in TASK_SESSION_COMMANDS:
-        return False
+        return None
 
-    for subcommand in subcommands:
+    for idx, subcommand in enumerate(subcommands):
         if not isinstance(subcommand, dict):
             continue
         if _string_value(subcommand.get("name")) != command_name:
             continue
         if command_name != "start":
-            return True
-        task_ref = args[1] if len(args) > 1 else None
+            return idx
+        task_ref = _extract_start_task_ref(args)
         if _task_refs_match(_string_value(subcommand.get("task_ref")), task_ref, repo_root):
-            return True
+            return idx
 
-    return False
+    return None
+
+
+def _pending_ticket_matches_args(ticket: dict[str, Any], repo_root: Path) -> bool:
+    return _matching_subcommand_index(ticket, repo_root) is not None
 
 
 def _ticket_is_fresh(ticket: dict[str, Any], ticket_path: Path, now: float) -> bool:
@@ -513,14 +541,14 @@ def _ticket_cwd_matches_repo(ticket: dict[str, Any], code_root: Path) -> bool:
         return False
 
 
-def _matching_ticket_context_key(
+def _matching_ticket_entry(
     ticket_path: Path,
     repo_root: Path,
     now: float,
     *,
     code_root: Path | None = None,
-) -> str | None:
-    """Accept a ticket on its merits, never on which platform wrote it.
+) -> tuple[str, float] | None:
+    """Return ``(context_key, expires_at_epoch)`` for a matching fresh ticket.
 
     The `platform` field a ticket carries is debugging metadata; gating on it
     was what kept this bridge invisible to every platform but Cursor.
@@ -535,42 +563,105 @@ def _matching_ticket_context_key(
         return None
     if not _pending_ticket_matches_args(ticket, repo_root):
         return None
-    return _string_value(ticket.get("context_key"))
+    context_key = _string_value(ticket.get("context_key"))
+    if not context_key:
+        return None
+    raw_exp = ticket.get("expires_at_epoch")
+    expires_at = (
+        float(raw_exp)
+        if isinstance(raw_exp, (int, float))
+        else now + SHELL_TICKET_TTL_SECONDS
+    )
+    return context_key, expires_at
+
+
+def _matching_ticket_context_key(
+    ticket_path: Path,
+    repo_root: Path,
+    now: float,
+    *,
+    code_root: Path | None = None,
+) -> str | None:
+    matched = _matching_ticket_entry(
+        ticket_path, repo_root, now, code_root=code_root
+    )
+    return matched[0] if matched is not None else None
 
 
 def _lookup_shell_ticket_context_key() -> str | None:
-    """Resolve session identity from a short-lived shell ticket.
+    """Resolve and atomically consume a short-lived shell ticket.
 
     No researched platform exports its session id into a shell child, but every
     hook-capable one hands that id to a hook. So the hook that runs just before
-    a shell command writes a ticket, and this reads it back. A ticket counts
-    only when it is fresh, was written for this checkout (`code_root`), and
-    matches the `task.py` subcommand now running — and only when exactly one
-    fresh context key matches. Two concurrent windows therefore both degrade
-    rather than one inheriting the other's pointer.
+    a shell command writes a ticket, and this consumes it on match when it is
+    fresh, was written for this checkout (`code_root`), and matches the
+    `task.py` subcommand now running — and only when exactly one fresh context
+    key matches. Two simultaneous matching windows degrade without consuming
+    either ticket; sequential windows each consume their own ticket cleanly.
     """
     roots = _find_roots_from_cwd()
     if roots is None:
         return None
 
     now = time.time()
-    candidates: set[str] = set()
+    cache_key = (
+        os.getpid(),
+        tuple(sys.argv),
+        str(roots.trellis_root),
+        str(roots.code_root),
+    )
+    cached = _CONSUMED_TICKET_CACHE.get(cache_key)
+    if cached is not None:
+        cached_ctx, cached_exp = cached
+        if now <= cached_exp:
+            return cached_ctx
+        _CONSUMED_TICKET_CACHE.pop(cache_key, None)
+
+    matches: list[tuple[str, Path, float]] = []
     for ticket_dir in _shell_ticket_dirs(roots.trellis_root):
         if not ticket_dir.is_dir():
             continue
         for ticket_path in ticket_dir.glob("*.json"):
-            context_key = _matching_ticket_context_key(
+            if ticket_path.name.startswith("."):
+                continue
+            matched = _matching_ticket_entry(
                 ticket_path,
                 roots.trellis_root,
                 now,
                 code_root=roots.code_root,
             )
-            if context_key:
-                candidates.add(context_key)
+            if matched is not None:
+                matches.append((matched[0], ticket_path, matched[1]))
 
-    if len(candidates) == 1:
-        return next(iter(candidates))
-    return None
+    distinct_keys = {m[0] for m in matches}
+    if len(distinct_keys) != 1:
+        return None
+
+    chosen_key = next(iter(distinct_keys))
+    claimed_expires: list[float] = []
+    for _ctx, ticket_path, expires_at in matches:
+        claimed_path = ticket_path.with_name(f".claimed-{os.getpid()}-{ticket_path.name}")
+        try:
+            os.replace(ticket_path, claimed_path)
+        except (FileNotFoundError, OSError):
+            continue
+        claimed_expires.append(expires_at)
+        claimed_ticket = _read_json(claimed_path)
+        _remove_file(claimed_path)
+        if claimed_ticket is not None:
+            subcommands = claimed_ticket.get("subcommands")
+            match_idx = _matching_subcommand_index(claimed_ticket, roots.trellis_root)
+            if isinstance(subcommands, list) and match_idx is not None:
+                remaining = subcommands[:match_idx] + subcommands[match_idx + 1 :]
+                if remaining:
+                    claimed_ticket["subcommands"] = remaining
+                    _write_json(ticket_path, claimed_ticket)
+
+    if not claimed_expires:
+        return None
+
+    _CONSUMED_TICKET_CACHE[cache_key] = (chosen_key, max(claimed_expires))
+    return chosen_key
 
 
 def resolve_context_key(
@@ -796,6 +887,76 @@ def resolve_active_task(
     return ActiveTask(None, "none", context_key)
 
 
+def _session_age_seconds(
+    session_path: Path,
+    data: dict[str, Any] | None,
+    now: float,
+) -> float:
+    raw_ts = _string_value(data.get("last_seen_at")) if isinstance(data, dict) else None
+    if raw_ts:
+        try:
+            parsed = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            return max(0.0, now - parsed.timestamp())
+        except ValueError:
+            pass
+    try:
+        return max(0.0, now - session_path.stat().st_mtime)
+    except OSError:
+        return 0.0
+
+
+def _prune_stale_sessions(
+    repo_root: Path,
+    *,
+    now: float | None = None,
+    exclude_key: str | None = None,
+    max_scan: int = 50,
+) -> int:
+    """Opportunistically delete stale, corrupt, or orphaned session files."""
+    sessions_dir = _runtime_sessions_dir(repo_root)
+    if not sessions_dir.is_dir():
+        return 0
+
+    current_time = time.time() if now is None else now
+    exclude_name = f"{exclude_key}.json" if exclude_key else None
+    deleted = 0
+    scanned = 0
+    try:
+        candidates = sorted(sessions_dir.glob("*.json"))
+    except OSError:
+        return 0
+
+    for session_path in candidates:
+        if scanned >= max_scan:
+            break
+        if exclude_name and session_path.name == exclude_name:
+            continue
+        scanned += 1
+        data = _read_json(session_path)
+        age = _session_age_seconds(session_path, data, current_time)
+        should_delete = False
+        if age > SESSION_STALE_TTL_SECONDS:
+            should_delete = True
+        elif data is None:
+            if age > SESSION_MISSING_TASK_GC_SECONDS:
+                should_delete = True
+        else:
+            task_ref = _string_value(data.get("current_task"))
+            if task_ref:
+                resolved = resolve_task_ref(task_ref, repo_root)
+                if (
+                    (resolved is None or not resolved.is_dir())
+                    and age > SESSION_MISSING_TASK_GC_SECONDS
+                ):
+                    should_delete = True
+        if should_delete and _remove_file(session_path):
+            deleted += 1
+
+    return deleted
+
+
 def _resolve_single_session_fallback(
     repo_root: Path,
     *,
@@ -813,6 +974,8 @@ def _resolve_single_session_fallback(
     sessions_dir = _runtime_sessions_dir(repo_root)
     if not sessions_dir.is_dir():
         return None
+
+    _prune_stale_sessions(repo_root)
 
     session_files = sorted(sessions_dir.glob("*.json"))
     if len(session_files) != 1:
@@ -906,6 +1069,7 @@ def set_active_task(
     context.setdefault("current_run", None)
     if not _write_json(context_path, context):
         return None
+    _prune_stale_sessions(repo_root, exclude_key=context_key)
     return ActiveTask(canonical, "session", context_key)
 
 
@@ -1075,19 +1239,14 @@ def record_archived_worktree_branch_hint(
     )
 
 
-def consume_archived_worktree_branch_hint(
+def _read_archived_worktree_branch_hint(
     repo_root: Path,
     *,
     context_key: str | None = None,
     ttl_seconds: int = ARCHIVED_BRANCH_HINT_TTL_SECONDS,
+    consume: bool,
 ) -> str | None:
-    """Read and atomically consume the archived linked-worktree branch hint.
-
-    Scoped by ``context_key`` hash so concurrent sessions cannot overwrite or
-    bleed into one another. When ``saved_ctx`` is non-empty, ``current_ctx``
-    must strictly equal ``saved_ctx``. Always deletes the matched hint file on
-    read so subsequent unrelated sessions cannot reuse it.
-    """
+    """Validate an archived linked-worktree branch hint, optionally consuming it."""
     current_ctx = (
         _string_value(context_key)
         if context_key is not None
@@ -1106,17 +1265,59 @@ def consume_archived_worktree_branch_hint(
     if saved_ctx and saved_ctx != current_ctx:
         return None
 
-    # Consume-once: remove atomically before returning.
-    _remove_file(hint_path)
-
     archived_at = data.get("archived_at_epoch")
     if not isinstance(archived_at, (int, float)) or (
         time.time() - archived_at > ttl_seconds
     ):
+        _remove_file(hint_path)
         return None
 
     wt = _string_value(data.get("worktree_path"))
     br = _string_value(data.get("branch"))
+    if consume:
+        _remove_file(hint_path)
+    elif not wt or not br:
+        _remove_file(hint_path)
+        return None
     if not wt or not br:
         return None
     return br
+
+
+def peek_archived_worktree_branch_hint(
+    repo_root: Path,
+    *,
+    context_key: str | None = None,
+    ttl_seconds: int = ARCHIVED_BRANCH_HINT_TTL_SECONDS,
+) -> str | None:
+    """Read and validate the archived linked-worktree branch hint without deleting a valid hint.
+
+    Expired or corrupt hint files are still cleaned up.
+    """
+    return _read_archived_worktree_branch_hint(
+        repo_root,
+        context_key=context_key,
+        ttl_seconds=ttl_seconds,
+        consume=False,
+    )
+
+
+def consume_archived_worktree_branch_hint(
+    repo_root: Path,
+    *,
+    context_key: str | None = None,
+    ttl_seconds: int = ARCHIVED_BRANCH_HINT_TTL_SECONDS,
+) -> str | None:
+    """Read and atomically consume the archived linked-worktree branch hint.
+
+    Scoped by ``context_key`` hash so concurrent sessions cannot overwrite or
+    bleed into one another. When ``saved_ctx`` is non-empty, ``current_ctx``
+    must strictly equal ``saved_ctx``. Always deletes the matched hint file on
+    read so subsequent unrelated sessions cannot reuse it.
+    """
+    return _read_archived_worktree_branch_hint(
+        repo_root,
+        context_key=context_key,
+        ttl_seconds=ttl_seconds,
+        consume=True,
+    )

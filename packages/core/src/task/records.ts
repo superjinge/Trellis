@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -91,7 +92,23 @@ export function writeTaskRecord(options: WriteTaskRecordOptions): void {
   }
 
   const json = JSON.stringify(out, null, 2) + "\n";
-  fs.writeFileSync(file, json, "utf-8");
+  const tmpFile = path.join(
+    path.dirname(file),
+    `.task.json.${process.pid}.${randomUUID()}.tmp`,
+  );
+  try {
+    fs.writeFileSync(tmpFile, json, "utf-8");
+    fs.renameSync(tmpFile, file);
+  } catch (err) {
+    try {
+      fs.unlinkSync(tmpFile);
+    } catch (cleanupErr) {
+      if ((cleanupErr as NodeJS.ErrnoException).code !== "ENOENT") {
+        // Keep the original write/rename failure primary.
+      }
+    }
+    throw err;
+  }
 }
 
 function readExistingObject(file: string): Record<string, unknown> | null {

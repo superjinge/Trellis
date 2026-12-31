@@ -5,7 +5,9 @@ import os from "node:os";
 import {
   computeHash,
   loadHashes,
+  loadHashesChecked,
   saveHashes,
+  commitHashManifestChanges,
   updateHashes,
   updateHashFromFile,
   removeHash,
@@ -745,5 +747,177 @@ describe("cross-platform hash storage (POSIX keys + v2 schema)", () => {
     loaded = loadHashes(tmpDir);
     expect(loaded).not.toHaveProperty("c/d.txt");
     expect(loaded).toHaveProperty("e/f.txt", "hash2");
+  });
+
+  it("loadHashesChecked classifies missing, legacy, corrupt, unsupported_version, and ok with userDeleted", () => {
+    const hashFile = path.join(tmpDir, HASHES_REL);
+
+    expect(loadHashesChecked(tmpDir)).toEqual({
+      status: "missing",
+      hashes: {},
+      userDeleted: new Set(),
+    });
+
+    fs.writeFileSync(hashFile, JSON.stringify({ "old.md": "abc" }));
+    expect(loadHashesChecked(tmpDir)).toEqual({
+      status: "legacy",
+      hashes: {},
+      userDeleted: new Set(),
+    });
+
+    fs.writeFileSync(hashFile, "{ broken json");
+    expect(loadHashesChecked(tmpDir).status).toBe("corrupt");
+
+    fs.writeFileSync(hashFile, "[]");
+    expect(loadHashesChecked(tmpDir).status).toBe("corrupt");
+
+    fs.writeFileSync(hashFile, JSON.stringify({ __version: 2, hashes: "bad" }));
+    expect(loadHashesChecked(tmpDir).status).toBe("corrupt");
+
+    fs.writeFileSync(
+      hashFile,
+      JSON.stringify({ __version: 2, hashes: { "a.md": 123 } }),
+    );
+    expect(loadHashesChecked(tmpDir).status).toBe("corrupt");
+
+    fs.writeFileSync(
+      hashFile,
+      JSON.stringify({ __version: 2, hashes: {}, userDeleted: [1] }),
+    );
+    expect(loadHashesChecked(tmpDir).status).toBe("corrupt");
+
+    fs.writeFileSync(
+      hashFile,
+      JSON.stringify({ __version: 3, hashes: { "a.md": "h" } }),
+    );
+    const unsupported = loadHashesChecked(tmpDir);
+    expect(unsupported.status).toBe("unsupported_version");
+    if (unsupported.status === "unsupported_version") {
+      expect(unsupported.version).toBe(3);
+    }
+
+    fs.writeFileSync(
+      hashFile,
+      JSON.stringify({
+        __version: 2,
+        hashes: { "a\\b.md": "hash-ab" },
+        userDeleted: ["x\\y.md", "z.md"],
+      }),
+    );
+    const ok = loadHashesChecked(tmpDir);
+    expect(ok).toEqual({
+      status: "ok",
+      hashes: { "a/b.md": "hash-ab" },
+      userDeleted: new Set(["x/y.md", "z.md"]),
+    });
+  });
+
+  it("saveHashes omits empty userDeleted and persists sorted unique POSIX entries when non-empty", () => {
+    const hashFile = path.join(tmpDir, HASHES_REL);
+
+    saveHashes(tmpDir, { "a.md": "h1" }, new Set());
+    const cleanRaw = JSON.parse(fs.readFileSync(hashFile, "utf-8")) as Record<
+      string,
+      unknown
+    >;
+    expect(cleanRaw).toEqual({ __version: 2, hashes: { "a.md": "h1" } });
+    expect("userDeleted" in cleanRaw).toBe(false);
+
+    saveHashes(tmpDir, { "a.md": "h1" }, ["b\\c.md", "a.md", "b/c.md"]);
+    const withDeleted = JSON.parse(
+      fs.readFileSync(hashFile, "utf-8"),
+    ) as Record<string, unknown>;
+    expect(withDeleted).toEqual({
+      __version: 2,
+      hashes: { "a.md": "h1" },
+      userDeleted: ["a.md", "b/c.md"],
+    });
+  });
+
+  it("commitHashManifestChanges merges files, prunes userDeleted, and refuses corrupt manifests", () => {
+    const hashFile = path.join(tmpDir, HASHES_REL);
+    saveHashes(tmpDir, { "keep.md": "h-keep", "del.md": "h-del" }, [
+      "restored.md",
+    ]);
+
+    commitHashManifestChanges(
+      tmpDir,
+      new Map([
+        ["added.md", "added content"],
+        ["restored.md", "restored content"],
+      ]),
+      ["del.md"],
+    );
+
+    const ok = loadHashesChecked(tmpDir);
+    expect(ok).toEqual({
+      status: "ok",
+      hashes: {
+        "keep.md": "h-keep",
+        "added.md": computeHash("added content"),
+        "restored.md": computeHash("restored content"),
+      },
+      userDeleted: new Set(["del.md"]),
+    });
+
+    fs.writeFileSync(hashFile, "{ corrupt");
+    expect(() =>
+      commitHashManifestChanges(tmpDir, new Map([["x.md", "x"]]), []),
+    ).toThrow(/Refusing to update/);
+    expect(fs.readFileSync(hashFile, "utf-8")).toBe("{ corrupt");
+  });
+
+  it("mutation helpers preserve userDeleted, clear re-tracked targets, and refuse corrupt manifests", () => {
+    const hashFile = path.join(tmpDir, HASHES_REL);
+    const liveFile = path.join(tmpDir, "live.md");
+    fs.writeFileSync(liveFile, "live content");
+
+    saveHashes(tmpDir, { "old.md": "h-old", "drop.md": "h-drop" }, [
+      "gone.md",
+      "readded.md",
+      "renamed.md",
+    ]);
+
+    updateHashes(tmpDir, new Map([["readded.md", "back"]]));
+    updateHashFromFile(tmpDir, "live.md");
+    removeHash(tmpDir, "drop.md");
+    renameHash(tmpDir, "old.md", "renamed.md");
+
+    const after = loadHashesChecked(tmpDir);
+    expect(after).toEqual({
+      status: "ok",
+      hashes: {
+        "readded.md": computeHash("back"),
+        "live.md": computeHash("live content"),
+        "renamed.md": "h-old",
+      },
+      userDeleted: new Set(["gone.md"]),
+    });
+
+    const mergeFile = path.join(tmpDir, ".trellis", "config.yaml");
+    fs.mkdirSync(path.dirname(mergeFile), { recursive: true });
+    fs.writeFileSync(mergeFile, "version: 1\n");
+    initializeHashes(tmpDir, {
+      merge: true,
+      trackedPaths: new Set([".trellis/config.yaml"]),
+    });
+    const afterMerge = loadHashesChecked(tmpDir);
+    expect(afterMerge.status).toBe("ok");
+    if (afterMerge.status === "ok") {
+      expect(afterMerge.userDeleted).toEqual(new Set(["gone.md"]));
+      expect(afterMerge.hashes[".trellis/config.yaml"]).toBe(
+        computeHash("version: 1\n"),
+      );
+    }
+
+    fs.writeFileSync(hashFile, "{ corrupt");
+    expect(() => updateHashes(tmpDir, new Map([["a.md", "a"]]))).toThrow(
+      /Refusing to update/,
+    );
+    expect(() => removeHash(tmpDir, "drop.md")).toThrow(/Refusing to update/);
+    expect(() => renameHash(tmpDir, "a.md", "b.md")).toThrow(
+      /Refusing to update/,
+    );
+    expect(fs.readFileSync(hashFile, "utf-8")).toBe("{ corrupt");
   });
 });

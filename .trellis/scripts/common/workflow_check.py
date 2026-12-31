@@ -93,7 +93,7 @@ STATE_WARN_CHARS = 1000
 STATE_ERROR_CHARS = 2000
 
 _HEALTH_CACHE_FILENAME = "workflow-health.json"
-_HEALTH_CACHE_SCHEMA_VERSION = 1
+_HEALTH_CACHE_SCHEMA_VERSION = 2
 
 # Platforms that write `.agents/skills/` as a shared layer without implying Antigravity.
 _SHARED_AGENT_SKILLS_DIRS: tuple[str, ...] = (
@@ -770,6 +770,17 @@ def check_workflow_file(
     return check_workflow_content(content, filename=filename, repo_root=repo_root)
 
 
+def _read_trellis_version(repo_root: Path) -> str:
+    """Read ``.trellis/.version`` (empty string if absent or unreadable)."""
+    version_path = repo_root / DIR_WORKFLOW / ".version"
+    try:
+        if version_path.is_file():
+            return version_path.read_text(encoding="utf-8").strip()
+    except OSError:
+        pass
+    return ""
+
+
 def get_cached_workflow_health(
     repo_root: Path,
     workflow_path: Path,
@@ -791,6 +802,7 @@ def get_cached_workflow_health(
         cache_key = str(workflow_path)
 
     platforms = detect_installed_platforms(repo_root)
+    trellis_version = _read_trellis_version(repo_root)
     config_mtime_ns = 0
     config_path = repo_root / DIR_WORKFLOW / "config.yaml"
     try:
@@ -813,6 +825,7 @@ def get_cached_workflow_health(
                 and entry.get("size") == st.st_size
                 and entry.get("platforms") == platforms
                 and entry.get("config_mtime_ns") == config_mtime_ns
+                and entry.get("trellis_version") == trellis_version
                 and isinstance(entry.get("report"), dict)
             ):
                 return entry["report"]
@@ -820,15 +833,18 @@ def get_cached_workflow_health(
     report = check_workflow_file(workflow_path, repo_root=repo_root)
 
     try:
+        # Re-read right before merge so concurrent sibling workflow checks do
+        # not overwrite each other's cache entries.
+        latest_cache = read_json(cache_path)
         new_cache: dict[str, Any]
         if (
-            isinstance(cache_data, dict)
-            and cache_data.get("version") == _HEALTH_CACHE_SCHEMA_VERSION
-            and isinstance(cache_data.get("entries"), dict)
+            isinstance(latest_cache, dict)
+            and latest_cache.get("version") == _HEALTH_CACHE_SCHEMA_VERSION
+            and isinstance(latest_cache.get("entries"), dict)
         ):
             new_cache = {
                 "version": _HEALTH_CACHE_SCHEMA_VERSION,
-                "entries": dict(cache_data["entries"]),
+                "entries": dict(latest_cache["entries"]),
             }
         else:
             new_cache = {
@@ -840,6 +856,7 @@ def get_cached_workflow_health(
             "size": st.st_size,
             "platforms": platforms,
             "config_mtime_ns": config_mtime_ns,
+            "trellis_version": trellis_version,
             "report": report,
         }
         cache_path.parent.mkdir(parents=True, exist_ok=True)

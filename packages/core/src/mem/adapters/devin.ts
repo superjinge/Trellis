@@ -46,6 +46,7 @@ import {
   requireRowColumns,
   scanAndDiscard,
   withSqliteDb,
+  type MemPreparedStoreScope,
   type SqliteWarningCopy,
 } from "../internal/sqlite-adapter.js";
 import { type SqliteReadOnly, type SqliteRow } from "../internal/sqlite-readonly.js";
@@ -297,20 +298,25 @@ const preparedStore = createSqlitePreparedStore<DevinSessionStore>();
 export function prepareDevinSessionStore(
   dbPath: string,
   warnings: MemWarning[] = [],
+  scope?: MemPreparedStoreScope,
 ): void {
-  preparedStore.prepare(dbPath, () => loadStore(dbPath, warnings));
+  preparedStore.prepare(dbPath, () => loadStore(dbPath, warnings), scope);
 }
 
-export function releaseDevinSessionStore(): void {
-  preparedStore.release();
+export function releaseDevinSessionStore(
+  dbPath?: string,
+  scope?: MemPreparedStoreScope,
+): void {
+  preparedStore.release(dbPath, scope);
 }
 
 function readSessionBundle(
   dbPath: string,
   sessionId: string,
   warnings: MemWarning[],
+  scope?: MemPreparedStoreScope,
 ): SessionBundle {
-  const prepared = preparedStore.get(dbPath);
+  const prepared = preparedStore.get(dbPath, scope);
   if (prepared) {
     return prepared.bundles.get(sessionId) ?? { nodes: [] };
   }
@@ -448,8 +454,9 @@ function buildTurn(node: SlimNode): DialogueTurn | null {
 export function collectDevinTurnsAndEvents(
   s: MemSessionInfo,
   warnings: MemWarning[] = [],
+  scope?: MemPreparedStoreScope,
 ): { turns: DialogueTurn[]; events: TaskPyEvent[] } {
-  const bundle = readSessionBundle(s.filePath, s.id, warnings);
+  const bundle = readSessionBundle(s.filePath, s.id, warnings, scope);
   const chain = walkMainChain(bundle);
   if (chain === "missing-tip") {
     if (!warnings.some((w) => w.code === MAIN_CHAIN_MISSING_WARNING_CODE)) {
@@ -488,14 +495,16 @@ export function collectDevinTurnsAndEvents(
 export function devinExtractDialogue(
   s: MemSessionInfo,
   warnings: MemWarning[] = [],
+  scope?: MemPreparedStoreScope,
 ): DialogueTurn[] {
-  return collectDevinTurnsAndEvents(s, warnings).turns;
+  return collectDevinTurnsAndEvents(s, warnings, scope).turns;
 }
 
 export function devinSearch(
   s: MemSessionInfo,
   kw: string,
   warnings: MemWarning[] = [],
+  scope?: MemPreparedStoreScope,
 ): SearchHit {
-  return searchInDialogue(devinExtractDialogue(s, warnings), kw);
+  return searchInDialogue(devinExtractDialogue(s, warnings, scope), kw);
 }

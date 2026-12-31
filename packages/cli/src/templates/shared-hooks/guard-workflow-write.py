@@ -81,7 +81,7 @@ if __name__ == "__main__" and os.name != "nt":
             _pre_cwd = os.getcwd()
         except OSError:
             _pre_cwd = ""  # Cwd unavailable; inspect stdin payload only.
-        if ".trellis" not in _pre_raw and ".trellis" not in _pre_cwd:
+        if ".trellis" not in _pre_raw.lower() and ".trellis" not in _pre_cwd.lower():
             _argv0 = sys.argv[0].replace("\\", "/")
             _is_agy = (
                 "/.agents/" in _argv0
@@ -382,6 +382,17 @@ def _resolve_target(
 
     if rel_posix is None:
         return logical_path, None, None
+
+    # Normalize mixed-case `.TRELLIS/...` on case-insensitive filesystems so
+    # fast-path and target matching cannot be bypassed via directory casing.
+    parts = rel_posix.split("/")
+    if parts and parts[0].lower() == DIR_WORKFLOW and parts[0] != DIR_WORKFLOW:
+        try:
+            if os.path.samefile(repo_root / parts[0], repo_root / DIR_WORKFLOW):
+                parts[0] = DIR_WORKFLOW
+                rel_posix = "/".join(parts)
+        except OSError:
+            pass  # Unresolvable path; keep original lexical rel_posix.
 
     # 3. Symlink containment check for protected `.trellis/` targets.
     is_protected_file = rel_posix in (
@@ -724,9 +735,9 @@ def evaluate_guard(
     except OSError:
         norm_proc_cwd = ""
     if (
-        DIR_WORKFLOW not in norm_raw
-        and DIR_WORKFLOW not in norm_payload_cwd
-        and DIR_WORKFLOW not in norm_proc_cwd
+        DIR_WORKFLOW not in norm_raw.lower()
+        and DIR_WORKFLOW not in norm_payload_cwd.lower()
+        and DIR_WORKFLOW not in norm_proc_cwd.lower()
     ):
         return None
 

@@ -1076,9 +1076,11 @@ describe("regression: task lifecycle overwrite and collision safety", () => {
         const r = runTask("add-subtask", parentName, childName);
         expect(r.status).not.toBe(0);
         expect(r.stderr).toContain("Failed to write child task.json");
-        expect(r.stderr).toContain("half-written");
-        // The message must match reality: the parent side did land.
-        expect(readTaskJson(parentName).children).toEqual([childName]);
+        expect(r.stderr).toContain("Rolled back parent task.json");
+        expect(r.stderr).toContain("no link was written");
+        // Parent rollback keeps both sides consistent.
+        expect(readTaskJson(parentName).children).toEqual([]);
+        expect(readTaskJson(childName).parent).toBeNull();
       } finally {
         fs.chmodSync(taskDir(childName), 0o755);
       }
@@ -1120,10 +1122,10 @@ describe("regression: task lifecycle overwrite and collision safety", () => {
         const r = runTask("remove-subtask", parentName, childName);
         expect(r.status).not.toBe(0);
         expect(r.stderr).toContain("Failed to write child task.json");
-        expect(r.stderr).toContain("half-written");
-        // The message must match reality: the parent side did land, so the
-        // child is the one still holding a stale parent reference.
-        expect(readTaskJson(parentName).children).toEqual([]);
+        expect(r.stderr).toContain("Rolled back parent task.json");
+        expect(r.stderr).toContain("nothing was unlinked");
+        // Parent rollback keeps both sides consistent.
+        expect(readTaskJson(parentName).children).toEqual([childName]);
         expect(readTaskJson(childName).parent).toBe(parentName);
       } finally {
         fs.chmodSync(taskDir(childName), 0o755);

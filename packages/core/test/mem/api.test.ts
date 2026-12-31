@@ -39,6 +39,7 @@ const {
   listMemProjects,
   MemSessionNotFoundError,
 } = await import("../../src/mem/index.js");
+const { MEM_PLATFORMS } = await import("../../src/mem/platforms.js");
 
 const CLAUDE_PROJECTS = nodePath.join(fakeHome, ".claude", "projects");
 const PI_SESSIONS = nodePath.join(fakeHome, ".pi", "agent", "sessions");
@@ -347,6 +348,35 @@ describe.skipIf(!SQLITE_PY)("OpenCode sub-agent merging", () => {
     expect(alone.turns.map((t) => t.text)).toEqual([
       "parent mentions orchards",
     ]);
+  });
+
+  it("readMemContext(includeChildren: true) prepares and reuses one scoped SQLite store", () => {
+    const prepareSpy = vi.spyOn(MEM_PLATFORMS.opencode, "prepare");
+    const extractSpy = vi.spyOn(MEM_PLATFORMS.opencode, "extract");
+    const releaseSpy = vi.spyOn(MEM_PLATFORMS.opencode, "release");
+
+    try {
+      const merged = readMemContext({
+        sessionId: "ses_parent",
+        filter: { platform: "opencode", cwd: projectCwd },
+        includeChildren: true,
+        turns: 10,
+      });
+      expect(merged.mergedChildren).toBe(1);
+      expect(prepareSpy).toHaveBeenCalledTimes(1);
+      expect(extractSpy).toHaveBeenCalledTimes(2);
+      const scope = prepareSpy.mock.calls[0]?.[2];
+      expect(scope).toBeInstanceOf(Map);
+      expect(extractSpy.mock.calls[0]?.[2]).toBe(scope);
+      expect(extractSpy.mock.calls[1]?.[2]).toBe(scope);
+      expect(releaseSpy).toHaveBeenCalledTimes(1);
+      expect(releaseSpy.mock.calls[0]?.[1]).toBe(scope);
+      expect(scope?.size).toBe(0);
+    } finally {
+      prepareSpy.mockRestore();
+      extractSpy.mockRestore();
+      releaseSpy.mockRestore();
+    }
   });
 
   it("extractMemDialogue warns but returns the full dialogue for --phase", () => {

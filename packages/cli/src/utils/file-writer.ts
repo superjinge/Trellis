@@ -38,41 +38,74 @@ export function getWriteMode(): WriteMode {
 // of the same contract.
 // ---------------------------------------------------------------------------
 
-/** When recording is active, every actual `writeFile` disk write appends here. */
-let writeRecorder: Set<string> | null = null;
-/** Project root used to convert absolute write paths to POSIX-relative keys. */
-let writeRecorderRoot: string | null = null;
+/** Stack of active write-recording frames so nested scopes never clobber outer callers. */
+const recorderStack: { sink: Set<string>; root: string }[] = [];
 
 /**
- * Begin recording every write into the returned Set. Calls accumulate into the
- * same set until `stopRecordingWrites` runs. POSIX relative paths (relative to
- * `cwd`) are stored, matching `.template-hashes.json` keys.
- *
- * Nested recording sessions are NOT supported — the caller must ensure
- * `stopRecordingWrites` runs before the next `startRecordingWrites`. Failure
- * is silent (the second `start` replaces the first set), so callers should
- * always pair start/stop in try/finally.
+ * Begin recording every write into the returned Set. Frames nest safely:
+ * `stopRecordingWrites` pops only the top frame, restoring any outer recorder.
+ * POSIX relative paths (relative to `cwd`) are stored, matching
+ * `.template-hashes.json` keys.
  */
 export function startRecordingWrites(cwd: string): Set<string> {
   const sink = new Set<string>();
-  writeRecorder = sink;
-  writeRecorderRoot = cwd;
+  recorderStack.push({ sink, root: cwd });
   return sink;
 }
 
-/** End recording. Subsequent writes are not captured until `start` is called again. */
+/** End the innermost recording scope (no-op if none is active). */
 export function stopRecordingWrites(): void {
-  writeRecorder = null;
-  writeRecorderRoot = null;
+  recorderStack.pop();
+}
+
+/** Run `fn` with `globalWriteMode` temporarily set, restoring it in `finally`. */
+export async function withWriteMode<T>(
+  mode: WriteMode,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const previousMode = globalWriteMode;
+  globalWriteMode = mode;
+  try {
+    return await fn();
+  } finally {
+    globalWriteMode = previousMode;
+  }
+}
+
+/** Run `fn` inside an optional temporary write mode and/or recording scope. */
+export async function withWriteScope<T>(
+  options: { mode?: WriteMode; recordRoot?: string },
+  fn: () => Promise<T>,
+): Promise<{ result: T; recorded?: Set<string> }> {
+  const previousMode = globalWriteMode;
+  if (options.mode !== undefined) {
+    globalWriteMode = options.mode;
+  }
+  const recorded =
+    options.recordRoot !== undefined
+      ? startRecordingWrites(options.recordRoot)
+      : undefined;
+  try {
+    const result = await fn();
+    return recorded !== undefined ? { result, recorded } : { result };
+  } finally {
+    if (options.recordRoot !== undefined) {
+      stopRecordingWrites();
+    }
+    if (options.mode !== undefined) {
+      globalWriteMode = previousMode;
+    }
+  }
 }
 
 /** Record a successful write. Called internally by `writeFile`. */
 function recordWrite(absPath: string): void {
-  if (!writeRecorder || !writeRecorderRoot) return;
-  const rel = path.relative(writeRecorderRoot, absPath);
+  const active = recorderStack[recorderStack.length - 1];
+  if (!active) return;
+  const rel = path.relative(active.root, absPath);
   // Defensive: skip writes outside cwd (no meaningful manifest key).
   if (rel.startsWith("..") || path.isAbsolute(rel)) return;
-  writeRecorder.add(toPosix(rel));
+  active.sink.add(toPosix(rel));
 }
 
 /**

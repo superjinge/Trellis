@@ -19,6 +19,7 @@ Provides:
 from __future__ import annotations
 
 import argparse
+import copy
 import re
 import sys
 from dataclasses import dataclass, field
@@ -227,6 +228,75 @@ def _report_write_failure(path: Path) -> None:
         "Check permissions and free disk space, then retry.",
         file=sys.stderr,
     )
+
+
+def _restore_task_json(task_json_path: Path, original_data: dict | None) -> bool:
+    """Restore a snapshotted ``task.json`` after a failed archive attempt."""
+    if original_data is None:
+        return True
+    if not task_json_path.parent.is_dir():
+        return False
+    if write_json(task_json_path, original_data):
+        return True
+    print(
+        colored(
+            f"Warning: could not restore {task_json_path} to its pre-archive state. "
+            "Verify status/completedAt manually.",
+            Colors.RED,
+        ),
+        file=sys.stderr,
+    )
+    return False
+
+
+def _find_active_children(tasks_dir: Path, dir_name: str, repo_root: Path) -> list[str]:
+    """Find active child tasks referenced by ``dir_name`` or pointing back to it."""
+    children: set[str] = set()
+    existing_json = tasks_dir / dir_name / FILE_TASK_JSON
+    if existing_json.is_file():
+        existing_data, _ = read_json_checked(existing_json)
+        if isinstance(existing_data, dict):
+            raw_children = existing_data.get("children")
+            if isinstance(raw_children, list):
+                for entry in raw_children:
+                    if not isinstance(entry, str):
+                        continue
+                    child_name = entry.strip()
+                    if (
+                        not child_name
+                        or "/" in child_name
+                        or "\\" in child_name
+                        or child_name in (".", "..", "archive")
+                    ):
+                        continue
+                    child_dir = tasks_dir / child_name
+                    if child_dir.is_dir() and is_within_tasks_dir(child_dir, repo_root):
+                        children.add(child_name)
+
+    if tasks_dir.is_dir():
+        for candidate in sorted(tasks_dir.iterdir()):
+            if (
+                not candidate.is_dir()
+                or candidate.name in (DIR_ARCHIVE, dir_name)
+                or not is_within_tasks_dir(candidate, repo_root)
+            ):
+                continue
+            cand_json = candidate / FILE_TASK_JSON
+            if not cand_json.is_file():
+                continue
+            cand_data, _ = read_json_checked(cand_json)
+            if isinstance(cand_data, dict) and cand_data.get("parent") == dir_name:
+                children.add(candidate.name)
+
+    return sorted(children)
+
+
+def _rollback_parent_json(
+    parent_json_path: Path,
+    original_parent_data: dict,
+) -> bool:
+    """Restore parent task.json when the companion child write fails."""
+    return write_json(parent_json_path, original_parent_data)
 
 
 def _restore_child_links(unlinked: dict[Path, str | None]) -> None:
@@ -602,6 +672,22 @@ def cmd_create(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 1
+        active_children = _find_active_children(tasks_dir, dir_name, repo_root)
+        if active_children:
+            print(
+                colored(
+                    f"Error: refusing --force overwrite of '{dir_name}': "
+                    f"active child task(s) would be orphaned: {', '.join(active_children)}",
+                    Colors.RED,
+                ),
+                file=sys.stderr,
+            )
+            print(
+                "Unlink or archive each child task first (`task.py remove-subtask`), "
+                "or use a different --slug.",
+                file=sys.stderr,
+            )
+            return 1
         print(
             colored(
                 f"Warning: --force: overwriting task.json in existing task: {dir_name}",
@@ -725,9 +811,11 @@ def cmd_create(args: argparse.Namespace) -> int:
     # failure here is a write failure, not a bad argument.
     if parent_dir is not None and parent_data is not None:
         parent_json_path = parent_dir / FILE_TASK_JSON
+        original_parent_data = copy.deepcopy(parent_data)
 
         # Add child to parent's children list
         parent_children = _ensure_children_list(parent_data)
+        parent_written = False
         if dir_name not in parent_children:
             parent_children.append(dir_name)
             parent_data["children"] = parent_children
@@ -740,16 +828,31 @@ def cmd_create(args: argparse.Namespace) -> int:
                     file=sys.stderr,
                 )
                 return 1
+            parent_written = True
 
         # Set parent in child's task.json
         task_data["parent"] = parent_dir.name
         if not write_json(task_json_path, task_data):
             _report_write_failure(task_json_path)
-            print(
-                f"Link is half-written: {parent_dir.name} now lists '{dir_name}' as a child, "
-                f"but the new task does not record its parent.",
-                file=sys.stderr,
-            )
+            if parent_written and _rollback_parent_json(parent_json_path, original_parent_data):
+                print(
+                    f"Rolled back parent task.json ({parent_dir.name}); "
+                    f"'{dir_name}' is not linked to {parent_dir.name}.",
+                    file=sys.stderr,
+                )
+            elif parent_written:
+                print(
+                    f"Rollback of parent task.json failed. Link is half-written: "
+                    f"{parent_dir.name} now lists '{dir_name}' as a child, "
+                    f"but the new task does not record its parent. Repair manually.",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    f"Link is half-written: {parent_dir.name} already listed '{dir_name}' as a child, "
+                    f"but the new task does not record its parent.",
+                    file=sys.stderr,
+                )
             return 1
 
         print(colored(f"Linked as child of: {parent_dir.name}", Colors.GREEN), file=sys.stderr)
@@ -1483,6 +1586,8 @@ def cmd_archive(args: argparse.Namespace) -> int:
     modified_children: list[str] = []
     archived_worktree_branch: str | None = None
     archived_worktree_path: str | None = None
+    original_task_data: dict | None = None
+    unlinked_children: dict[Path, str | None] = {}
     wf_caps = get_active_workflow_capabilities(repo_root, task_dir)
     if task_json_path.is_file():
         data, read_reason = read_json_checked(task_json_path)
@@ -1525,6 +1630,7 @@ def cmd_archive(args: argparse.Namespace) -> int:
                 archived_worktree_path = raw_wt.strip()
                 archived_worktree_branch = raw_br.strip()
 
+            original_task_data = copy.deepcopy(data)
             data["status"] = "completed"
             data["completedAt"] = today
             if not write_json(task_json_path, data):
@@ -1549,7 +1655,6 @@ def cmd_archive(args: argparse.Namespace) -> int:
             # task.json: a `children` list that names the same child twice
             # would otherwise record a second, already-cleared snapshot and
             # the restore would write that `null` back over the real parent.
-            unlinked_children: dict[Path, str | None] = {}
             if task_children:
                 for child_name in task_children:
                     child_dir_path = find_task_by_name(child_name, tasks_dir)
@@ -1581,20 +1686,25 @@ def cmd_archive(args: argparse.Namespace) -> int:
                                 # Stop before the move: a child pointing at a
                                 # parent that has left .trellis/tasks/ is a
                                 # dangling reference nothing repairs later.
-                                # Put back the children already unlinked above —
-                                # their parent is staying, so losing the link the
-                                # other way round is just as unrecoverable.
-                                # Retrying is safe — every step so far is
-                                # idempotent.
+                                # Put back the children already unlinked above and
+                                # restore task.json to its pre-archive state.
                                 if first_visit:
                                     # The link never came off, so there is nothing
                                     # to put back for this child.
                                     del unlinked_children[child_json]
                                 _restore_child_links(unlinked_children)
+                                restored_task = _restore_task_json(
+                                    task_json_path, original_task_data
+                                )
                                 _report_write_failure(child_json)
+                                task_state_note = (
+                                    "was restored to its pre-archive state and stays in place"
+                                    if restored_task
+                                    else "could not be restored from its pre-archive snapshot and stays in place"
+                                )
                                 print(
-                                    f"Not archived: {_repo_relative_path(task_dir, repo_root)} is "
-                                    f"marked completed but stays in place because child "
+                                    f"Not archived: {_repo_relative_path(task_dir, repo_root)} "
+                                    f"{task_state_note} because child "
                                     f"'{child_dir_path.name}' could not be unlinked. "
                                     "Fix the child, then run archive again.",
                                     file=sys.stderr,
@@ -1622,7 +1732,7 @@ def cmd_archive(args: argparse.Namespace) -> int:
 
     # Clear any session that still points at this task before the path moves.
     from .active_task import clear_task_from_sessions
-    clear_task_from_sessions(str(task_dir), repo_root)
+    cleared_sessions = clear_task_from_sessions(str(task_dir), repo_root)
 
     # Archive
     result = archive_task_complete(task_dir, repo_root)
@@ -1658,6 +1768,23 @@ def cmd_archive(args: argparse.Namespace) -> int:
         run_task_hooks("after_archive", archived_json, repo_root)
         return 0
 
+    _restore_child_links(unlinked_children)
+    restored_task = _restore_task_json(task_json_path, original_task_data)
+    if restored_task:
+        print(
+            f"Not archived: restored {_repo_relative_path(task_json_path, repo_root)} "
+            "and any unlinked child parent references.",
+            file=sys.stderr,
+        )
+    if cleared_sessions > 0:
+        print(
+            colored(
+                f"Note: {cleared_sessions} session pointer(s) referencing '{dir_name}' were "
+                "cleared before the move failed. Re-run `task.py start` if you continue working on it.",
+                Colors.YELLOW,
+            ),
+            file=sys.stderr,
+        )
     return 1
 
 
@@ -1965,6 +2092,9 @@ def cmd_add_subtask(args: argparse.Namespace) -> int:
             break
         cursor_parent = ancestor_data.get("parent")
 
+    # Snapshot before mutating so a failed child write can roll parent back.
+    original_parent_data = copy.deepcopy(parent_data)
+
     # Add child to parent's children list
     parent_children = _ensure_children_list(parent_data)
     if child_dir_name not in parent_children:
@@ -1974,20 +2104,25 @@ def cmd_add_subtask(args: argparse.Namespace) -> int:
     # Set parent in child's task.json
     child_data["parent"] = parent_dir.name
 
-    # Write both. A link is two files; if the second write fails silently the
-    # two sides disagree with no error, so check each and name the side that
-    # did land so the user knows what to undo.
+    # Write both. A link is two files; if the second write fails, roll back
+    # the parent write and report clearly whether rollback succeeded.
     if not write_json(parent_json_path, parent_data):
         print(colored(f"Error: Failed to write parent task.json: {parent_json_path}", Colors.RED), file=sys.stderr)
         print("No link was written.", file=sys.stderr)
         return 1
     if not write_json(child_json_path, child_data):
         print(colored(f"Error: Failed to write child task.json: {child_json_path}", Colors.RED), file=sys.stderr)
-        print(
-            f"Link is half-written: {parent_json_path} now lists "
-            f"'{child_dir.name}' as a child, but the child does not record the parent.",
-            file=sys.stderr,
-        )
+        if _rollback_parent_json(parent_json_path, original_parent_data):
+            print(
+                f"Rolled back parent task.json ({parent_json_path}); no link was written.",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                f"Rollback of parent task.json failed. Link is half-written: {parent_json_path} now lists "
+                f"'{child_dir.name}' as a child, but the child does not record the parent. Repair manually.",
+                file=sys.stderr,
+            )
         return 1
 
     print(colored(f"Linked: {child_dir.name} -> {parent_dir.name}", Colors.GREEN), file=sys.stderr)
@@ -2064,6 +2199,9 @@ def cmd_remove_subtask(args: argparse.Namespace) -> int:
         )
         return 1
 
+    # Snapshot before mutating so a failed child write can roll parent back.
+    original_parent_data = copy.deepcopy(parent_data)
+
     # Remove child from parent's children list
     parent_children = _ensure_children_list(parent_data)
     child_dir_name = child_dir.name
@@ -2074,19 +2212,24 @@ def cmd_remove_subtask(args: argparse.Namespace) -> int:
     # Clear parent in child's task.json
     child_data["parent"] = None
 
-    # Write both — see cmd_add_subtask: an unchecked second write leaves the
-    # two sides disagreeing with no error.
+    # Write both — see cmd_add_subtask: roll back parent if child write fails.
     if not write_json(parent_json_path, parent_data):
         print(colored(f"Error: Failed to write parent task.json: {parent_json_path}", Colors.RED), file=sys.stderr)
         print("Nothing was unlinked.", file=sys.stderr)
         return 1
     if not write_json(child_json_path, child_data):
         print(colored(f"Error: Failed to write child task.json: {child_json_path}", Colors.RED), file=sys.stderr)
-        print(
-            f"Unlink is half-written: {parent_json_path} no longer lists "
-            f"'{child_dir.name}', but the child still records the parent.",
-            file=sys.stderr,
-        )
+        if _rollback_parent_json(parent_json_path, original_parent_data):
+            print(
+                f"Rolled back parent task.json ({parent_json_path}); nothing was unlinked.",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                f"Rollback of parent task.json failed. Unlink is half-written: {parent_json_path} no longer lists "
+                f"'{child_dir.name}', but the child still records the parent. Repair manually.",
+                file=sys.stderr,
+            )
         return 1
 
     print(colored(f"Unlinked: {child_dir.name} from {parent_dir.name}", Colors.GREEN), file=sys.stderr)

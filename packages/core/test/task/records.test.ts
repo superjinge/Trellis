@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   TASK_RECORD_FIELD_ORDER,
@@ -18,6 +18,7 @@ describe("loadTaskRecord / writeTaskRecord", () => {
     tmp = fs.mkdtempSync(path.join(os.tmpdir(), "trellis-core-task-"));
   });
   afterEach(() => {
+    vi.restoreAllMocks();
     fs.rmSync(tmp, { recursive: true, force: true });
   });
 
@@ -319,5 +320,45 @@ describe("loadTaskRecord / writeTaskRecord", () => {
       fs.readFileSync(path.join(plainDir, "task.json"), "utf-8"),
     ) as Record<string, unknown>;
     expect("start_commit" in rawPlain).toBe(false);
+  });
+
+  it("writes task.json atomically and cleans up the temp file on rename failure", () => {
+    const dir = path.join(tmp, "05-13-atomic");
+    const file = path.join(dir, "task.json");
+    const original = emptyTaskRecord({
+      id: "atomic",
+      name: "atomic",
+      title: "Original",
+    });
+    writeTaskRecord({ taskDir: dir, record: original });
+    const before = fs.readFileSync(file, "utf-8");
+
+    expect(
+      fs.readdirSync(dir).filter((name) => name.includes(".tmp")),
+    ).toEqual([]);
+
+    const realRenameSync = fs.renameSync.bind(fs);
+    vi.spyOn(fs, "renameSync").mockImplementation((source, destination) => {
+      if (String(destination) === file && String(source).includes(".task.json.")) {
+        throw new Error("simulated rename failure");
+      }
+      return realRenameSync(source, destination);
+    });
+
+    expect(() =>
+      writeTaskRecord({
+        taskDir: dir,
+        record: emptyTaskRecord({
+          id: "atomic",
+          name: "atomic",
+          title: "Updated",
+        }),
+      }),
+    ).toThrow(/simulated rename failure/);
+
+    expect(fs.readFileSync(file, "utf-8")).toBe(before);
+    expect(
+      fs.readdirSync(dir).filter((name) => name.includes(".tmp")),
+    ).toEqual([]);
   });
 });

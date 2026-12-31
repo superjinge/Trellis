@@ -12,7 +12,7 @@ import { cleanupEmptyDirs } from "../utils/managed-paths.js";
 import { toPosix } from "../utils/posix.js";
 import {
   isTemplateModified,
-  loadHashes,
+  loadHashesChecked,
   saveHashes,
 } from "../utils/template-hash.js";
 
@@ -309,7 +309,14 @@ export function executeShadowedLegacySkillDeletes(
   }
 
   if (removedPrefixes.length > 0) {
-    const currentHashes = loadHashes(cwd);
+    const loaded = loadHashesChecked(cwd);
+    if (
+      loaded.status === "corrupt" ||
+      loaded.status === "unsupported_version"
+    ) {
+      throw new Error(`Refusing to update ${loaded.path}: ${loaded.message}`);
+    }
+    const currentHashes = loaded.hashes;
     let pruned = false;
     const nextHashes: TemplateHashes = {};
     for (const [key, val] of Object.entries(currentHashes)) {
@@ -320,7 +327,7 @@ export function executeShadowedLegacySkillDeletes(
       nextHashes[key] = val;
     }
     if (pruned) {
-      saveHashes(cwd, nextHashes);
+      saveHashes(cwd, nextHashes, loaded.userDeleted);
     }
     for (const legacyRoot of touchedRoots) {
       cleanupEmptyDirs(cwd, legacyRoot);

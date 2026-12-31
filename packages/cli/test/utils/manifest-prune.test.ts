@@ -14,7 +14,11 @@ import {
   homedirBypassEnabled,
   homedirGuardMessage,
 } from "../../src/utils/cwd-guard.js";
-import { saveHashes, loadHashes } from "../../src/utils/template-hash.js";
+import {
+  saveHashes,
+  loadHashes,
+  loadHashesChecked,
+} from "../../src/utils/template-hash.js";
 
 describe("pruneOrphanManifestKeys", () => {
   let tmpDir: string;
@@ -181,6 +185,24 @@ describe("pruneOrphanManifestKeys", () => {
         expect(mtimeAfter).toBe(mtimeBefore);
         resolve();
       }, 10);
+    });
+  });
+
+  it("preserves userDeleted entries when persisting pruned keys", () => {
+    const hashes = {
+      ".trellis/workflow.md": "h1",
+      ".trellis/workflows/orphan.md": "h2",
+    };
+    saveHashes(tmpDir, hashes, ["deleted-template.md"]);
+
+    const { pruned } = pruneOrphanManifestKeys(tmpDir, [], hashes);
+    expect(pruned).toEqual([".trellis/workflows/orphan.md"]);
+
+    const loaded = loadHashesChecked(tmpDir);
+    expect(loaded).toEqual({
+      status: "ok",
+      hashes: { ".trellis/workflow.md": "h1" },
+      userDeleted: new Set(["deleted-template.md"]),
     });
   });
 });

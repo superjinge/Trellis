@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   ABLATION_SCHEMA_VERSION,
   ABLATION_STATE_ROOT_ENV,
+  ALLOWED_ABLATION_TRANSITIONS,
   AblationConflictError,
   deleteAblationTransaction,
   expectedFileFingerprint,
@@ -466,5 +467,67 @@ describe("ablation-store", () => {
       "user edit\n",
     );
     expect(fs.existsSync(path.join(projectDir, ".trellis"))).toBe(false);
+  });
+
+  it("rejects illegal ablation state transitions before writing state", () => {
+    const transaction = stage();
+    const stateBefore = fs.readFileSync(transaction.paths.stateFile, "utf-8");
+
+    expect(ALLOWED_ABLATION_TRANSITIONS.restoring.has("applied")).toBe(false);
+    expect(() => transitionAblationState(transaction, "preparing")).toThrow(
+      /Invalid ablation state transition: preparing -> preparing/,
+    );
+    expect(transaction.state.status).toBe("preparing");
+    expect(fs.readFileSync(transaction.paths.stateFile, "utf-8")).toBe(
+      stateBefore,
+    );
+
+    transitionAblationState(transaction, "applied");
+    expect(() => transitionAblationState(transaction, "preparing")).toThrow(
+      /Invalid ablation state transition: applied -> preparing/,
+    );
+
+    transitionAblationState(transaction, "conflict");
+    expect(() => transitionAblationState(transaction, "applied")).toThrow(
+      /Invalid ablation state transition: conflict -> applied/,
+    );
+
+    transitionAblationState(transaction, "restoring");
+    expect(() => transitionAblationState(transaction, "applied")).toThrow(
+      /Invalid ablation state transition: restoring -> applied/,
+    );
+  });
+
+  it("recovers a conflict transaction once the conflicted file is restored to pre-state", () => {
+    const transaction = stage();
+    const managedPath = path.join(projectDir, "managed.txt");
+    removeManagedState();
+    transitionAblationState(transaction, "applied");
+    fs.writeFileSync(managedPath, "user edit\n");
+
+    expect(() => restoreAblationTransaction(transaction)).toThrow(
+      AblationConflictError,
+    );
+    expect(transaction.state.status).toBe("conflict");
+
+    // Still conflicting while the file differs from both pre and expectedAblated.
+    expect(() => restoreAblationTransaction(transaction)).toThrow(
+      AblationConflictError,
+    );
+    expect(transaction.state.status).toBe("conflict");
+
+    // Manually restoring managed.txt to its exact pre-state lets restore finish.
+    fs.writeFileSync(managedPath, "managed\n");
+    if (process.platform !== "win32") {
+      const managedEntry = transaction.state.entries.find(
+        (entry) => entry.relativePath === "managed.txt",
+      );
+      if (managedEntry?.pre.kind === "file") {
+        fs.chmodSync(managedPath, managedEntry.pre.mode);
+      }
+    }
+    restoreAblationTransaction(transaction);
+    verifyRestoredState(transaction);
+    expect(transaction.state.status).toBe("restoring");
   });
 });

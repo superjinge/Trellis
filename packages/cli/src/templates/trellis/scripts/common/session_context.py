@@ -35,6 +35,7 @@ from .tasks import (
     children_progress,
     display_task_status,
     get_archived_task_names,
+    is_terminal_task_status,
 )
 from .paths import (
     DIR_SCRIPTS,
@@ -844,7 +845,9 @@ def get_context_text(
             return
         visited_tree.add(name)
         t = all_tasks[name]
-        progress = children_progress(t.children, all_statuses)
+        progress = children_progress(
+            t.children, all_statuses, archived_names=archived_names
+        )
         status_label = display_task_status(
             t, all_statuses, archived_names=archived_names
         )
@@ -874,8 +877,10 @@ def get_context_text(
     my_task_count = 0
 
     for t in all_tasks.values():
-        if t.assignee == developer and t.status != "done":
-            progress = children_progress(t.children, all_statuses)
+        if t.assignee == developer and not is_terminal_task_status(t.status):
+            progress = children_progress(
+                t.children, all_statuses, archived_names=archived_names
+            )
             status_label = display_task_status(
                 t, all_statuses, archived_names=archived_names
             )
@@ -954,13 +959,14 @@ def get_context_record_json(
     # My tasks (single pass — collect statuses and filter by assignee)
     all_tasks_list = list(iter_active_tasks(tasks_dir))
     all_statuses = {t.dir_name: t.status for t in all_tasks_list}
+    archived_names = get_archived_task_names(tasks_dir)
 
     my_tasks = []
     for t in all_tasks_list:
         if t.assignee == developer:
             done = sum(
                 1 for c in t.children
-                if all_statuses.get(c) in ("completed", "done")
+                if c in archived_names or is_terminal_task_status(all_statuses.get(c))
             )
             my_tasks.append({
                 "dir": t.dir_name,
@@ -1072,7 +1078,9 @@ def get_context_text_record(
 
     for t in all_tasks_list:
         if t.assignee == developer:
-            progress = children_progress(t.children, all_statuses)
+            progress = children_progress(
+                t.children, all_statuses, archived_names=archived_names
+            )
             status_label = display_task_status(
                 t, all_statuses, archived_names=archived_names
             )

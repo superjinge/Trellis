@@ -62,6 +62,8 @@ vi.mock("node:fs", async () => {
   };
 });
 
+const { createPreparedStoreScope, createSqlitePreparedStore } =
+  await import("../../src/mem/internal/sqlite-adapter.js");
 const { claudeListSessions, claudeExtractDialogue, claudeSearch } =
   await import("../../src/mem/adapters/claude.js");
 const { claudeProjectDirFromCwd } =
@@ -2021,6 +2023,89 @@ describe.skipIf(!SQLITE_PY)("opencode adapter", () => {
     );
     releaseOpencodeSessionStore();
     expect(opencodeExtractDialogue(ocSession("s1"))).toEqual([]);
+  });
+
+  it("isolates interleaved prepared SQLite stores across distinct DB paths and scopes", () => {
+    const dbA = nodePath.join(fakeHome, "alt-a.sqlite");
+    const dbB = nodePath.join(fakeHome, "alt-b.sqlite");
+    buildOpencodeDb({
+      sessions: [{ id: "sA", directory: "/p" }],
+      messages: [
+        { id: "mA", session_id: "sA", time_created: 1, role: "user" },
+      ],
+      parts: [
+        {
+          message_id: "mA",
+          time_created: 1,
+          data: { type: "text", text: "from db A" },
+        },
+      ],
+    });
+    nodeFs.copyFileSync(OPENCODE_DB, dbA);
+    buildOpencodeDb({
+      sessions: [{ id: "sB", directory: "/p" }],
+      messages: [
+        { id: "mB", session_id: "sB", time_created: 1, role: "user" },
+      ],
+      parts: [
+        {
+          message_id: "mB",
+          time_created: 1,
+          data: { type: "text", text: "from db B" },
+        },
+      ],
+    });
+    nodeFs.copyFileSync(OPENCODE_DB, dbB);
+    nodeFs.rmSync(OPENCODE_DB, { force: true });
+
+    // 1. Scoped isolation: two independent scopes never see or clear each other.
+    const scopeA = createPreparedStoreScope();
+    const scopeB = createPreparedStoreScope();
+    prepareOpencodeSessionStore(dbA, [], scopeA);
+    prepareOpencodeSessionStore(dbB, [], scopeB);
+    nodeFs.rmSync(dbA, { force: true });
+    nodeFs.rmSync(dbB, { force: true });
+
+    expect(
+      opencodeExtractDialogue(ocSession("sA", { filePath: dbA }), [], scopeA).map(
+        (t) => t.text,
+      ),
+    ).toEqual(["from db A"]);
+    expect(
+      opencodeExtractDialogue(ocSession("sB", { filePath: dbB }), [], scopeB).map(
+        (t) => t.text,
+      ),
+    ).toEqual(["from db B"]);
+    expect(
+      opencodeExtractDialogue(ocSession("sA", { filePath: dbA }), [], scopeB),
+    ).toEqual([]);
+
+    releaseOpencodeSessionStore(dbB, scopeB);
+    expect(
+      opencodeExtractDialogue(ocSession("sA", { filePath: dbA }), [], scopeA).map(
+        (t) => t.text,
+      ),
+    ).toEqual(["from db A"]);
+    releaseOpencodeSessionStore(dbA, scopeA);
+    expect(
+      opencodeExtractDialogue(ocSession("sA", { filePath: dbA }), [], scopeA),
+    ).toEqual([]);
+
+    // 2. Legacy unscoped fallback: LIFO refcounted map avoids cross-path clobber.
+    const store = createSqlitePreparedStore<string>();
+    store.prepare("/a.db", () => "A");
+    store.prepare("/b.db", () => "B");
+    expect(store.get("/a.db")).toBe("A");
+    expect(store.get("/b.db")).toBe("B");
+    store.release();
+    expect(store.get("/b.db")).toBeUndefined();
+    expect(store.get("/a.db")).toBe("A");
+    store.prepare("/a.db", () => "A2");
+    expect(store.get("/a.db")).toBe("A2");
+    store.release();
+    expect(store.get("/a.db")).toBe("A2");
+    store.release();
+    expect(store.get("/a.db")).toBeUndefined();
   });
 
   // ---------- degradation ----------

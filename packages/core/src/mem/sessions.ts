@@ -4,6 +4,10 @@
  * `searchMemSessions`, and `extractMemDialogue` entry points.
  */
 
+import {
+  createPreparedStoreScope,
+  type MemPreparedStoreScope,
+} from "./internal/sqlite-adapter.js";
 import { MEM_PLATFORMS } from "./platforms.js";
 import { buildBrainstormWindows } from "./phase.js";
 import { relevanceScore, searchInDialogue } from "./search.js";
@@ -77,40 +81,53 @@ export function listAll(
 function extractDialogue(
   s: MemSessionInfo,
   warnings: MemWarning[] = [],
+  scope?: MemPreparedStoreScope,
 ): DialogueTurn[] {
-  return MEM_PLATFORMS[s.platform].extract(s, warnings);
+  return MEM_PLATFORMS[s.platform].extract(s, warnings, scope);
 }
 
 function searchSession(
   s: MemSessionInfo,
   kw: string,
   warnings: MemWarning[] = [],
+  scope?: MemPreparedStoreScope,
 ): SearchHit {
-  return MEM_PLATFORMS[s.platform].search(s, kw, warnings);
+  return MEM_PLATFORMS[s.platform].search(s, kw, warnings, scope);
 }
 
 function collectTurnsAndEvents(
   s: MemSessionInfo,
   warnings: MemWarning[] = [],
+  scope?: MemPreparedStoreScope,
 ): { turns: DialogueTurn[]; events: TaskPyEvent[] } {
-  return MEM_PLATFORMS[s.platform].collect(s, warnings);
+  return MEM_PLATFORMS[s.platform].collect(s, warnings, scope);
 }
 
 function prepareSqliteStores(
   candidates: readonly MemSessionInfo[],
   warnings: MemWarning[],
+  scope: MemPreparedStoreScope,
 ): (() => void)[] {
-  const seen = new Set<MemSourceKind>();
+  const seen = new Set<string>();
   const releases: (() => void)[] = [];
-  for (const s of candidates) {
-    if (seen.has(s.platform)) continue;
-    seen.add(s.platform);
-    const platform = MEM_PLATFORMS[s.platform];
-    if (!platform.prepare || !platform.release) continue;
-    platform.prepare(s.filePath, warnings);
-    releases.push(platform.release);
+  try {
+    for (const s of candidates) {
+      const key = `${s.platform}\0${s.filePath}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const platform = MEM_PLATFORMS[s.platform];
+      if (!platform.prepare || !platform.release) continue;
+      const filePath = s.filePath;
+      const release = platform.release;
+      platform.prepare(filePath, warnings, scope);
+      releases.push(() => release(filePath, scope));
+    }
+    return releases;
+  } catch (err) {
+    for (const release of releases) release();
+    scope.clear();
+    throw err;
   }
-  return releases;
 }
 
 /** Build a parent → descendants index (transitively flattened) for OpenCode
@@ -145,11 +162,12 @@ function searchSessionWithChildren(
   kw: string,
   childIndex: Map<string, MemSessionInfo[]>,
   warnings: MemWarning[],
+  scope: MemPreparedStoreScope,
 ): SearchHit {
   const children = childIndex.get(s.id) ?? [];
-  if (children.length === 0) return searchSession(s, kw, warnings);
-  const merged: DialogueTurn[] = [...extractDialogue(s, warnings)];
-  for (const c of children) merged.push(...extractDialogue(c, warnings));
+  if (children.length === 0) return searchSession(s, kw, warnings, scope);
+  const merged: DialogueTurn[] = [...extractDialogue(s, warnings, scope)];
+  for (const c of children) merged.push(...extractDialogue(c, warnings, scope));
   return searchInDialogue(merged, kw);
 }
 
@@ -287,13 +305,14 @@ export function searchMemSessions(
     candidateIds.has(s.parent_id);
 
   const matches: MemSearchMatch[] = [];
-  const releases = prepareSqliteStores(candidates, warnings);
+  const scope = createPreparedStoreScope();
+  const releases = prepareSqliteStores(candidates, warnings, scope);
   try {
     for (const s of candidates) {
       if (isAbsorbedChild(s)) continue;
       const hit = includeChildren
-        ? searchSessionWithChildren(s, kw, childIndex, warnings)
-        : searchSession(s, kw, warnings);
+        ? searchSessionWithChildren(s, kw, childIndex, warnings, scope)
+        : searchSession(s, kw, warnings, scope);
       if (hit.count === 0) continue;
       matches.push({
         session: s,
@@ -304,6 +323,7 @@ export function searchMemSessions(
     }
   } finally {
     for (const release of releases) release();
+    scope.clear();
   }
   matches.sort((a, b) => {
     if (b.score !== a.score) return b.score - a.score;
@@ -355,4 +375,4 @@ export function extractMemDialogue(
 }
 
 // Re-exports needed by sibling orchestration modules.
-export { extractDialogue, buildChildIndex };
+export { extractDialogue, buildChildIndex, prepareSqliteStores };

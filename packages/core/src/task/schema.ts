@@ -71,6 +71,51 @@ export const TASK_RECORD_FIELD_ORDER = [
 
 export type TaskRecordField = (typeof TASK_RECORD_FIELD_ORDER)[number];
 
+/**
+ * Known lifecycle statuses produced and recognized across Trellis runtimes.
+ * `taskRecordSchema` intentionally still accepts arbitrary strings so legacy
+ * and custom `task.json` records remain readable.
+ */
+export const KNOWN_TASK_STATUSES = [
+  "planning",
+  "in_progress",
+  "review",
+  "completed",
+  "done",
+  "blocked",
+  "failed",
+] as const;
+
+export type KnownTaskStatus = (typeof KNOWN_TASK_STATUSES)[number];
+
+export const TERMINAL_TASK_STATUSES: ReadonlySet<string> = new Set([
+  "completed",
+  "done",
+]);
+
+function normalizeTaskStatus(status: string | null | undefined): string {
+  return typeof status === "string" ? status.trim().toLowerCase() : "";
+}
+
+/** True when `status` represents a finished task (`completed` or `done`). */
+export function isTerminalTaskStatus(
+  status: string | null | undefined,
+): boolean {
+  return TERMINAL_TASK_STATUSES.has(normalizeTaskStatus(status));
+}
+
+/**
+ * True when a task may be started (not archived and not in a terminal status).
+ */
+export function canStartTaskStatus(
+  status: string | null | undefined,
+  archived = false,
+): boolean {
+  if (archived) return false;
+  const normalized = normalizeTaskStatus(status);
+  return !TERMINAL_TASK_STATUSES.has(normalized) && normalized !== "archived";
+}
+
 const STRING_FIELDS: ReadonlySet<TaskRecordField> = new Set([
   "id",
   "name",

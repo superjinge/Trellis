@@ -58,8 +58,14 @@ from common.io import (
     read_json_checked,
     write_json,
 )
-from common.task_utils import active_task_conflict, resolve_task_dir, run_task_hooks
+from common.task_utils import (
+    active_task_conflict,
+    is_within_tasks_dir,
+    resolve_task_dir,
+    run_task_hooks,
+)
 from common.tasks import (
+    can_start_task_status,
     iter_active_tasks,
     children_progress,
     display_task_status,
@@ -243,6 +249,17 @@ def cmd_start(args: argparse.Namespace) -> int:
         print("Hint: Use task name (e.g., 'my-task') or full path (e.g., '.trellis/tasks/01-31-my-task')")
         return 1
 
+    if not is_within_tasks_dir(full_path, repo_root):
+        print(
+            colored(
+                f"Error: cannot start task '{task_input}': refusing to start an "
+                f"archived or non-active task ({full_path}).",
+                Colors.RED,
+            ),
+            file=sys.stderr,
+        )
+        return 1
+
     # Fail-closed workflow contract gate: refuse to start a task whose resolved
     # workflow file violates runtime parser contracts (W01-W06/W08).
     # 1. If task.json explicitly pins `workflow`, it MUST be a valid id whose
@@ -257,6 +274,20 @@ def cmd_start(args: argparse.Namespace) -> int:
     if task_json_precheck.is_file():
         precheck_data, _ = read_json_checked(task_json_precheck)
         if isinstance(precheck_data, dict):
+            raw_status = precheck_data.get("status")
+            if not can_start_task_status(
+                raw_status if isinstance(raw_status, str) else None,
+                archived=False,
+            ):
+                print(
+                    colored(
+                        f"Error: cannot start task '{task_input}' because its status is "
+                        f"'{raw_status}' (terminal).",
+                        Colors.RED,
+                    ),
+                    file=sys.stderr,
+                )
+                return 1
             raw_wf_field = precheck_data.get("workflow")
             if raw_wf_field is not None and raw_wf_field != "":
                 if not isinstance(raw_wf_field, str) or not WORKFLOW_ID_RE.match(raw_wf_field):
@@ -758,7 +789,9 @@ def cmd_list(args: argparse.Namespace) -> int:
             marker = f" {colored('<- current', Colors.GREEN)}"
 
         # Children progress
-        progress = children_progress(t.children, all_statuses)
+        progress = children_progress(
+            t.children, all_statuses, archived_names=archived_names
+        )
         status_label = _display_status(t, all_statuses, archived_names)
 
         # Package tag

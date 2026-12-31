@@ -62,7 +62,10 @@ from common.paths import (
     get_workspace_dir,
     resolve_roots,
 )
-from common.active_task import consume_archived_worktree_branch_hint
+from common.active_task import (
+    consume_archived_worktree_branch_hint,
+    peek_archived_worktree_branch_hint,
+)
 from common.developer import ensure_developer, ensure_workspace_scaffold
 from common.git import branch_exists_locally, run_git
 from common.io import write_text_atomic
@@ -310,14 +313,12 @@ def warn_if_parallel_worktree(
     )
 
 
-def create_new_journal_file(
-    dev_dir: Path, num: int, developer: str, today: str, max_lines: int = 2000,
-) -> Path | None:
-    """Create a new journal file. Returns None when the write fails."""
+def _render_new_journal_header(
+    num: int, developer: str, today: str, max_lines: int = 2000,
+) -> str:
+    """Render the header block for a rotated journal file."""
     prev_num = num - 1
-    new_file = dev_dir / f"{FILE_JOURNAL_PREFIX}{num}.md"
-
-    content = f"""# Journal - {developer} (Part {num})
+    return f"""# Journal - {developer} (Part {num})
 
 > Continuation from `{FILE_JOURNAL_PREFIX}{prev_num}.md` (archived at ~{max_lines} lines)
 > Started: {today}
@@ -325,6 +326,14 @@ def create_new_journal_file(
 ---
 
 """
+
+
+def create_new_journal_file(
+    dev_dir: Path, num: int, developer: str, today: str, max_lines: int = 2000,
+) -> Path | None:
+    """Create a new journal file. Returns None when the write fails."""
+    new_file = dev_dir / f"{FILE_JOURNAL_PREFIX}{num}.md"
+    content = _render_new_journal_header(num, developer, today, max_lines)
     if not write_text_atomic(new_file, content):
         return None
     return new_file
@@ -1231,6 +1240,20 @@ def _print_commit_checkpoint(session_num: int, journal_name: str) -> None:
     )
 
 
+def _will_auto_commit(
+    repo_root: Path,
+    auto_commit: bool,
+    is_shared_main_trellis: bool,
+) -> bool:
+    """Return True iff this invocation intends to auto-commit in git."""
+    if not auto_commit or is_shared_main_trellis:
+        return False
+    if not get_session_auto_commit(repo_root):
+        return False
+    rc, _, _ = run_git(["rev-parse", "--is-inside-work-tree"], cwd=repo_root)
+    return rc == 0
+
+
 def add_session(
     title: str,
     commit: str = "-",
@@ -1244,6 +1267,7 @@ def add_session(
     branch: str | None = None,
     commit_subjects: list[str] | None = None,
     idempotency_key: str | None = None,
+    consume_branch_hint: bool = False,
 ) -> int:
     """Add a new session, resuming an interrupted one instead of duplicating it."""
     roots = resolve_roots()
@@ -1320,26 +1344,36 @@ def add_session(
         print(f"Error: {classify_error}", file=sys.stderr)
         return 1
 
-    if state == STATE_COMMITTED and idempotency_key:
+    will_commit = _will_auto_commit(
+        repo_root, auto_commit, roots.is_shared_main_trellis
+    )
+    is_terminal_state = (state == STATE_COMMITTED) or (
+        state == STATE_INDEX_RECORDED and not will_commit
+    )
+    if is_terminal_state and idempotency_key:
+        state_desc = (
+            "recorded and committed"
+            if state == STATE_COMMITTED
+            else "recorded"
+        )
         print(
             f"[OK] Session {matched_num} with idempotency key "
-            f"'{idempotency_key}' is already recorded and committed in "
+            f"'{idempotency_key}' is already {state_desc} in "
             f"{matched_file.name if matched_file else 'the journal'}; "
             "nothing to do.",
             file=sys.stderr,
         )
         return 0
 
-    # A committed record is finished, so an identical later request is a
-    # legitimately new session. It must not reuse the committed marker: two
-    # entries carrying one marker make every later run ambiguous, and
-    # classify_record refuses to guess between them. Step to the next
-    # generation of this record instead. The marker stays a pure function of
-    # (payload, generation), so a retry of the new entry recomputes the same
-    # marker and still resumes; generation 0 omits the field entirely, leaving
-    # first-time markers byte-identical to what this scheme already writes.
+    # A finished record (committed, or index-recorded when this run will not
+    # auto-commit) must not be reused: an identical later request is a
+    # legitimately new session. Step to the next generation so retries of the
+    # pending entry still resume while auto-commit retries at STATE_INDEX_RECORDED
+    # resume the same session when will_commit is True.
     generation = 0
-    while state == STATE_COMMITTED:
+    while state == STATE_COMMITTED or (
+        state == STATE_INDEX_RECORDED and not will_commit
+    ):
         generation += 1
         marker = render_marker(
             compute_record_fingerprint({**payload, "generation": generation})
@@ -1350,6 +1384,11 @@ def add_session(
         if classify_error:
             print(f"Error: {classify_error}", file=sys.stderr)
             return 1
+
+    # Consume any archived linked-worktree branch hint only after all preflight
+    # validation checks pass, so a rejected invocation preserves the hint.
+    if consume_branch_hint:
+        consume_archived_worktree_branch_hint(repo_root)
 
     print("========================================", file=sys.stderr)
     print("ADD SESSION", file=sys.stderr)
@@ -1390,8 +1429,9 @@ def add_session(
         if current_lines + content_lines > max_lines:
             target_num = current_num + 1
             print(f"[!] Exceeds {max_lines} lines, creating {FILE_JOURNAL_PREFIX}{target_num}.md", file=sys.stderr)
-            target_file = create_new_journal_file(dev_dir, target_num, developer, today, max_lines)
-            if target_file is None:
+            target_file = dev_dir / f"{FILE_JOURNAL_PREFIX}{target_num}.md"
+            header = _render_new_journal_header(target_num, developer, today, max_lines)
+            if not write_text_atomic(target_file, header + session_content):
                 print(
                     f"Error: failed to create {FILE_JOURNAL_PREFIX}{target_num}.md; "
                     "nothing was recorded.",
@@ -1399,28 +1439,29 @@ def add_session(
                 )
                 return 1
             print(f"Created: {target_file}", file=sys.stderr)
+            print(f"[OK] Appended session to {target_file.name}", file=sys.stderr)
+        else:
+            if target_file is None:
+                print(
+                    "Error: no journal file to append to. Run init_developer.py first.",
+                    file=sys.stderr,
+                )
+                return 1
 
-        if target_file is None:
-            print(
-                "Error: no journal file to append to. Run init_developer.py first.",
-                file=sys.stderr,
-            )
-            return 1
+            try:
+                existing = target_file.read_text(encoding="utf-8") if target_file.is_file() else ""
+            except OSError as exc:
+                print(f"Error: cannot read {target_file}: {exc}", file=sys.stderr)
+                return 1
 
-        try:
-            existing = target_file.read_text(encoding="utf-8") if target_file.is_file() else ""
-        except OSError as exc:
-            print(f"Error: cannot read {target_file}: {exc}", file=sys.stderr)
-            return 1
-
-        if not write_text_atomic(target_file, existing + session_content):
-            print(
-                f"Error: failed to append the session to {target_file.name}; "
-                "the previous journal content is intact and nothing was recorded.",
-                file=sys.stderr,
-            )
-            return 1
-        print(f"[OK] Appended session to {target_file.name}", file=sys.stderr)
+            if not write_text_atomic(target_file, existing + session_content):
+                print(
+                    f"Error: failed to append the session to {target_file.name}; "
+                    "the previous journal content is intact and nothing was recorded.",
+                    file=sys.stderr,
+                )
+                return 1
+            print(f"[OK] Appended session to {target_file.name}", file=sys.stderr)
         state = STATE_JOURNAL_RECORDED
     else:
         if matched_file is None or matched_num is None:
@@ -1590,10 +1631,12 @@ def main() -> int:
         package = resolve_package(task_package, repo_root)
 
     branch = resolve_session_branch(code_root, args.branch, task_data)
+    used_branch_hint = False
     if not args.branch and task_data is None:
-        hinted_branch = _consume_archived_worktree_branch_hint(repo_root)
+        hinted_branch = peek_archived_worktree_branch_hint(repo_root)
         if hinted_branch and branch_ref_exists(code_root, hinted_branch):
             branch = hinted_branch
+            used_branch_hint = True
 
     return add_session(
         args.title, args.commit, args.summary,
@@ -1604,6 +1647,7 @@ def main() -> int:
         branch=branch,
         commit_subjects=args.commit_subject,
         idempotency_key=args.idempotency_key,
+        consume_branch_hint=used_branch_hint,
     )
 
 

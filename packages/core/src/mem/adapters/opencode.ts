@@ -39,6 +39,7 @@ import {
   requireOneOfColumns,
   requireRowColumns,
   withSqliteDb,
+  type MemPreparedStoreScope,
   type SqliteWarningCopy,
 } from "../internal/sqlite-adapter.js";
 import { type SqliteRow } from "../internal/sqlite-readonly.js";
@@ -262,12 +263,16 @@ function loadSessionStore(
 export function prepareOpencodeSessionStore(
   dbPath: string,
   warnings: MemWarning[] = [],
+  scope?: MemPreparedStoreScope,
 ): void {
-  preparedStore.prepare(dbPath, () => loadSessionStore(dbPath, warnings));
+  preparedStore.prepare(dbPath, () => loadSessionStore(dbPath, warnings), scope);
 }
 
-export function releaseOpencodeSessionStore(): void {
-  preparedStore.release();
+export function releaseOpencodeSessionStore(
+  dbPath?: string,
+  scope?: MemPreparedStoreScope,
+): void {
+  preparedStore.release(dbPath, scope);
 }
 
 /** Read one session's messages + parts, reusing the search-scoped store when
@@ -276,11 +281,12 @@ function readSessionMessages(
   dbPath: string,
   sessionId: string,
   warnings: MemWarning[],
+  scope?: MemPreparedStoreScope,
 ): {
   messages: OpencodeMessageRow[];
   partsByMsg: Map<string, OpencodePartRow[]>;
 } {
-  const prepared = preparedStore.get(dbPath);
+  const prepared = preparedStore.get(dbPath, scope);
   if (prepared) {
     return {
       messages: prepared.messagesBySession.get(sessionId) ?? [],
@@ -466,11 +472,13 @@ export function opencodeListSessions(
 export function opencodeExtractDialogue(
   s: MemSessionInfo,
   warnings: MemWarning[] = [],
+  scope?: MemPreparedStoreScope,
 ): DialogueTurn[] {
   const { messages, partsByMsg } = readSessionMessages(
     s.filePath,
     s.id,
     warnings,
+    scope,
   );
   const summaryIds = compactSummaryMessageIds(messages, partsByMsg);
   const turns: DialogueTurn[] = [];
@@ -485,6 +493,7 @@ export function opencodeSearch(
   s: MemSessionInfo,
   kw: string,
   warnings: MemWarning[] = [],
+  scope?: MemPreparedStoreScope,
 ): SearchHit {
-  return searchInDialogue(opencodeExtractDialogue(s, warnings), kw);
+  return searchInDialogue(opencodeExtractDialogue(s, warnings, scope), kw);
 }

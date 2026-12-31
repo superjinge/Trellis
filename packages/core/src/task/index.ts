@@ -6,10 +6,15 @@
 export type {
   TrellisTaskRecord,
   TaskRecordField,
+  KnownTaskStatus,
 } from "./schema.js";
 
 export {
   TASK_RECORD_FIELD_ORDER,
+  KNOWN_TASK_STATUSES,
+  TERMINAL_TASK_STATUSES,
+  isTerminalTaskStatus,
+  canStartTaskStatus,
   emptyTaskRecord,
   taskRecordSchema,
 } from "./schema.js";

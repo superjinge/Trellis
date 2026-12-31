@@ -17,8 +17,10 @@ No researched platform exports a session id into its shell tool's child process,
 - **Four required acceptance rules** (`_matching_ticket_context_key`):
   1. Fresh within `SHELL_TICKET_TTL_SECONDS` (30 s; stale tickets rejected and swept on next write).
   2. Ticket `cwd` resolves inside `repo_root`.
-  3. Running `task.py` subcommand matches a ticketed subcommand.
-  4. **Exactly one** distinct fresh context key across both ticket dirs. ≥2 matching keys reject **all** candidates (degrade rather than guess).
+  3. Running `task.py` subcommand matches a ticketed subcommand (`start` skips option flags such as `--switch` / `--allow-empty-context` and honors `--` to extract `task_ref`).
+  4. **Exactly one** distinct fresh context key across both ticket dirs. ≥2 matching keys reject **all** candidates without consuming (degrade rather than guess).
+- **Atomic write & consume-on-match**: tickets write via same-dir temp + `os.replace`. When 1 distinct key matches, `_lookup_shell_ticket_context_key` atomically claims the ticket via `os.replace` to `.claimed-<pid>-*`, pops only the matched `subcommands[idx]` (writing remaining chained subcommands back atomically, or unlinking when empty), and caches the claimed key per `(pid, argv, trellis_root, code_root)` inside one process so repeated `resolve_context_key()` calls stay consistent.
+- **Stale session GC**: `_prune_stale_sessions` runs in `set_active_task` and `_resolve_single_session_fallback` (bounded scan), pruning sessions older than `SESSION_STALE_TTL_SECONDS` (7d) or corrupt/missing-task sessions older than `SESSION_MISSING_TASK_GC_SECONDS` (24h).
 - **Precedence**: checked **last** in `resolve_context_key`, after env tables, ungated by platform name.
 - Edge cases: `TRELLIS_HOOKS=0` / `TRELLIS_DISABLE_HOOKS=1` no-ops; malformed/non-dict JSON, missing command, `shlex.split` error, or missing session/conversation/transcript id writes no ticket.
 
@@ -67,11 +69,11 @@ Two-layer model preserving unknown `task.json` fields:
 | `load_task` | `(task_dir: Path) -> TaskInfo \| None` | Load one task; `None` if absent/invalid (warns on stderr when `task.json` exists but fails) |
 | `iter_active_tasks` | `(tasks_dir: Path) -> Iterator[TaskInfo]` | Non-archived tasks, **sorted by dir name** (`sorted(tasks_dir.iterdir())` — frozen contract) |
 | `get_all_statuses` | `(tasks_dir: Path) -> dict[str, str]` | `{dir_name: status}` map |
-| `children_progress` | `(children, all_statuses) -> str` | `" [2/3 done]"` or `""` |
+| `children_progress` | `(children, all_statuses, archived_names=None)` | `" [2/3 done]"` or `""` |
 
 ### Parent-Child `children` Invariant
 
 `task.json.children` is the **historical** list of subtasks — `cmd_archive` MUST NOT prune archived children from the parent's `children`.
-- `children_progress` counts any child absent from `all_statuses` as completed (archived tasks receive `status=completed` before move).
+- `children_progress` counts a child as done **only** when `c in archived_names` (when provided) or `is_terminal_task_status(all_statuses.get(c))` (`completed`/`done`, trimmed case-insensitive); missing/typoed refs count **incomplete** (matching Swift `TaskHierarchy.childrenProgress` and `contracts/golden/task-lifecycle-v1.json`). Callers must pass `archived_names`.
 - Traversal renderers (e.g. `task.py:_print_task`) guard with `if child_name in all_tasks` to skip archived entries cleanly.
 - If you need active children only, derive `[c for c in t.children if c in all_statuses]` — never mutate the field.

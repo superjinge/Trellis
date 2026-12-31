@@ -13,7 +13,7 @@ import type {
 import {
   computeHash,
   isTemplateModified,
-  loadHashes,
+  loadHashesChecked,
   removeHash,
   renameHash,
   saveHashes,
@@ -670,13 +670,22 @@ export async function executeMigrations(
       ) {
         removeDirectoryRecursive(oldPath);
 
-        const hashes = loadHashes(cwd);
+        const loaded = loadHashesChecked(cwd);
+        if (
+          loaded.status === "corrupt" ||
+          loaded.status === "unsupported_version"
+        ) {
+          throw new Error(
+            `Refusing to update ${loaded.path}: ${loaded.message}`,
+          );
+        }
+        const hashes = loaded.hashes;
         const updatedHashes: TemplateHashes = {};
         for (const [hashPath, hashValue] of Object.entries(hashes)) {
           if (hashPath.startsWith(oldPrefix)) continue; // source retired
           updatedHashes[hashPath] = hashValue;
         }
-        saveHashes(cwd, updatedHashes);
+        saveHashes(cwd, updatedHashes, loaded.userDeleted);
 
         result.deleted++;
         continue;
@@ -695,7 +704,15 @@ export async function executeMigrations(
       fs.renameSync(oldPath, newPath);
 
       // Batch update hash tracking for all files in the directory
-      const hashes = loadHashes(cwd);
+      const loaded = loadHashesChecked(cwd);
+      if (
+        loaded.status === "corrupt" ||
+        loaded.status === "unsupported_version"
+      ) {
+        throw new Error(`Refusing to update ${loaded.path}: ${loaded.message}`);
+      }
+      const hashes = loaded.hashes;
+      const nextUserDeleted = new Set<string>(loaded.userDeleted);
 
       const updatedHashes: TemplateHashes = {};
       for (const [hashPath, hashValue] of Object.entries(hashes)) {
@@ -703,6 +720,7 @@ export async function executeMigrations(
           // Rename path: old prefix -> new prefix
           const newHashPath = newPrefix + hashPath.slice(oldPrefix.length);
           updatedHashes[newHashPath] = hashValue;
+          nextUserDeleted.delete(toPosix(newHashPath));
         } else if (hashPath.startsWith(newPrefix)) {
           // Skip old hashes from deleted target directory
           // (they will be replaced by renamed source files)
@@ -712,7 +730,7 @@ export async function executeMigrations(
           updatedHashes[hashPath] = hashValue;
         }
       }
-      saveHashes(cwd, updatedHashes);
+      saveHashes(cwd, updatedHashes, nextUserDeleted);
 
       result.renamed++;
     } else if (item.type === "delete") {

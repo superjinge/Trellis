@@ -1,8 +1,12 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  KNOWN_TASK_STATUSES,
   TASK_RECORD_FIELD_ORDER,
+  TERMINAL_TASK_STATUSES,
+  canStartTaskStatus,
   emptyTaskRecord,
+  isTerminalTaskStatus,
   taskRecordSchema,
 } from "../../src/task/index.js";
 
@@ -195,5 +199,55 @@ describe("taskRecordSchema", () => {
         taskRecordSchema.parse({ ...base, start_commit: invalid }),
       ).toThrow(/task\.start_commit must be a 7-40 character hex SHA/);
     }
+  });
+
+  it("keeps accepting custom and legacy status strings", () => {
+    const parsed = taskRecordSchema.parse({
+      ...emptyTaskRecord({ id: "legacy", name: "legacy", title: "Legacy" }),
+      status: "custom_legacy_state",
+    });
+    expect(parsed.status).toBe("custom_legacy_state");
+  });
+});
+
+describe("task status helpers", () => {
+  it("exports canonical known and terminal status sets", () => {
+    expect(KNOWN_TASK_STATUSES).toEqual([
+      "planning",
+      "in_progress",
+      "review",
+      "completed",
+      "done",
+      "blocked",
+      "failed",
+    ]);
+    expect([...TERMINAL_TASK_STATUSES].sort()).toEqual(["completed", "done"]);
+  });
+
+  it("classifies terminal task statuses with trim + case normalization", () => {
+    expect(isTerminalTaskStatus("completed")).toBe(true);
+    expect(isTerminalTaskStatus("done")).toBe(true);
+    expect(isTerminalTaskStatus("  DONE \n")).toBe(true);
+    expect(isTerminalTaskStatus("Completed")).toBe(true);
+    expect(isTerminalTaskStatus("planning")).toBe(false);
+    expect(isTerminalTaskStatus("in_progress")).toBe(false);
+    expect(isTerminalTaskStatus("archived")).toBe(false);
+    expect(isTerminalTaskStatus(null)).toBe(false);
+    expect(isTerminalTaskStatus(undefined)).toBe(false);
+  });
+
+  it("checks whether a task status can be started", () => {
+    expect(canStartTaskStatus("planning")).toBe(true);
+    expect(canStartTaskStatus("in_progress")).toBe(true);
+    expect(canStartTaskStatus("review")).toBe(true);
+    expect(canStartTaskStatus("blocked")).toBe(true);
+    expect(canStartTaskStatus("failed")).toBe(true);
+    expect(canStartTaskStatus("custom_status")).toBe(true);
+    expect(canStartTaskStatus(null)).toBe(true);
+    expect(canStartTaskStatus("completed")).toBe(false);
+    expect(canStartTaskStatus("  Done ")).toBe(false);
+    expect(canStartTaskStatus("archived")).toBe(false);
+    expect(canStartTaskStatus("  ARCHIVED ")).toBe(false);
+    expect(canStartTaskStatus("planning", true)).toBe(false);
   });
 });

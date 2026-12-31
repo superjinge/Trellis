@@ -4,12 +4,14 @@
  * top hits.
  */
 
+import { createPreparedStoreScope } from "./internal/sqlite-adapter.js";
 import {
   buildChildIndex,
   extractDialogue,
   findSessionById,
   listAll,
   MemSessionNotFoundError,
+  prepareSqliteStores,
   resolveFilter,
   WIDE_LIMIT,
 } from "./sessions.js";
@@ -125,16 +127,30 @@ export function readMemContext(
   const around = options.around ?? 1;
   const maxChars = options.maxChars ?? 6000;
 
-  let turns: DialogueTurn[] = extractDialogue(s, warnings);
+  let turns: DialogueTurn[];
   let mergedChildren = 0;
   if (options.includeChildren === true) {
     const all = listAll({ ...f, cwd: undefined, limit: WIDE_LIMIT }, warnings);
     const childIndex = buildChildIndex(all);
     const kids = childIndex.get(s.id) ?? [];
     mergedChildren = kids.length;
-    for (const c of kids) {
-      turns = [...turns, ...extractDialogue(c, warnings)];
+    if (kids.length > 0) {
+      const scope = createPreparedStoreScope();
+      const releases = prepareSqliteStores([s, ...kids], warnings, scope);
+      try {
+        turns = [...extractDialogue(s, warnings, scope)];
+        for (const c of kids) {
+          turns.push(...extractDialogue(c, warnings, scope));
+        }
+      } finally {
+        for (const release of releases) release();
+        scope.clear();
+      }
+    } else {
+      turns = extractDialogue(s, warnings);
     }
+  } else {
+    turns = extractDialogue(s, warnings);
   }
 
   const selected = selectContextTurns(turns, grep, nTurns, around, maxChars);

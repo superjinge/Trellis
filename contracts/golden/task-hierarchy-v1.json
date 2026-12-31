@@ -55,8 +55,7 @@
       "expectedDisplayStatus": "planning",
       "expectedEffectivePhase": "plan",
       "expectedCompleted": 0,
-      "expectedTotal": 1,
-      "pythonOnlySkipProgress": true
+      "expectedTotal": 1
     }
   ],
   "umbrellaWarningSuppression": {

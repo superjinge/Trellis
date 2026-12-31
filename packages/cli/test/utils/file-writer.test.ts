@@ -9,6 +9,8 @@ import {
   ensureDir,
   startRecordingWrites,
   stopRecordingWrites,
+  withWriteMode,
+  withWriteScope,
 } from "../../src/utils/file-writer.js";
 
 // =============================================================================
@@ -205,5 +207,72 @@ describe("write recording", () => {
     await writeFile(appendPath, "new");
 
     expect([...recorded].sort()).toEqual(["new.txt", "overwrite.txt"]);
+  });
+
+  it("nests startRecordingWrites/stopRecordingWrites without clobbering outer frames", async () => {
+    const outer = startRecordingWrites(tmpDir);
+    await writeFile(path.join(tmpDir, "outer-before.txt"), "1");
+
+    const inner = startRecordingWrites(tmpDir);
+    await writeFile(path.join(tmpDir, "inner.txt"), "2");
+    stopRecordingWrites();
+
+    await writeFile(path.join(tmpDir, "outer-after.txt"), "3");
+    stopRecordingWrites();
+    // Stopping an empty stack is a safe no-op.
+    stopRecordingWrites();
+
+    await writeFile(path.join(tmpDir, "unrecorded.txt"), "4");
+
+    expect([...outer].sort()).toEqual([
+      "outer-after.txt",
+      "outer-before.txt",
+    ]);
+    expect([...inner]).toEqual(["inner.txt"]);
+  });
+
+  it("withWriteMode and withWriteScope restore mode and recorder on success and throw", async () => {
+    setWriteMode("skip");
+    const target = path.join(tmpDir, "mode.txt");
+    fs.writeFileSync(target, "original");
+
+    const res = await withWriteMode("force", async () => {
+      expect(getWriteMode()).toBe("force");
+      return writeFile(target, "updated");
+    });
+    expect(res).toBe(true);
+    expect(getWriteMode()).toBe("skip");
+    expect(fs.readFileSync(target, "utf-8")).toBe("updated");
+
+    await expect(
+      withWriteMode("append", async () => {
+        expect(getWriteMode()).toBe("append");
+        throw new Error("boom mode");
+      }),
+    ).rejects.toThrow("boom mode");
+    expect(getWriteMode()).toBe("skip");
+
+    const outer = startRecordingWrites(tmpDir);
+    const scoped = await withWriteScope(
+      { mode: "force", recordRoot: tmpDir },
+      async () => {
+        await writeFile(path.join(tmpDir, "scoped.txt"), "s");
+        return 42;
+      },
+    );
+    expect(scoped.result).toBe(42);
+    expect([...(scoped.recorded ?? [])]).toEqual(["scoped.txt"]);
+    expect(getWriteMode()).toBe("skip");
+
+    await expect(
+      withWriteScope({ mode: "force", recordRoot: tmpDir }, async () => {
+        await writeFile(path.join(tmpDir, "scoped-throw.txt"), "t");
+        throw new Error("boom scope");
+      }),
+    ).rejects.toThrow("boom scope");
+    expect(getWriteMode()).toBe("skip");
+
+    await writeFile(path.join(tmpDir, "after-scope.txt"), "a");
+    expect([...outer]).toEqual(["after-scope.txt"]);
   });
 });

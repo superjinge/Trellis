@@ -30,7 +30,7 @@ Full ablation subtracts: (1) manifest-owned platform files, (2) Trellis fields/b
 
 Default path: `~/.trellis/ablations/v1/<sha256-canonical-project-root>/{state.json,backup/}` (`TRELLIS_ABLATION_STATE_ROOT` override allowed only outside the project). Outer dir uses `0700`; backups preserve original modes for restoration.
 
-Strict v1 state fields: `status` (`preparing | applied | restoring | conflict`), canonical project root + full SHA-256 identity, CLI version, capability ID `trellis.full`, configured platforms, pruned manifest, and per-path relative path / pre-fingerprint / expected ablated fingerprint / `backupPath`. Fingerprints distinguish absent, file, directory, and symlink (hashes, sizes, link targets, relevant modes).
+Strict v1 state fields: `status` (`preparing | applied | restoring | conflict`), canonical project root + full SHA-256 identity, CLI version, capability ID `trellis.full`, configured platforms, pruned manifest, and per-path relative path / pre-fingerprint / expected ablated fingerprint / `backupPath`. Fingerprints distinguish absent, file, directory, and symlink (hashes, sizes, link targets, relevant modes). `ALLOWED_ABLATION_TRANSITIONS` is enforced inside `transitionAblationState`: `preparing -> applied|restoring|conflict`, `applied -> restoring|conflict`, `restoring -> conflict`, `conflict -> restoring|conflict` (resumable `restoreAblationTransaction` skips re-entering `restoring` when already `restoring`).
 
 Validation contract (`stageAblationTransaction`, `loadAblationTransaction`, `parseAblationState`):
 - Validate `TRELLIS_ABLATION_STATE_ROOT` — **including its nearest existing symlink ancestor** — resolves outside the canonical project on **both** stage and load, before creating/reading any recovery object.
@@ -67,7 +67,7 @@ Before joining any manifest/state path: POSIX relative only; reject absolute, em
 1. Strictly load state for canonical current project.
 2. Compare **all** affected paths before the first write.
 3. Any mismatch reports `conflict` with zero restored paths (keep `preparing`/`restoring` if it supplies endpoint relaxation; else persist `conflict`).
-4. `preparing`/`restoring` accepts paths matching either exact pre-state or expected ablated state (crash recovery without accepting arbitrary edits).
+4. `preparing`/`restoring`/`conflict` accepts paths matching either exact pre-state or expected ablated state (crash and manual-revert recovery without accepting arbitrary edits).
 5. Mark `restoring`. For regular files: stage bytes+mode in same-dir temp file, re-fingerprint target immediately before rename, atomic rename (target change → conflict).
 6. Deleted regular files restore via exclusive hard link; deleted symlinks via exclusive creation; directories prepared beside destination and renamed into place. Restore modes and verify all pre-fingerprints; on failure clean temp files and retain `restoring`.
 7. Delete external transaction only after complete verification.

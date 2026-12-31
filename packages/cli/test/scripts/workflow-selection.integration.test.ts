@@ -567,24 +567,25 @@ describe("multi-workflow selection & hook integration", () => {
     );
     expect(createRes.status).toBe(0);
 
-    // Emit pre-shell ticket for chained get_context.py invocations (no TRELLIS_CONTEXT_ID in child!)
-    const hookRes = runPy(
-      tmpDir,
-      ".cursor/hooks/inject-shell-session-context.py",
-      [],
-      {
-        clearContextId: true,
-        input: JSON.stringify({
-          cwd: tmpDir,
-          conversation_id: "conv-ticket-a",
-          command:
-            "python3 ./.trellis/scripts/get_context.py && python3 ./.trellis/scripts/get_context.py --mode continuation",
-        }),
-      },
-    );
-    expect(hookRes.status).toBe(0);
+    const emitTicket = (conversationId: string, command: string) => {
+      const hookRes = runPy(
+        tmpDir,
+        ".cursor/hooks/inject-shell-session-context.py",
+        [],
+        {
+          clearContextId: true,
+          input: JSON.stringify({
+            cwd: tmpDir,
+            conversation_id: conversationId,
+            command,
+          }),
+        },
+      );
+      expect(hookRes.status).toBe(0);
+    };
 
-    // Default mode resolves active task + pinned workflow without TRELLIS_CONTEXT_ID
+    // Each shell invocation receives its own pre-shell ticket and consumes it on match.
+    emitTicket("conv-ticket-a", "python3 ./.trellis/scripts/get_context.py");
     const defaultRes = runPy(tmpDir, ".trellis/scripts/get_context.py", [], {
       clearContextId: true,
     });
@@ -594,7 +595,11 @@ describe("multi-workflow selection & hook integration", () => {
       "Workflow: .trellis/workflows/pinned-flow.md",
     );
 
-    // --mode phase resolves pinned workflow via ticket
+    // --mode phase resolves pinned workflow via its own consumed ticket
+    emitTicket(
+      "conv-ticket-a",
+      "python3 ./.trellis/scripts/get_context.py --mode phase",
+    );
     const phaseRes = runPy(
       tmpDir,
       ".trellis/scripts/get_context.py",
@@ -604,7 +609,11 @@ describe("multi-workflow selection & hook integration", () => {
     expect(phaseRes.status).toBe(0);
     expect(phaseRes.stdout).toContain("2.2a Expert code review (PINNED_TICKET)");
 
-    // --mode continuation resolves pinned workflow via ticket
+    // --mode continuation resolves pinned workflow via its own consumed ticket
+    emitTicket(
+      "conv-ticket-a",
+      "python3 ./.trellis/scripts/get_context.py --mode continuation",
+    );
     const contRes = runPy(
       tmpDir,
       ".trellis/scripts/get_context.py",
@@ -614,21 +623,15 @@ describe("multi-workflow selection & hook integration", () => {
     expect(contRes.status).toBe(0);
     expect(contRes.stdout).toContain("CONT_RULE_PINNED_TICKET");
 
-    // Second concurrent window writes a competing ticket -> safely degrades (no cross-window leak)
-    const competingHook = runPy(
-      tmpDir,
-      ".cursor/hooks/inject-shell-session-context.py",
-      [],
-      {
-        clearContextId: true,
-        input: JSON.stringify({
-          cwd: tmpDir,
-          conversation_id: "conv-ticket-b",
-          command: "python3 ./.trellis/scripts/get_context.py --mode continuation",
-        }),
-      },
+    // Two concurrent windows with simultaneous matching tickets safely degrade (no cross-window leak)
+    emitTicket(
+      "conv-ticket-a",
+      "python3 ./.trellis/scripts/get_context.py --mode continuation",
     );
-    expect(competingHook.status).toBe(0);
+    emitTicket(
+      "conv-ticket-b",
+      "python3 ./.trellis/scripts/get_context.py --mode continuation",
+    );
 
     const degradedRes = runPy(
       tmpDir,

@@ -726,10 +726,38 @@ export class TrellisContext {
     return { taskPath: null, source: "none", stale: false }
   }
 
+  _normalizeRoot(dirPath) {
+    if (!dirPath) return ""
+    const expanded = expandUserPath(String(dirPath).trim())
+    const resolved = isAbsolute(expanded) ? expanded : resolve(this.trellisRoot, expanded)
+    try {
+      return realpathSync(resolved)
+    } catch {
+      return resolve(resolved)
+    }
+  }
+
+  _taskWorktreeMatchesCodeRoot(taskRef, callerCodeRoot) {
+    const taskDir = this.resolveTaskDir(taskRef)
+    if (!taskDir || !existsSync(taskDir)) return false
+    const taskJsonPath = join(taskDir, "task.json")
+    if (!existsSync(taskJsonPath)) return false
+    let taskData
+    try {
+      taskData = JSON.parse(readFileSync(taskJsonPath, "utf-8"))
+    } catch {
+      return false
+    }
+    const wtRaw = stringValue(taskData?.worktree_path)
+    if (!wtRaw) return false
+    return this._normalizeRoot(wtRaw) === callerCodeRoot
+  }
+
   /**
    * Mirror of Python `_resolve_single_session_fallback`. Returns the task
    * pointed at by the sole session runtime file when exactly one exists,
-   * else null.
+   * else null. Guards against cross-worktree task hijack when `code_root`
+   * differs unless the task explicitly binds `worktree_path` to `this.codeRoot`.
    */
   _resolveSingleSessionFallback() {
     const sessionsDir = join(this.directory, ".trellis", ".runtime", "sessions")
@@ -754,6 +782,17 @@ export class TrellisContext {
     }
     const taskRef = this.normalizeTaskRef(context?.current_task || "")
     if (!taskRef) return null
+
+    const callerCodeRoot = this._normalizeRoot(this.codeRoot || this.trellisRoot)
+    const savedCodeRoot = this._normalizeRoot(
+      stringValue(context?.code_root) || this.trellisRoot
+    )
+    if (
+      savedCodeRoot !== callerCodeRoot &&
+      !this._taskWorktreeMatchesCodeRoot(taskRef, callerCodeRoot)
+    ) {
+      return null
+    }
 
     const taskDir = this.resolveTaskDir(taskRef)
     const fallbackKey = files[0].replace(/\.json$/, "")

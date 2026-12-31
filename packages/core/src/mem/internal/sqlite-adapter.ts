@@ -160,22 +160,95 @@ export function withSqliteDb<T>(
   }
 }
 
-/** One-slot search-scoped store. Extract reuses it when the path matches. */
+/**
+ * Per-operation cache mapping a store instance token to `{ dbPath -> store }`.
+ * Passing a scope isolates concurrent and interleaved searches completely.
+ */
+export type MemPreparedStoreScope = Map<object, Map<string, unknown>>;
+
+/** Allocate an isolated prepared-store scope for one search/context operation. */
+export function createPreparedStoreScope(): MemPreparedStoreScope {
+  return new Map();
+}
+
+/**
+ * Re-entrant prepared store for SQLite mem adapters.
+ *
+ * When a `scope` is supplied, entries live exclusively inside that scope keyed
+ * by this store's private token object. When omitted (legacy direct calls),
+ * entries are tracked by `dbPath` with a refcount plus LIFO release stack so
+ * concurrent calls on distinct database paths never clobber one another.
+ */
 export function createSqlitePreparedStore<T>(): {
-  prepare: (dbPath: string, load: () => T) => void;
-  release: () => void;
-  get: (dbPath: string) => T | undefined;
+  prepare: (
+    dbPath: string,
+    load: () => T,
+    scope?: MemPreparedStoreScope,
+  ) => void;
+  release: (dbPath?: string, scope?: MemPreparedStoreScope) => void;
+  get: (dbPath: string, scope?: MemPreparedStoreScope) => T | undefined;
 } {
-  let slot: { dbPath: string; store: T } | null = null;
+  const token = {};
+  const legacyStores = new Map<string, { store: T; refs: number }>();
+  const legacyStack: string[] = [];
+
   return {
-    prepare(dbPath, load) {
-      slot = { dbPath, store: load() };
+    prepare(dbPath, load, scope) {
+      const store = load();
+      if (scope) {
+        let bucket = scope.get(token);
+        if (!bucket) {
+          bucket = new Map<string, unknown>();
+          scope.set(token, bucket);
+        }
+        bucket.set(dbPath, store);
+        return;
+      }
+      const existing = legacyStores.get(dbPath);
+      if (existing) {
+        existing.store = store;
+        existing.refs += 1;
+      } else {
+        legacyStores.set(dbPath, { store, refs: 1 });
+      }
+      legacyStack.push(dbPath);
     },
-    release() {
-      slot = null;
+    release(dbPath, scope) {
+      if (scope) {
+        if (dbPath === undefined) {
+          scope.delete(token);
+          return;
+        }
+        const bucket = scope.get(token);
+        if (!bucket) return;
+        bucket.delete(dbPath);
+        if (bucket.size === 0) {
+          scope.delete(token);
+        }
+        return;
+      }
+      let targetPath = dbPath;
+      if (targetPath === undefined) {
+        targetPath = legacyStack.pop();
+        if (targetPath === undefined) return;
+      } else {
+        const idx = legacyStack.lastIndexOf(targetPath);
+        if (idx !== -1) {
+          legacyStack.splice(idx, 1);
+        }
+      }
+      const entry = legacyStores.get(targetPath);
+      if (!entry) return;
+      entry.refs -= 1;
+      if (entry.refs <= 0) {
+        legacyStores.delete(targetPath);
+      }
     },
-    get(dbPath) {
-      return slot?.dbPath === dbPath ? slot.store : undefined;
+    get(dbPath, scope) {
+      if (scope) {
+        return scope.get(token)?.get(dbPath) as T | undefined;
+      }
+      return legacyStores.get(dbPath)?.store;
     },
   };
 }

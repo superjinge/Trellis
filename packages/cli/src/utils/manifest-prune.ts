@@ -37,7 +37,7 @@ import path from "node:path";
 import { collectPlatformTemplates } from "../configurators/index.js";
 import { FILE_NAMES } from "../constants/paths.js";
 import { getAllMigrations } from "../migrations/index.js";
-import { saveHashes } from "./template-hash.js";
+import { loadHashesChecked, saveHashes } from "./template-hash.js";
 import { toPosix } from "./posix.js";
 import { TRELLIS_BLOCK_END, TRELLIS_BLOCK_START } from "./managed-paths.js";
 import type { AITool } from "../types/ai-tools.js";
@@ -163,7 +163,14 @@ export function pruneOrphanManifestKeys(
   }
 
   if (persist && pruned.length > 0) {
-    saveHashes(cwd, kept);
+    const loaded = loadHashesChecked(cwd);
+    if (
+      loaded.status === "corrupt" ||
+      loaded.status === "unsupported_version"
+    ) {
+      throw new Error(`Refusing to update ${loaded.path}: ${loaded.message}`);
+    }
+    saveHashes(cwd, kept, loaded.userDeleted);
   }
 
   return { pruned, hashes: kept };

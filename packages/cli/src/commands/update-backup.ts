@@ -13,7 +13,7 @@ import { DIR_NAMES } from "../constants/paths.js";
 export const DEFAULT_MAX_UPDATE_BACKUPS = 3;
 
 export const BACKUP_DIR_NAME_PATTERN =
-  /^\.backup-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}$/;
+  /^\.backup-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}(?:-\d{3}(?:-\d+)?)?$/;
 
 /**
  * Load `update.max_backups` from `.trellis/config.yaml`.

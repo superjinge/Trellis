@@ -33,6 +33,7 @@ import {
   requireColumns,
   requireRowColumns,
   withSqliteDb,
+  type MemPreparedStoreScope,
   type SqliteWarningCopy,
 } from "../internal/sqlite-adapter.js";
 import { type SqliteRow } from "../internal/sqlite-readonly.js";
@@ -225,13 +226,17 @@ function loadSessionStore(
 
 export function prepareZcodeSessionStore(
   dbPath: string,
-  warnings: MemWarning[],
+  warnings: MemWarning[] = [],
+  scope?: MemPreparedStoreScope,
 ): void {
-  preparedStore.prepare(dbPath, () => loadSessionStore(dbPath, warnings));
+  preparedStore.prepare(dbPath, () => loadSessionStore(dbPath, warnings), scope);
 }
 
-export function releaseZcodeSessionStore(): void {
-  preparedStore.release();
+export function releaseZcodeSessionStore(
+  dbPath?: string,
+  scope?: MemPreparedStoreScope,
+): void {
+  preparedStore.release(dbPath, scope);
 }
 
 /** Read one session with row filtering unless a search-scoped whole-db store
@@ -240,8 +245,9 @@ function readSessionMessages(
   dbPath: string,
   sessionId: string,
   warnings: MemWarning[],
+  scope?: MemPreparedStoreScope,
 ): { messages: ZcodeMessageRow[]; partsByMsg: Map<string, ZcodePartRow[]> } {
-  const prepared = preparedStore.get(dbPath);
+  const prepared = preparedStore.get(dbPath, scope);
   if (prepared) {
     return {
       messages: prepared.messagesBySession.get(sessionId) ?? [],
@@ -413,11 +419,13 @@ function toIso(epochMs: unknown): string | undefined {
 export function zcodeExtractDialogue(
   s: MemSessionInfo,
   warnings: MemWarning[] = [],
+  scope?: MemPreparedStoreScope,
 ): DialogueTurn[] {
   const { messages, partsByMsg } = readSessionMessages(
     s.filePath,
     s.id,
     warnings,
+    scope,
   );
   const summaryIds = compactSummaryMessageIds(messages, partsByMsg);
   const turns: DialogueTurn[] = [];
@@ -434,8 +442,9 @@ export function zcodeSearch(
   s: MemSessionInfo,
   kw: string,
   warnings: MemWarning[] = [],
+  scope?: MemPreparedStoreScope,
 ): SearchHit {
-  return searchInDialogue(zcodeExtractDialogue(s, warnings), kw);
+  return searchInDialogue(zcodeExtractDialogue(s, warnings, scope), kw);
 }
 
 // ---------- phase slicing (task.py boundary detection) ----------
@@ -466,6 +475,7 @@ export function zcodeSearch(
 export function collectZcodeTurnsAndEvents(
   s: MemSessionInfo,
   warnings: MemWarning[] = [],
+  scope?: MemPreparedStoreScope,
 ): {
   turns: DialogueTurn[];
   events: TaskPyEvent[];
@@ -474,6 +484,7 @@ export function collectZcodeTurnsAndEvents(
     s.filePath,
     s.id,
     warnings,
+    scope,
   );
   const summaryIds = compactSummaryMessageIds(messages, partsByMsg);
   const turns: DialogueTurn[] = [];

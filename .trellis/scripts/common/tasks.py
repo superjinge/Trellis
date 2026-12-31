@@ -139,26 +139,48 @@ def display_task_status(
     return task.status
 
 
+TERMINAL_TASK_STATUSES: frozenset[str] = frozenset({"completed", "done"})
+
+
+def is_terminal_task_status(status: str | None) -> bool:
+    """Return True when ``status`` represents a completed/done terminal state."""
+    return (status or "").strip().lower() in TERMINAL_TASK_STATUSES
+
+
+def can_start_task_status(
+    status: str | None,
+    *,
+    archived: bool = False,
+) -> bool:
+    """Return True when a task in ``status`` may be started."""
+    if archived or is_terminal_task_status(status):
+        return False
+    return (status or "").strip().lower() != "archived"
+
+
 def children_progress(
     children: tuple[str, ...] | list[str],
     all_statuses: dict[str, str],
+    archived_names: set[str] | frozenset[str] | None = None,
 ) -> str:
     """Format children progress string like " [2/3 done]".
 
     Args:
         children: List of child directory names.
         all_statuses: Status map from get_all_statuses().
+        archived_names: Directory names of archived tasks from
+            get_archived_task_names(). Missing/typoed child refs that are in
+            neither ``all_statuses`` nor ``archived_names`` count as incomplete.
 
     Returns:
         Formatted string, or "" if no children.
     """
     if not children:
         return ""
-    # A child missing from active statuses has been archived (cmd_archive
-    # sets status=completed before moving the dir). Count it as done so
-    # parent progress doesn't regress when children are archived.
     done = sum(
-        1 for c in children
-        if c not in all_statuses or all_statuses.get(c) in ("completed", "done")
+        1
+        for c in children
+        if (archived_names is not None and c in archived_names)
+        or is_terminal_task_status(all_statuses.get(c))
     )
     return f" [{done}/{len(children)} done]"

@@ -1,0 +1,232 @@
+{
+  "schemaVersion": 1,
+  "contract": "task-lifecycle",
+  "knownStatuses": [
+    "planning",
+    "in_progress",
+    "review",
+    "completed",
+    "done",
+    "blocked",
+    "failed"
+  ],
+  "terminalStatuses": [
+    "completed",
+    "done"
+  ],
+  "startEligibilityCases": [
+    {
+      "id": "planning-active",
+      "status": "planning",
+      "archived": false,
+      "allowed": true,
+      "expectedStatusAfterStart": "in_progress"
+    },
+    {
+      "id": "in-progress-active",
+      "status": "in_progress",
+      "archived": false,
+      "allowed": true,
+      "expectedStatusAfterStart": "in_progress"
+    },
+    {
+      "id": "review-active",
+      "status": "review",
+      "archived": false,
+      "allowed": true,
+      "expectedStatusAfterStart": "review"
+    },
+    {
+      "id": "completed-active",
+      "status": "completed",
+      "archived": false,
+      "allowed": false,
+      "expectedStatusAfterStart": null
+    },
+    {
+      "id": "done-active",
+      "status": "done",
+      "archived": false,
+      "allowed": false,
+      "expectedStatusAfterStart": null
+    },
+    {
+      "id": "archived-in-progress",
+      "status": "in_progress",
+      "archived": true,
+      "allowed": false,
+      "expectedStatusAfterStart": null
+    },
+    {
+      "id": "archived-planning",
+      "status": "planning",
+      "archived": true,
+      "allowed": false,
+      "expectedStatusAfterStart": null
+    }
+  ],
+  "phaseProjectionCases": [
+    {
+      "id": "planning-no-commit",
+      "status": "planning",
+      "archived": false,
+      "hasPrd": true,
+      "recordCommit": null,
+      "isTaskBranchClean": null,
+      "expectedCorePhase": "plan",
+      "expectedSwiftPhase": "plan"
+    },
+    {
+      "id": "in-progress-no-commit",
+      "status": "in_progress",
+      "archived": false,
+      "hasPrd": true,
+      "recordCommit": null,
+      "isTaskBranchClean": true,
+      "expectedCorePhase": "implement",
+      "expectedSwiftPhase": "execute"
+    },
+    {
+      "id": "in-progress-commit-unknown-cleanliness",
+      "status": "in_progress",
+      "archived": false,
+      "hasPrd": true,
+      "recordCommit": "abc1234",
+      "isTaskBranchClean": null,
+      "expectedCorePhase": "implement",
+      "expectedSwiftPhase": "execute"
+    },
+    {
+      "id": "in-progress-commit-clean",
+      "status": "in_progress",
+      "archived": false,
+      "hasPrd": true,
+      "recordCommit": "abc1234",
+      "isTaskBranchClean": true,
+      "expectedCorePhase": "implement",
+      "expectedSwiftPhase": "finish"
+    },
+    {
+      "id": "review-active",
+      "status": "review",
+      "archived": false,
+      "hasPrd": true,
+      "recordCommit": null,
+      "isTaskBranchClean": null,
+      "expectedCorePhase": "review",
+      "expectedSwiftPhase": "execute"
+    },
+    {
+      "id": "completed-active",
+      "status": "completed",
+      "archived": false,
+      "hasPrd": true,
+      "recordCommit": null,
+      "isTaskBranchClean": null,
+      "expectedCorePhase": "completed",
+      "expectedSwiftPhase": "finish"
+    },
+    {
+      "id": "done-active",
+      "status": "done",
+      "archived": false,
+      "hasPrd": true,
+      "recordCommit": null,
+      "isTaskBranchClean": null,
+      "expectedCorePhase": "completed",
+      "expectedSwiftPhase": "finish"
+    },
+    {
+      "id": "blocked-active",
+      "status": "blocked",
+      "archived": false,
+      "hasPrd": true,
+      "recordCommit": null,
+      "isTaskBranchClean": null,
+      "expectedCorePhase": "unknown",
+      "expectedSwiftPhase": "execute"
+    },
+    {
+      "id": "failed-active",
+      "status": "failed",
+      "archived": false,
+      "hasPrd": true,
+      "recordCommit": null,
+      "isTaskBranchClean": null,
+      "expectedCorePhase": "unknown",
+      "expectedSwiftPhase": "execute"
+    },
+    {
+      "id": "archived-task",
+      "status": "completed",
+      "archived": true,
+      "hasPrd": true,
+      "recordCommit": "abc1234",
+      "isTaskBranchClean": true,
+      "expectedCorePhase": "completed",
+      "expectedSwiftPhase": "archive"
+    },
+    {
+      "id": "custom-stage-status",
+      "status": "custom_stage",
+      "archived": false,
+      "hasPrd": true,
+      "recordCommit": null,
+      "isTaskBranchClean": null,
+      "expectedCorePhase": "unknown",
+      "expectedSwiftPhase": "plan"
+    }
+  ],
+  "childrenProgressCases": [
+    {
+      "id": "active-only-mixed",
+      "children": ["12-01-plan", "12-02-wip", "12-03-completed", "12-04-done"],
+      "activeStatuses": {
+        "12-01-plan": "planning",
+        "12-02-wip": "in_progress",
+        "12-03-completed": "completed",
+        "12-04-done": "done"
+      },
+      "archivedNames": [],
+      "expectedCompleted": 2,
+      "expectedTotal": 4
+    },
+    {
+      "id": "active-plus-archived",
+      "children": ["12-11-plan", "12-12-arch"],
+      "activeStatuses": {
+        "12-11-plan": "planning"
+      },
+      "archivedNames": ["12-12-arch"],
+      "expectedCompleted": 1,
+      "expectedTotal": 2
+    },
+    {
+      "id": "all-archived",
+      "children": ["12-21-a", "12-22-b"],
+      "activeStatuses": {},
+      "archivedNames": ["12-21-a", "12-22-b"],
+      "expectedCompleted": 2,
+      "expectedTotal": 2
+    },
+    {
+      "id": "unresolved-typo-only",
+      "children": ["12-41-missing"],
+      "activeStatuses": {},
+      "archivedNames": [],
+      "expectedCompleted": 0,
+      "expectedTotal": 1
+    },
+    {
+      "id": "mixed-archived-active-typo",
+      "children": ["12-01-arch", "12-02-done", "12-03-typo", "12-04-wip"],
+      "activeStatuses": {
+        "12-02-done": "done",
+        "12-04-wip": "in_progress"
+      },
+      "archivedNames": ["12-01-arch"],
+      "expectedCompleted": 2,
+      "expectedTotal": 4
+    }
+  ]
+}
