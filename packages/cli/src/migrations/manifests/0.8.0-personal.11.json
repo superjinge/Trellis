@@ -1,0 +1,8 @@
+{
+  "version": "0.8.0-personal.11",
+  "description": "Add slimmed High-Conviction & craft micro-gates across workflow skills and all 19+19 implement/check sub-agents, plus bundled trellis-elevate architecture campaign skill across 21 platforms",
+  "breaking": false,
+  "recommendMigrate": false,
+  "changelog": "**High-Conviction & Craft Micro-Gates (Layer A):**\n- Add Turn-1 goal/mechanism restatement, in-place `Deeper, Not Bigger` First Principles lens (rawest material, deeper specialist mechanism, independent external oracle), Implicit State Machine & UX/DX/AX Sketch-2 check, and one-way-door verbatim High-Conviction gate (with Anti-Bluff Downgrade rule) to `trellis-brainstorm` (+6 net lines).\n- Add `Anti-Tweak-Spiral`, optional `Unspecified Taste Decisions (omit if none)`, and `Open Risks & Unverified Surfaces` across all 19 `trellis-implement` templates and `before-dev`.\n- Add Axis 1 taste-decision verification, Axis 2 implicit state-machine detection, final-pass verbatim High-Conviction sign-off (`Pass: final` / `Deep audit: required` / `[finish]`), and inline `Unverified / Mocked Surfaces` disclosure across all 19 `trellis-check` templates.\n- Expand `trellis-break-loop` Tier 3 prevention to extract broken implicit invariants and prefer property-based / transition-table counterexample tests.\n\n**Bundled `trellis-elevate` Campaign Skill (Layer C):**\n- Ship `trellis-elevate` (`SKILL.md` + `references/elevation-lenses.md`) to all 21 platforms via `getBundledSkillTemplates()`, covering 4 read-only audit-to-DAG lenses: Implicit State Machines (UX/DX/AX), 100x Performance Bottlenecks, Via Negativa Simplification, and Implicit Invariants & Property-Test Hardening.",
+  "migrations": []
+}
