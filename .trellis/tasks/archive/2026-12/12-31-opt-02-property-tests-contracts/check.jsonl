@@ -1,0 +1,5 @@
+{"file": ".trellis/spec/core/backend/index.md", "reason": "Verify core SDK boundary and zero runtime dependencies"}
+{"file": ".trellis/spec/cli/backend/index.md", "reason": "Verify CLI backend conventions"}
+{"file": ".trellis/spec/cli/backend/quality-guidelines.md", "reason": "Verify code quality and parity invariants"}
+{"file": ".trellis/spec/cli/unit-test/conventions.md", "reason": "Verify test conventions, isolation, and anti-patterns"}
+{"file": "~/.gemini/config/skills/code-review-expert/SKILL.md", "reason": "Headless Deep Stack Audit gate"}
