@@ -1,0 +1,5 @@
+{"file": ".trellis/spec/cli/backend/index.md", "reason": "Backend guidelines index and module conventions"}
+{"file": ".trellis/spec/cli/backend/script-conventions/cross-platform-and-hooks.md", "reason": "Python 3.9+, shared-hooks runtime, and dogfood mirror rules"}
+{"file": ".trellis/spec/cli/backend/platform-integration/artifacts-and-limits.md", "reason": "Context injection limits and 3-way Python/Pi/OpenCode parity contract"}
+{"file": ".trellis/spec/cli/backend/platform-integration/session-start-budget.md", "reason": "SessionStart adaptive notice and update-hint contract"}
+{"file": ".trellis/spec/cli/backend/workflow-state-contract.md", "reason": "Workflow-state breadcrumb and workflow_check contract"}

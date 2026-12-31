@@ -1,0 +1,4 @@
+{"file": ".trellis/spec/cli/backend/quality-guidelines.md", "reason": "Backend quality guidelines and forbidden patterns"}
+{"file": ".trellis/spec/cli/unit-test/conventions.md", "reason": "Unit and integration testing conventions"}
+{"file": ".trellis/spec/cli/backend/script-conventions/cross-platform-and-hooks.md", "reason": "Hook parity and Python 3.9 safety checks"}
+{"file": ".trellis/spec/cli/backend/platform-integration/artifacts-and-limits.md", "reason": "3-way context-injection parity checks"}
