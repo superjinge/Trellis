@@ -1,0 +1,6 @@
+{"file": ".trellis/spec/cli/backend/index.md", "reason": "Verify CLI backend conventions"}
+{"file": ".trellis/spec/cli/backend/quality-guidelines.md", "reason": "Verify strict TS/ESLint quality checklist"}
+{"file": ".trellis/spec/cli/backend/commands-update.md", "reason": "Verify update command contract parity"}
+{"file": ".trellis/spec/cli/backend/script-conventions/cross-platform-and-hooks.md", "reason": "Verify Python 3.9 and cross-platform hook safety"}
+{"file": ".trellis/spec/cli/unit-test/conventions.md", "reason": "Verify test conventions and invariants"}
+{"file": "~/.gemini/config/skills/code-review-expert/SKILL.md", "reason": "Headless Deep Stack Audit gate"}
