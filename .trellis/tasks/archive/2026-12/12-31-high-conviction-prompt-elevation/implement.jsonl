@@ -1,0 +1,6 @@
+{"file": ".trellis/spec/cli/backend/index.md", "reason": "CLI backend spec index and Pre-Development Checklist"}
+{"file": ".trellis/spec/cli/backend/directory-structure.md", "reason": "Dogfooding twins and template layout invariants"}
+{"file": ".trellis/spec/cli/backend/platform-integration.md", "reason": "21-platform template architecture and bundled skill roster"}
+{"file": ".trellis/spec/cli/backend/platform-integration/checklist-shared-skills.md", "reason": "Neutral placeholder resolution for .agents/skills and bundled-skills contracts"}
+{"file": ".trellis/spec/cli/backend/platform-integration/subagent-dispatch-contract.md", "reason": "Subagent recursion guard and workflow-state dispatch parity"}
+{"file": ".trellis/spec/cli/unit-test/index.md", "reason": "CLI unit and contract test guidelines"}

@@ -1,0 +1,6 @@
+{"file": ".trellis/spec/cli/backend/index.md", "reason": "CLI backend Quality Check entry point"}
+{"file": ".trellis/spec/cli/backend/directory-structure.md", "reason": "Verify dogfood twin byte-for-byte parity"}
+{"file": ".trellis/spec/cli/backend/platform-integration.md", "reason": "Verify 21-platform template and bundled-skill consistency"}
+{"file": ".trellis/spec/cli/backend/platform-integration/checklist-shared-skills.md", "reason": "Verify neutral placeholder resolution and bundled skill distribution tests"}
+{"file": ".trellis/spec/cli/backend/workflow-state-contract.md", "reason": "Verify workflow.md tag and parser invariants remain intact"}
+{"file": ".trellis/spec/cli/unit-test/index.md", "reason": "Verify contract test assertions"}
