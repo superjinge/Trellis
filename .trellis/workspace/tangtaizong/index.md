@@ -8,7 +8,7 @@
 
 <!-- @@@auto:current-status -->
 - **Active File**: `journal-1.md`
-- **Total Sessions**: 2
+- **Total Sessions**: 3
 - **Last Active**: 2026-12-31
 <!-- @@@/auto:current-status -->
 
@@ -19,7 +19,7 @@
 <!-- @@@auto:active-documents -->
 | File | Lines | Status |
 |------|-------|--------|
-| `journal-1.md` | ~81 | Active |
+| `journal-1.md` | ~118 | Active |
 <!-- @@@/auto:active-documents -->
 
 ---
@@ -29,6 +29,7 @@
 <!-- @@@auto:session-history -->
 | # | Date | Title | Commits | Branch |
 |---|------|-------|---------|--------|
+| 3 | 2026-12-31 | Campaign 3: Shared-Hooks Deduplication & Monolith Deepening | `8241e390` | `feat/personal-agy-pi-cursor` |
 | 2 | 2026-12-31 | Campaign 2: Property Tests, Formal Invariants & Cross-Repo Golden Contracts | `7bdfa257` | `feat/personal-agy-pi-cursor` |
 | 1 | 2026-12-31 | Campaign 1: Hot-Path Performance (CLI lazy loading & HUD incremental refresh) | `f10305b5` | `feat/personal-agy-pi-cursor` |
 <!-- @@@/auto:session-history -->

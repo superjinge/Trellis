@@ -79,3 +79,40 @@ Completed Campaign 2 across Trellis (7bdfa257) and trellis-hud (31b7215): fixed 
 ### Next Steps
 
 - Start Campaign 3 (12-31-opt-03-dedup-and-deepening) in a new session.
+
+
+## Session 3: Campaign 3: Shared-Hooks Deduplication & Monolith Deepening
+<!-- trellis-session: v=2 fp=4fe7850b2fc8d9f9 -->
+
+**Date**: 2026-12-31
+**Task**: Campaign 3: Shared-Hooks Deduplication & Monolith Deepening
+**Package**: cli
+**Branch**: `feat/personal-agy-pi-cursor`
+
+### Summary
+
+Completed Campaign 3 across Trellis (8241e390) and trellis-hud (b11eaee): consolidated 25 duplicated Python helpers into shared-hooks/_hook_runtime.py (8,756L -> 6,878L net -1,878L, 0 duplicate defs locked by AST test), decomposed commands/update.ts (3,346L -> 624L + 6 acyclic sub-modules with 100% export parity), decomposed trellis-hud HUDStore.swift (2,303L -> 973L + 5 Stores with handleWorkspaceChange intact), updated backend specs, and archived 12-31-opt-03-dedup-and-deepening.
+
+### Main Changes
+
+- Trellis (8241e390): added shared-hooks/_hook_runtime.py (912L, lazy-loaded subprocess/queue/threading, CLAUDE_PROJECT_DIR last), synced all 4 dogfood hook dirs (.agents/.claude/.cursor/.codex excl. Codex session-start.py), added AST zero-duplicate test; decomposed update.ts into 6 acyclic modules under commands/update/; isolated fetch in 2 unstubbed update() test files and added 30s timeout to 9-subprocess workflow-runtime-guardrails test; updated commands-update.md and cross-platform-and-hooks.md.
+- trellis-hud (b11eaee): extracted HUDDataProvider, HUDHistoryStore, HUDRuntimeStore, HUDUpgradeStore, and HUDWorkspaceStore under Sources/TrellisHUDApp/App/Stores/, preserving 100% View/@Bindable/AppDelegate compatibility and removing 2 pre-existing force-unwraps.
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `8241e390` | refactor(cli): consolidate shared-hooks runtime and deepen update command modules |
+
+### Testing
+
+- [OK] Trellis: diff -rq empty & 4 dogfood hook dirs synced; AST zero-duplicate {}; pnpm build/lint/typecheck/lint:py (0 errors, 78 warnings); pre-commit full vitest 103/103 files (2206/2206 passed); hypothesis 5/5 passed (4.05s); spec-check 49 soft / 0 hard; CLI --version 0.8.0-personal.8.
+- [OK] trellis-hud: ./scripts/build-and-test.sh PASS (Swift 6 direct swiftc + TrellisCoreTestRunner); ./scripts/bundle-app.sh & codesign --verify --deep --strict build/TrellisHUD.app OK.
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- Start Campaign 4 (12-31-opt-04-workflow-spec-slimming) in a new session.
