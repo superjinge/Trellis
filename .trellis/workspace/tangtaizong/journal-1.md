@@ -116,3 +116,42 @@ Completed Campaign 3 across Trellis (8241e390) and trellis-hud (b11eaee): consol
 ### Next Steps
 
 - Start Campaign 4 (12-31-opt-04-workflow-spec-slimming) in a new session.
+
+
+## Session 4: Campaign 4: Workflow, Spec & Hook Burden Reduction
+<!-- trellis-session: v=2 fp=33532a1ce6a8af0d -->
+
+**Date**: 2026-12-31
+**Task**: Campaign 4: Workflow, Spec & Hook Burden Reduction
+**Package**: cli
+**Branch**: `feat/personal-agy-pi-cursor`
+
+### Summary
+
+Completed Campaign 4 across Trellis (0a3b6cb3) and marketplace submodule (f6647c4): eliminated all 49 spec soft warnings (963.7 KB -> 441.5 KB, 0 hard / 0 drift / 0 soft), migrated executable invariants to spec-invariants.test.ts, cut SessionStart payload (8,053 B -> 5,407 B) and warm latency (186.9ms -> 141.2ms), added main_worktree_root O(1) fast path, should_defer_global_hook fast return, and pre-import PreToolUse fast exits, unified Python/Pi/OpenCode artifact-first & task-first prompt parity, added Antigravity custom agent tools/mainAgent frontmatter, and codified Fast-Track vs Full-Track workflow tiers.
+
+### Main Changes
+
+- Trellis (0a3b6cb3): added O(1) .git-dir fast path in common/git.py:main_worktree_root(), workspace fast return in _hook_runtime.py:should_defer_global_hook(), pre-import POSIX-select fast exits in guard-workflow-write/inject-shell-session-context/inject-subagent-context, marker-first Antigravity repeat exit in inject-workflow-state.py, and single-git concurrent status probe in session-start.py; synced all 4 dogfood hook dirs (excl. Codex session-start.py).
+- Trellis (0a3b6cb3): switched Python/Pi/OpenCode subagent injection to artifact-first budget (prd/design/implement -> jsonl) and task-first prompt order; added mainAgent: false and verified tools allowlists to Antigravity trellis-{implement,check,research}.md.
+- Trellis (0a3b6cb3) & marketplace (f6647c4): added Fast-Track vs Full-Track triage matrix and slimmed Phase Index in workflow.md (3-way twin synced); added packages/cli/test/contracts/spec-invariants.test.ts and hook-fast-path.test.ts; slimmed all 49 soft-oversized specs (74 files, 18,946L -> 7,801L, 963.7 KB -> 441.5 KB).
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `0a3b6cb3` | feat(hooks,workflow,spec): optimize hooks/git hot paths, fix Antigravity subagents, add Fast-Track/Full-Track tiers, and slim all 49 spec warnings |
+
+### Testing
+
+- [OK] spec-check --drift: 74 files | 7,801 lines | 441.5 KB | 0 hard, 0 drift, 0 soft; workflow-check & workflow validate --all OK.
+- [OK] pnpm build, lint, typecheck, basedpyright (0 errors), pre-commit full Vitest (core 25/25, cli 105/105, 2220/2220 passed), hypothesis 5/5 (5.01s), CLI --version 51.5ms.
+- [OK] Benchmarks: session-start 8,053 B -> 5,407 B & 186.9ms -> 141.2ms; iws inv=0 105.5ms -> 75.3ms & inv=3 57.9ms -> 44.0ms; PreToolUse 33.4–38.9ms.
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- All 4/4 campaigns in 12-31-trellis-hud-workflow-optimization are archived; decide whether to archive the parent umbrella task.
