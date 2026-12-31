@@ -3,7 +3,7 @@
   "name": "sm-04-task-workflow-cli-contracts",
   "title": "Campaign 4: Unified Task Lifecycle, Session Binding, Workflow & CLI Transactions",
   "description": "Unify cross-language task lifecycle/progress/workflow capabilities via golden contracts, harden active-task session tickets and hooks, and fix CLI update/ablate/journal/SDK global state.",
-  "status": "planning",
+  "status": "completed",
   "dev_type": null,
   "scope": null,
   "package": "cli",
@@ -11,8 +11,8 @@
   "creator": "tangtaizong",
   "assignee": "tangtaizong",
   "createdAt": "2026-12-31",
-  "completedAt": null,
-  "branch": null,
+  "completedAt": "2026-12-31",
+  "branch": "feat/personal-agy-pi-cursor",
   "base_branch": "main",
   "worktree_path": null,
   "commit": null,
@@ -22,5 +22,6 @@
   "parent": "12-31-state-machine-elevation",
   "relatedFiles": [],
   "notes": "",
-  "meta": {}
+  "meta": {},
+  "start_commit": "95130f1f45d58038fb6f97c5322a179cedbd2d56"
 }
