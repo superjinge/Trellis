@@ -3,7 +3,7 @@
   "name": "sm-02-hud-presentation-pipelines",
   "title": "Campaign 2: HUD Presentation, Pointer Gestures & Multi-Store Pipelines",
   "description": "Extract pure HUDPresentationMachine and PointerGestureMachine in TrellisCore, fix cross-store auto-follow and async refresh/doc/history/upgrade pipelines in TrellisHUDApp.",
-  "status": "planning",
+  "status": "completed",
   "dev_type": null,
   "scope": null,
   "package": "cli",
@@ -11,8 +11,8 @@
   "creator": "tangtaizong",
   "assignee": "tangtaizong",
   "createdAt": "2026-12-31",
-  "completedAt": null,
-  "branch": null,
+  "completedAt": "2026-12-31",
+  "branch": "feat/personal-agy-pi-cursor",
   "base_branch": "main",
   "worktree_path": null,
   "commit": null,
@@ -22,5 +22,6 @@
   "parent": "12-31-state-machine-elevation",
   "relatedFiles": [],
   "notes": "",
-  "meta": {}
+  "meta": {},
+  "start_commit": "a14a84e7f9e0cac0ed3745d6d2f74e314b55f189"
 }
