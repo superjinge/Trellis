@@ -261,6 +261,15 @@ let mutableCount = 0;
 
 ---
 
+## CLI Entry Lazy Loading
+
+Keep `packages/cli/src/cli/index.ts` top-level runtime imports strictly limited to lightweight bootstrap modules (`node:*`, `chalk`, `commander`, version/path constants). Eagerly importing command modules and configurators adds ~340ms to every invocation, including `--version` and `--help`.
+
+- Dynamically `await import(...)` each command implementation (and `configurators/index.js` / `WorkflowCommandError`) inside its `.action(...)` handler; keep type-only imports (`import type`) at top level.
+- Gate heavy subcommand trees (such as `registerChannelCommand`) behind `shouldLoadChannelSubtree(process.argv)` (checking the first positional command and `help <subcommand>`), registering a description-only stub otherwise so root `--help` stays identical.
+
+---
+
 ## Quality Checklist
 
 Before committing, ensure:

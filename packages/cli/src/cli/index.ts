@@ -2,29 +2,37 @@ import fs from "node:fs";
 import path from "node:path";
 import chalk from "chalk";
 import { Command } from "commander";
-import { init } from "../commands/init.js";
-import { update } from "../commands/update.js";
-import { upgrade } from "../commands/upgrade.js";
-import { uninstall } from "../commands/uninstall.js";
-import { ablate, restore } from "../commands/ablate.js";
-import { runMem } from "../commands/mem.js";
-import { worktreeSync } from "../commands/worktree-sync.js";
-import {
-  runCreateWorkflowCommand,
-  runValidateWorkflowCommand,
-  runWorkflowCommand,
-  WorkflowCommandError,
-  type WorkflowProfile,
-} from "../commands/workflow.js";
-import { registerChannelCommand } from "../commands/channel/index.js";
+import type { WorkflowProfile } from "../commands/workflow.js";
 import { DIR_NAMES } from "../constants/paths.js";
 import { PACKAGE_NAME, VERSION } from "../constants/version.js";
 import { compareVersions } from "../utils/compare-versions.js";
-import { getConfiguredPlatforms } from "../configurators/index.js";
-import { AI_TOOLS } from "../types/ai-tools.js";
 
 // Re-export for backwards compatibility (consumers should prefer constants/version.js)
 export { VERSION, PACKAGE_NAME };
+
+function shouldLoadChannelSubtree(argv: string[]): boolean {
+  const args = argv.slice(2);
+  const positionals: string[] = [];
+  for (const arg of args) {
+    if (arg.startsWith("-")) {
+      if (
+        positionals.length === 0 &&
+        (arg === "-v" ||
+          arg === "--version" ||
+          arg === "-h" ||
+          arg === "--help")
+      ) {
+        return false;
+      }
+      continue;
+    }
+    positionals.push(arg);
+  }
+  const first = positionals[0];
+  if (first === "channel") return true;
+  if (first === "help" && positionals[1] === "channel") return true;
+  return false;
+}
 
 /**
  * Check if a Trellis update is available (compare project version with CLI version)
@@ -144,6 +152,7 @@ program
         options.devin = true;
         delete options.windsurf;
       }
+      const { init } = await import("../commands/init.js");
       await init(options);
     } catch (error) {
       console.error(
@@ -169,6 +178,7 @@ program
   .option("--migrate", "Apply pending file migrations (renames/deletions)")
   .action(async (options: Record<string, unknown>) => {
     try {
+      const { update } = await import("../commands/update.js");
       await update({
         dryRun: options.dryRun as boolean,
         diff: options.diff as boolean,
@@ -200,6 +210,7 @@ program
   .option("--dry-run", "Print the install command without running it")
   .action(async (options: Record<string, unknown>) => {
     try {
+      const { upgrade } = await import("../commands/upgrade.js");
       await upgrade({
         tag: options.tag as string | undefined,
         dryRun: options.dryRun as boolean,
@@ -225,6 +236,7 @@ program
   .option("--dry-run", "List what would be removed without changing anything")
   .action(async (options: Record<string, unknown>) => {
     try {
+      const { uninstall } = await import("../commands/uninstall.js");
       await uninstall({
         yes: options.yes as boolean,
         dryRun: options.dryRun as boolean,
@@ -250,6 +262,7 @@ program
   .option("--dry-run", "Preview full ablation without changing files or state")
   .action(async (options: Record<string, unknown>) => {
     try {
+      const { ablate } = await import("../commands/ablate.js");
       await ablate({
         yes: options.yes as boolean,
         dryRun: options.dryRun as boolean,
@@ -273,6 +286,7 @@ program
   .option("--dry-run", "Preview restoration and check conflicts")
   .action(async (options: Record<string, unknown>) => {
     try {
+      const { restore } = await import("../commands/ablate.js");
       await restore({
         yes: options.yes as boolean,
         dryRun: options.dryRun as boolean,
@@ -300,8 +314,9 @@ program
     "[args...]",
     "subcommand and arguments (list|search|context|extract|projects|help)",
   )
-  .action((args: string[] = []) => {
+  .action(async (args: string[] = []) => {
     try {
+      const { runMem } = await import("../commands/mem.js");
       runMem(args);
     } catch (error) {
       console.error(
@@ -339,6 +354,8 @@ const workflowCommand = program
     "Save a template to the per-task library (.trellis/workflows/<id>.md) without touching workflow.md",
   )
   .action(async (options: Record<string, unknown>) => {
+    const { runWorkflowCommand, WorkflowCommandError } =
+      await import("../commands/workflow.js");
     try {
       await runWorkflowCommand({
         template: options.template as string | undefined,
@@ -391,6 +408,8 @@ workflowCommand
         profile?: WorkflowProfile;
       },
     ): Promise<void> => {
+      const { runCreateWorkflowCommand, WorkflowCommandError } =
+        await import("../commands/workflow.js");
       try {
         await runCreateWorkflowCommand(workflowId, options);
       } catch (error) {
@@ -425,10 +444,12 @@ workflowCommand
   )
   .option("--json", "Output machine-readable JSON")
   .action(
-    (
+    async (
       id: string | undefined,
       options: { all?: boolean; strict?: boolean; json?: boolean },
-    ): void => {
+    ): Promise<void> => {
+      const { runValidateWorkflowCommand, WorkflowCommandError } =
+        await import("../commands/workflow.js");
       try {
         const report = runValidateWorkflowCommand(id, options);
         if (!report.ok) {
@@ -457,8 +478,12 @@ program
     "Show which AI platforms are configured (active) in the current project",
   )
   .option("--json", "Output machine-readable JSON")
-  .action((options: Record<string, unknown>) => {
+  .action(async (options: Record<string, unknown>) => {
     try {
+      const [{ getConfiguredPlatforms }, { AI_TOOLS }] = await Promise.all([
+        import("../configurators/index.js"),
+        import("../types/ai-tools.js"),
+      ]);
       const configured = getConfiguredPlatforms(cwd);
       const platforms = [...configured].map((id) => ({
         id,
@@ -499,8 +524,12 @@ program
   )
   .option("--dry-run", "Preview worktree symlink sync without modifying disk")
   .action(
-    (worktreePath: string | undefined, options: { dryRun?: boolean }): void => {
+    async (
+      worktreePath: string | undefined,
+      options: { dryRun?: boolean },
+    ): Promise<void> => {
       try {
+        const { worktreeSync } = await import("../commands/worktree-sync.js");
         worktreeSync(worktreePath, { dryRun: options.dryRun });
       } catch (error) {
         console.error(
@@ -515,6 +544,29 @@ program
     },
   );
 
-registerChannelCommand(program);
+async function runCli(): Promise<void> {
+  if (shouldLoadChannelSubtree(process.argv)) {
+    const { registerChannelCommand } =
+      await import("../commands/channel/index.js");
+    registerChannelCommand(program);
+  } else {
+    program
+      .command("channel")
+      .description(
+        "Multi-agent collaboration runtime — spawn / coordinate / interrupt worker agents through a shared event log",
+      );
+  }
 
-program.parse();
+  await program.parseAsync();
+}
+
+void runCli().catch((error: unknown) => {
+  console.error(
+    chalk.red("Error:"),
+    error instanceof Error ? error.message : error,
+  );
+  if (process.env.DEBUG || process.env.TRELLIS_DEBUG) {
+    console.error(error instanceof Error ? error.stack : error);
+  }
+  process.exit(1);
+});
