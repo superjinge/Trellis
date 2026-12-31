@@ -42,3 +42,40 @@ Completed Campaign 1 across Trellis and trellis-hud: lazy-loaded CLI commands an
 ### Next Steps
 
 - Start Campaign 2 (12-31-opt-02-property-tests-contracts) in a new session.
+
+
+## Session 2: Campaign 2: Property Tests, Formal Invariants & Cross-Repo Golden Contracts
+<!-- trellis-session: v=2 fp=f1cc4e298aa42912 -->
+
+**Date**: 2026-12-31
+**Task**: Campaign 2: Property Tests, Formal Invariants & Cross-Repo Golden Contracts
+**Package**: cli
+**Branch**: `feat/personal-agy-pi-cursor`
+
+### Summary
+
+Completed Campaign 2 across Trellis (7bdfa257) and trellis-hud (31b7215): fixed 11 invariant counterexamples (C1-C11 incl. BigInt readSignedBE discovered by fast-check), extracted gitignore-merge.ts, added 6 seeded fast-check/hypothesis property suites, added 4 versioned cross-repo golden contracts mirrored byte-for-byte, updated conventions.md, and archived 12-31-opt-02-property-tests-contracts.
+
+### Main Changes
+
+- Trellis (7bdfa257): fixed sqlite-readonly.ts (C1-C4, C11), extracted packages/cli/src/utils/gitignore-merge.ts, hardened task DAG/list/display_status/NUL containment across 8 mirrored Python scripts (C5-C9), added 6 PBT suites and 4 golden fixtures under contracts/golden/, updated .trellis/spec/cli/unit-test/conventions.md.
+- trellis-hud (31b7215): added ProjectScanner.truncateUTF8(_:maxBytes:) (C10), mirrored golden fixtures to Tests/TrellisCoreTests/Fixtures/golden/, added GoldenContractTests.swift, and excluded Fixtures in Package.swift.
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `7bdfa257` | test(core,cli): add property-based tests, fix invariant counterexamples, and add cross-repo golden contracts |
+
+### Testing
+
+- [OK] Trellis: diff -rq empty; pnpm build/lint/typecheck/lint:py passed; core 25/25 files (429 passed | 1 skipped), cli 103/103 files (2203 passed), hypothesis 5/5 passed (4.47s); spec-check 0 hard errors.
+- [OK] trellis-hud: ./scripts/build-and-test.sh PASS (incl. GoldenContractTests & sibling byte-parity); ./scripts/bundle-app.sh & codesign --verify --deep --strict OK.
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- Start Campaign 3 (12-31-opt-03-dedup-and-deepening) in a new session.
