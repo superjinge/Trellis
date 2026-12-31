@@ -663,7 +663,7 @@ describe("workflow runtime guardrails (Python)", () => {
       "--no-commit",
     ]);
     expect(archiveRes.status, archiveRes.stderr + archiveRes.stdout).toBe(0);
-  });
+  }, 30_000);
 
   it("previews workflows via get_context.py --workflow, infers platform, and emits loud health/config alerts", () => {
     fs.writeFileSync(

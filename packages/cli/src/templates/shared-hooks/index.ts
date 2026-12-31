@@ -24,6 +24,8 @@ export interface HookScript {
   content: string;
 }
 
+export const SHARED_HOOK_RUNTIME_FILE = "_hook_runtime.py" as const;
+
 export type SharedHookName =
   | "session-start.py"
   | "inject-shell-session-context.py"
@@ -176,13 +178,26 @@ export function getSharedHookScripts(): HookScript[] {
 }
 
 /**
- * Get the shared hook scripts that a given platform actually registers.
- * Drives `collectSharedHooks` so distribution never drifts from the
- * per-platform capability declared above.
+ * Get the co-located shared Python runtime module required by all shared hooks.
+ */
+export function getSharedHookRuntimeScript(): HookScript {
+  return {
+    name: SHARED_HOOK_RUNTIME_FILE,
+    content: readTemplate(SHARED_HOOK_RUNTIME_FILE),
+  };
+}
+
+/**
+ * Get the shared hook scripts that a given platform actually registers, plus
+ * the co-located `_hook_runtime.py` helper module when at least one hook is
+ * registered. Drives `collectSharedHooks` so distribution never drifts from
+ * the per-platform capability declared above.
  */
 export function getSharedHookScriptsForPlatform(
   platform: SharedHookPlatform,
 ): HookScript[] {
-  const allowed = new Set<string>(SHARED_HOOKS_BY_PLATFORM[platform]);
+  const declared = SHARED_HOOKS_BY_PLATFORM[platform];
+  if (declared.length === 0) return [];
+  const allowed = new Set<string>([...declared, SHARED_HOOK_RUNTIME_FILE]);
   return getSharedHookScripts().filter((h) => allowed.has(h.name));
 }

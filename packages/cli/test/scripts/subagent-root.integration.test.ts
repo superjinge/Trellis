@@ -17,11 +17,16 @@ describe("subagent hook Trellis root discovery (#635)", () => {
     base = fs.mkdtempSync(path.join(os.tmpdir(), "trellis-hook-root-"));
     root = path.join(base, "project");
     fs.mkdirSync(root);
+    const runtime = getSharedHookScripts().find(
+      (entry) => entry.name === "_hook_runtime.py",
+    );
     const hook = getSharedHookScripts().find(
       (entry) => entry.name === "inject-subagent-context.py",
     );
-    if (!hook) throw new Error("Missing generated subagent context hook");
+    if (!runtime || !hook) throw new Error("Missing generated subagent context hook");
+    writeFile(".claude/hooks/_hook_runtime.py", runtime.content);
     writeFile(".claude/hooks/inject-subagent-context.py", hook.content);
+    writeFile(".codex/hooks/_hook_runtime.py", runtime.content);
     writeFile(".codex/hooks/inject-subagent-context.py", hook.content);
   });
 

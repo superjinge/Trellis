@@ -2030,6 +2030,10 @@ describe("Antigravity 2.0 & CLI integration", () => {
     );
     fs.mkdirSync(path.dirname(globalHookPath), { recursive: true });
     fs.copyFileSync(
+      path.join(workspaceDir, ".agents", "hooks", "_hook_runtime.py"),
+      path.join(path.dirname(globalHookPath), "_hook_runtime.py"),
+    );
+    fs.copyFileSync(
       path.join(workspaceDir, ".agents", "hooks", "session-start.py"),
       globalHookPath,
     );
@@ -2090,7 +2094,7 @@ describe("Antigravity 2.0 & CLI integration", () => {
     const hooksDir = path.join(repoA, ".agents", "hooks");
     const globalHooksDir = path.join(fakeHome, ".gemini", "config", "hooks");
     fs.mkdirSync(globalHooksDir, { recursive: true });
-    for (const script of ["session-start.py", "inject-workflow-state.py"]) {
+    for (const script of ["_hook_runtime.py", "session-start.py", "inject-workflow-state.py"]) {
       fs.copyFileSync(
         path.join(hooksDir, script),
         path.join(globalHooksDir, script),

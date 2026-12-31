@@ -36,6 +36,7 @@ import {
 import { getAllHooks as getCodexHooks } from "../src/templates/codex/index.js";
 import { getAllHooks as getCopilotHooks } from "../src/templates/copilot/index.js";
 import {
+  getSharedHookRuntimeScript,
   getSharedHookScripts,
   SHARED_HOOKS_BY_PLATFORM,
 } from "../src/templates/shared-hooks/index.js";
@@ -2800,6 +2801,16 @@ describe("regression: current-task path normalization", () => {
     const absPath = path.join(tmpDir, relativePath);
     fs.mkdirSync(path.dirname(absPath), { recursive: true });
     fs.writeFileSync(absPath, content, "utf-8");
+    if (relativePath.endsWith(".py") && content.includes("import _hook_runtime")) {
+      const runtimePath = path.join(path.dirname(absPath), "_hook_runtime.py");
+      if (!fs.existsSync(runtimePath)) {
+        fs.writeFileSync(
+          runtimePath,
+          getSharedHookRuntimeScript().content,
+          "utf-8",
+        );
+      }
+    }
   }
 
   function writeLegacyCurrentTask(taskRef: string): void {
@@ -6760,6 +6771,17 @@ print(json.dumps({
         ),
         hookPath,
       );
+      fs.copyFileSync(
+        path.join(
+          __dirname,
+          "..",
+          "src",
+          "templates",
+          "shared-hooks",
+          "_hook_runtime.py",
+        ),
+        path.join(nonTrellisDir, "_hook_runtime.py"),
+      );
       const result = execSync(`${pythonCmd} ${JSON.stringify(hookPath)}`, {
         cwd: nonTrellisDir,
         input: JSON.stringify({ cwd: nonTrellisDir }),
@@ -7048,6 +7070,11 @@ print(json.dumps({
     expect(hookContent).toBeDefined();
     const hookPath = path.join(tmpDir, "hook.py");
     fs.writeFileSync(hookPath, hookContent as string, "utf-8");
+    fs.writeFileSync(
+      path.join(tmpDir, "_hook_runtime.py"),
+      getSharedHookRuntimeScript().content,
+      "utf-8",
+    );
 
     // Minimal fake jsonl with only seed
     const jsonlDir = path.join(tmpDir, "repo");
@@ -10487,7 +10514,7 @@ describe("regression: Gemini CLI 0.40.x template compatibility (#224)", () => {
     );
     const content = fs.readFileSync(hookPath, "utf-8");
     // The platform branch: `"BeforeAgent" if platform == "gemini"`
-    expect(content).toContain("platform = _detect_platform(data)");
+    expect(content).toContain("platform = _rt.detect_platform(data)");
     expect(content).toMatch(
       /"BeforeAgent"\s+if\s+platform\s*==\s*"gemini"\s+else\s+"UserPromptSubmit"/,
     );
@@ -10597,7 +10624,7 @@ describe("regression: Gemini CLI 0.40.x template compatibility (#224)", () => {
     // update integration suite covers platforms such as ZCode that share
     // `.agents/skills/` but must not trigger the legacy Codex backfill.
     const updateSrc = fs.readFileSync(
-      path.resolve(repoRoot, "packages/cli/src/commands/update.ts"),
+      path.resolve(repoRoot, "packages/cli/src/commands/update/template-collector.ts"),
       "utf-8",
     );
     // Must check for command-as-skill markers, not the bare
@@ -11833,10 +11860,30 @@ describe("regression: compat alias must not win platform detection", () => {
   // Observed on CodeBuddy IDE 4.10.4: `codebuddy_ae54840e….json` in
   // .trellis/.runtime/sessions/ next to `update-check-claude_ae54840e….marker`
   // — same session id, two different platform prefixes.
-  const HOOKS_WITH_DETECTION = ["inject-workflow-state.py", "session-start.py"];
+  const HOOKS_WITH_DETECTION = [
+    "inject-workflow-state.py",
+    "session-start.py",
+    "inject-subagent-context.py",
+  ];
+
+  it("_hook_runtime.py checks CLAUDE_PROJECT_DIR after every vendor key", () => {
+    const source = getSharedHookRuntimeScript().content;
+    const block = /env_map\s*=\s*\{([\s\S]*?)\}/.exec(source);
+    expect(block, "_hook_runtime.py: no env_map found").not.toBeNull();
+
+    const keys = [
+      ...(block?.[1] ?? "").matchAll(/"([A-Z_]+_PROJECT_DIR)"/g),
+    ].map((m) => m[1]);
+    expect(keys.length).toBeGreaterThan(3);
+    expect(
+      keys.indexOf("CLAUDE_PROJECT_DIR"),
+      `_hook_runtime.py: CLAUDE_PROJECT_DIR is a compat alias several hosts also set; ` +
+        `it must be checked last or they are all detected as claude`,
+    ).toBe(keys.length - 1);
+  });
 
   for (const hook of HOOKS_WITH_DETECTION) {
-    it(`${hook} checks CLAUDE_PROJECT_DIR after every vendor key`, () => {
+    it(`${hook} delegates platform detection to _rt.detect_platform`, () => {
       const source = fs.readFileSync(
         path.join(
           path.resolve(__dirname, ".."),
@@ -11845,18 +11892,7 @@ describe("regression: compat alias must not win platform detection", () => {
         ),
         "utf-8",
       );
-      const block = /env_map\s*=\s*\{([\s\S]*?)\}/.exec(source);
-      expect(block, `${hook}: no env_map found`).not.toBeNull();
-
-      const keys = [
-        ...(block?.[1] ?? "").matchAll(/"([A-Z_]+_PROJECT_DIR)"/g),
-      ].map((m) => m[1]);
-      expect(keys.length).toBeGreaterThan(3);
-      expect(
-        keys.indexOf("CLAUDE_PROJECT_DIR"),
-        `${hook}: CLAUDE_PROJECT_DIR is a compat alias several hosts also set; ` +
-          `it must be checked last or they are all detected as claude`,
-      ).toBe(keys.length - 1);
+      expect(source).toContain("_rt.detect_platform(");
     });
   }
 });

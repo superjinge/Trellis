@@ -205,6 +205,16 @@ path = Path(".trellis") / "scripts" / "task.py"
 path = ".trellis/scripts/task.py"
 ```
 
+### Shared Hooks Co-Located Runtime (`_hook_runtime.py`)
+
+All cross-hook helpers shared across `packages/cli/src/templates/shared-hooks/*.py` (`configure_windows_utf8`, `detect_platform`, `load_hook_input`, `is_usable_trellis_dir`, root/worktree discovery, `bootstrap_trellis_roots`, `resolve_active_task`, workflow health/selection checks) live in the single co-located module `_hook_runtime.py`:
+
+- **Automatic distribution**: `SHARED_HOOK_RUNTIME_FILE` (`_hook_runtime.py`) is shipped automatically alongside every platform's declared shared hooks by `getSharedHookScriptsForPlatform` whenever a platform declares at least one hook.
+- **Fast-path lean imports**: Keep `TRELLIS_HOOKS=0` / `TRELLIS_DISABLE_HOOKS=1` early-exit checks inside each hook entrypoint *before* importing `_hook_runtime`. Inside `_hook_runtime.py`, keep heavy stdlib modules (`subprocess`, `queue`, `threading`) lazily imported inside the functions that need them so non-trellis fast paths stay lean.
+- **Platform detection order**: `CLAUDE_PROJECT_DIR` must remain the final key in `env_map` inside `detect_platform` (enforced by `test/regression.test.ts`).
+- **Zero-duplicate invariant**: Hook scripts must not duplicate top-level helper `def` definitions across files (excluding `main`). Enforced permanently by an AST audit test in `packages/cli/test/templates/shared-hooks.test.ts`.
+- **Dogfood parity**: Keep all 4 dogfood hook dirs synced with `packages/cli/src/templates/shared-hooks/` — `.agents/hooks/`, `.claude/hooks/`, `.cursor/hooks/`, and `.codex/hooks/` (never overwrite the Codex-specific `.codex/hooks/session-start.py`).
+
 ---
 
 ## Task Lifecycle Hooks

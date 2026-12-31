@@ -125,6 +125,7 @@ function seedProject(root: string): void {
   const hooksDir = path.join(root, ".agents", "hooks");
   fs.mkdirSync(hooksDir, { recursive: true });
   for (const file of [
+    "_hook_runtime.py",
     "session-start.py",
     "inject-workflow-state.py",
     "inject-shell-session-context.py",
@@ -136,7 +137,7 @@ function seedProject(root: string): void {
   }
   const cursorHooksDir = path.join(root, ".cursor", "hooks");
   fs.mkdirSync(cursorHooksDir, { recursive: true });
-  for (const file of ["session-start.py", "inject-shell-session-context.py"]) {
+  for (const file of ["_hook_runtime.py", "session-start.py", "inject-shell-session-context.py"]) {
     fs.copyFileSync(
       path.join(SHARED_HOOKS_DIR, file),
       path.join(cursorHooksDir, file),

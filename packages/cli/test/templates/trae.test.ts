@@ -191,27 +191,39 @@ describe("trae getSettingsTemplate", () => {
 // must map a hook installed under .trae/ to the "trae" platform so the
 // breadcrumb is emitted with the right context (mirrors the .codex branch).
 describe("trae platform detection in shared inject-workflow-state.py", () => {
-  it("_detect_platform returns 'trae' for a .trae script path", () => {
+  it("delegates platform detection to _hook_runtime.py which returns 'trae' for a .trae script path", () => {
+    const runtimePath = path.join(
+      repoRoot,
+      "packages/cli/src/templates/shared-hooks/_hook_runtime.py",
+    );
     const hookPath = path.join(
       repoRoot,
       "packages/cli/src/templates/shared-hooks/inject-workflow-state.py",
     );
+    const runtime = fs.readFileSync(runtimePath, "utf-8");
     const content = fs.readFileSync(hookPath, "utf-8");
-    expect(content).toMatch(/if "\.trae" in script_parts:\s*\n\s*return "trae"/);
+    expect(runtime).toMatch(/if "\.trae" in script_parts:\s*\n\s*return "trae"/);
+    expect(content).toContain("_rt.detect_platform(");
   });
 });
 
 // session-start.py is also a shared hook for Trae; it must detect .trae paths
 // and TRAE_PROJECT_DIR env so the SessionStart context is emitted correctly.
 describe("trae platform detection in shared session-start.py", () => {
-  it("detects .trae directory and TRAE_PROJECT_DIR env", () => {
+  it("delegates platform detection to _hook_runtime.py for .trae directory and TRAE_PROJECT_DIR env", () => {
+    const runtimePath = path.join(
+      repoRoot,
+      "packages/cli/src/templates/shared-hooks/_hook_runtime.py",
+    );
     const hookPath = path.join(
       repoRoot,
       "packages/cli/src/templates/shared-hooks/session-start.py",
     );
+    const runtime = fs.readFileSync(runtimePath, "utf-8");
     const content = fs.readFileSync(hookPath, "utf-8");
-    expect(content).toMatch(/if "\.trae" in script_parts:\s*\n\s*return "trae"/);
-    expect(content).toContain("TRAE_PROJECT_DIR");
+    expect(runtime).toMatch(/if "\.trae" in script_parts:\s*\n\s*return "trae"/);
+    expect(runtime).toContain("TRAE_PROJECT_DIR");
+    expect(content).toContain("_rt.detect_platform(");
   });
 });
 

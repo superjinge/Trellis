@@ -46,6 +46,7 @@ describe("init + uninstall: manifest accuracy + homedir guard", () => {
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "trellis-overdelete-"));
     vi.spyOn(process, "cwd").mockReturnValue(tmpDir);
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: false }));
     vi.spyOn(console, "log").mockImplementation(noop);
     vi.spyOn(console, "error").mockImplementation(noop);
     vi.mocked(inquirer.prompt).mockResolvedValue({ proceed: true });
@@ -57,6 +58,7 @@ describe("init + uninstall: manifest accuracy + homedir guard", () => {
   });
 
   afterEach(() => {
+    vi.unstubAllGlobals();
     vi.restoreAllMocks();
     fs.rmSync(tmpDir, { recursive: true, force: true });
     delete process.env.TRELLIS_ALLOW_HOMEDIR;

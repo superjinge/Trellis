@@ -28,31 +28,20 @@ warnings.filterwarnings("ignore")
 
 import json
 import os
-import queue
 import re
 import shlex
 import subprocess
 import sys
-import threading
 from pathlib import Path
 from typing import Any, NoReturn
 
-# Hook hosts send UTF-8 JSON regardless of the process locale.
-_stdin_reconfigure = getattr(sys.stdin, "reconfigure", None)
-if callable(_stdin_reconfigure):
-    try:
-        _stdin_reconfigure(encoding="utf-8", errors="replace")
-    except (OSError, ValueError):
-        pass  # Non-fatal stdio encoding reconfiguration.
+_HOOK_DIR = str(Path(__file__).resolve().parent)
+if _HOOK_DIR not in sys.path:
+    sys.path.insert(0, _HOOK_DIR)
+import _hook_runtime as _rt  # type: ignore[import-not-found]
+_rt.configure_stdin_utf8()
 
-# IMPORTANT: Force stdout to use UTF-8 on Windows
-# This fixes UnicodeEncodeError when outputting non-ASCII characters
-if sys.platform.startswith("win"):
-    import io as _io
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
-    elif hasattr(sys.stdout, "detach"):
-        sys.stdout = _io.TextIOWrapper(sys.stdout.detach(), encoding="utf-8", errors="replace")  # type: ignore[union-attr]
+_rt.configure_windows_utf8(("stdout",))
 
 
 # =============================================================================
@@ -77,88 +66,6 @@ AGENTS_REQUIRE_TASK = (AGENT_IMPLEMENT, AGENT_CHECK)
 AGENTS_ALL = (AGENT_IMPLEMENT, AGENT_CHECK, AGENT_RESEARCH)
 
 
-_TRELLIS_PROJECT_MARKERS = frozenset(
-    {
-        "workflow.md",
-        "workflows",
-        "scripts",
-        "tasks",
-        "spec",
-        "config.yaml",
-        "workspace",
-        ".developer",
-        ".version",
-        ".template-hashes.json",
-        ".runtime",
-    }
-)
-_TRELLIS_GLOBAL_ONLY_ENTRIES = frozenset({"channels", "spec-inject", ".DS_Store"})
-
-
-def _is_usable_trellis_dir(cur: Path) -> bool:
-    trellis_dir = cur / DIR_WORKFLOW
-    if not trellis_dir.is_dir():
-        return False
-    try:
-        entries = {entry.name for entry in trellis_dir.iterdir()}
-    except OSError:
-        return False
-    try:
-        is_home = cur.resolve() == Path.home().resolve()
-    except (OSError, RuntimeError):
-        is_home = False
-    if is_home:
-        return bool(entries & _TRELLIS_PROJECT_MARKERS)
-    if (cur / ".git").is_file():
-        non_ds = entries - {".DS_Store"}
-        return bool(non_ds) and not non_ds.issubset(_TRELLIS_GLOBAL_ONLY_ENTRIES)
-    if entries and entries.issubset(_TRELLIS_GLOBAL_ONLY_ENTRIES):
-        return not bool(entries - {".DS_Store"})
-    return True
-
-
-def _probe_linked_main_worktree(cur: Path) -> Path | None:
-    try:
-        res_list = subprocess.run(
-            ["git", "-c", "i18n.logOutputEncoding=UTF-8", "worktree", "list", "--porcelain"],
-            cwd=str(cur),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=2,
-        )
-        res_top = subprocess.run(
-            ["git", "-c", "i18n.logOutputEncoding=UTF-8", "rev-parse", "--show-toplevel"],
-            cwd=str(cur),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=2,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    if res_list.returncode != 0 or res_top.returncode != 0:
-        return None
-    lines = res_list.stdout.splitlines()
-    if not lines or not lines[0].startswith("worktree "):
-        return None
-    for line in lines[1:]:
-        if not line.strip():
-            break
-        if line.strip() == "bare":
-            return None
-    try:
-        main_root = Path(lines[0][len("worktree ") :].strip()).resolve()
-        current_root = Path(res_top.stdout.strip()).resolve()
-    except (OSError, ValueError):
-        return None
-    if main_root == current_root:
-        return None
-    return main_root
-
-
 def _current_git_branch(repo_dir: Path) -> str | None:
     try:
         res = subprocess.run(
@@ -177,142 +84,6 @@ def _current_git_branch(repo_dir: Path) -> str | None:
     return res.stdout.strip() or None
 
 
-def _decode_file_uri_or_local_path(raw: str, base_dir: Path) -> Path | None:
-    val = raw.strip()
-    if not val:
-        return None
-    if val.startswith("file://"):
-        from urllib.parse import unquote, urlparse
-
-        parsed = urlparse(val)
-        decoded = unquote(parsed.path or "")
-        if sys.platform.startswith("win") and re.match(r"^/[A-Za-z]:/", decoded):
-            decoded = decoded[1:]
-        return Path(decoded) if decoded else None
-    if "://" in val or re.match(r"^[^/\\]+@[^/\\]+:", val):
-        return None
-    p = Path(val)
-    return p if p.is_absolute() else (base_dir / p)
-
-
-def _probe_local_clone_origin(cur: Path) -> Path | None:
-    git_dir = cur / ".git"
-    if not git_dir.is_dir():
-        return None
-    origin_candidates: list[Path] = []
-    alt_file = git_dir / "objects" / "info" / "alternates"
-    if alt_file.is_file():
-        try:
-            for raw_line in alt_file.read_text(encoding="utf-8", errors="replace").splitlines():
-                line = raw_line.strip()
-                if not line or line.startswith("#"):
-                    continue
-                alt_path = Path(line)
-                if not alt_path.is_absolute():
-                    alt_path = git_dir / "objects" / alt_path
-                try:
-                    alt_resolved = alt_path.resolve()
-                except OSError:
-                    continue
-                if alt_resolved.name == "objects" and alt_resolved.parent.name == ".git":
-                    origin_candidates.append(alt_resolved.parent.parent)
-                elif alt_resolved.is_dir():
-                    origin_candidates.append(alt_resolved)
-        except OSError:
-            pass  # Optional alternates probe; continue to config remote origin.
-
-    cfg_file = git_dir / "config"
-    if cfg_file.is_file():
-        try:
-            in_origin = False
-            for raw_line in cfg_file.read_text(encoding="utf-8", errors="replace").splitlines():
-                stripped = raw_line.strip()
-                if stripped.startswith("[") and stripped.endswith("]"):
-                    in_origin = stripped.lower() == '[remote "origin"]'
-                    continue
-                if in_origin and "=" in stripped:
-                    k, v = stripped.split("=", 1)
-                    if k.strip().lower() == "url":
-                        raw_url = v.strip().strip("\"'")
-                        local_p = _decode_file_uri_or_local_path(raw_url, cur)
-                        if local_p is not None:
-                            if local_p.name == ".git":
-                                local_p = local_p.parent
-                            origin_candidates.append(local_p)
-        except OSError:
-            pass  # Optional git config probe; fail open if unreadable.
-
-    for cand in origin_candidates:
-        try:
-            if not cand.is_dir():
-                continue
-        except OSError:
-            continue
-        walked = _walk_trellis_roots(cand, allow_clone_probe=False)
-        if walked is not None:
-            return walked[1]
-    return None
-
-
-def _walk_trellis_roots(
-    start: Path,
-    *,
-    allow_clone_probe: bool = True,
-) -> tuple[Path, Path, bool] | None:
-    try:
-        cur = start.resolve()
-    except OSError:
-        return None
-    while True:
-        if _is_usable_trellis_dir(cur):
-            return (cur, cur, True)
-        if (cur / ".git").is_file():
-            main_root = _probe_linked_main_worktree(cur)
-            if main_root is not None and (main_root / DIR_WORKFLOW).is_dir():
-                return (cur, main_root, False)
-        if allow_clone_probe and (cur / ".git").is_dir():
-            origin_trellis = _probe_local_clone_origin(cur)
-            if origin_trellis is not None:
-                return (cur, origin_trellis, False)
-        if cur == cur.parent:
-            return None
-        cur = cur.parent
-
-
-def _normalize_code_root(start: Path) -> Path:
-    try:
-        cur = start.resolve()
-    except OSError:
-        return start
-    base = cur
-    while True:
-        if _is_usable_trellis_dir(cur) or (cur / ".git").exists():
-            return cur
-        if cur == cur.parent:
-            return base
-        cur = cur.parent
-
-
-def _installed_hook_repo_candidate(argv0: str | Path | None = None) -> Path | None:
-    raw = Path(argv0 or sys.argv[0])
-    paths: list[Path] = [Path(os.path.abspath(str(raw)))]
-    try:
-        resolved = raw.resolve()
-        if resolved not in paths:
-            paths.append(resolved)
-    except OSError:
-        pass  # Ignore unresolvable argv0; lexical path still checked.
-    for candidate in paths:
-        parents = candidate.parents
-        if len(parents) >= 3 and parents[0].name == "hooks":
-            plat_dir = parents[1].name
-            if plat_dir == "copilot" and len(parents) >= 4 and parents[2].name == ".github":
-                return parents[3]
-            if plat_dir.startswith(".") and plat_dir not in (".", ".."):
-                return parents[2]
-    return None
-
-
 def find_repo_root(start_path: str) -> str | None:
     """
     Find the nearest Trellis workspace from start_path upwards.
@@ -324,92 +95,8 @@ def find_repo_root(start_path: str) -> str | None:
     Returns:
         Workspace root path, or None if not found
     """
-    found = _walk_trellis_roots(Path(start_path))
+    found = _rt.walk_trellis_roots(Path(start_path))
     return str(found[1]) if found is not None else None
-
-
-def _has_gemini_config_parts(parts: tuple[str, ...]) -> bool:
-    for idx in range(len(parts) - 1):
-        if parts[idx] == ".gemini" and parts[idx + 1] == "config":
-            return True
-    return False
-
-
-def _is_antigravity_script_path(argv0: str | Path | None = None) -> bool:
-    raw = Path(argv0 or sys.argv[0])
-    candidates = [raw]
-    try:
-        candidates.append(raw.resolve())
-    except OSError:
-        pass  # Unresolvable argv0; inspect lexical path components only.
-    for candidate in candidates:
-        parts = candidate.parts
-        if ".agents" in parts or ".agent" in parts or _has_gemini_config_parts(parts):
-            return True
-    return False
-
-
-def _is_antigravity_payload(input_data: dict) -> bool:
-    return (
-        isinstance(input_data.get("workspacePaths"), list)
-        or isinstance(input_data.get("artifactDirectoryPath"), str)
-        or isinstance(input_data.get("toolCall"), dict)
-        or input_data.get("hookEventName") in ("PreInvocation", "PostInvocation")
-    )
-
-
-def _detect_platform(input_data: dict) -> str | None:
-    if _hook_event_name(input_data) == "SubagentStart":
-        return "codex"
-    if isinstance(input_data.get("cursor_version"), str):
-        return "cursor"
-    if _is_antigravity_payload(input_data):
-        return "antigravity"
-    # CLAUDE_PROJECT_DIR is a compatibility alias that several hosts set
-    # alongside their own variable — CodeBuddy, ZCode and Trae all do. It must
-    # therefore be checked LAST, or every one of them is detected as claude and
-    # the context key becomes `claude_<their-session-id>`. That key does not
-    # match the session file `task.py start` wrote under the host's real name,
-    # so the sub-agent starts with no task context while the pointer exists on
-    # disk. Same fix as inject-workflow-state.py and session-start.py; this
-    # third copy was missed when those two were corrected.
-    env_map = {
-        "ANTIGRAVITY_PROJECT_DIR": "antigravity",
-        "ZCODE_PROJECT_DIR": "zcode",
-        "CURSOR_PROJECT_DIR": "cursor",
-        "CODEBUDDY_PROJECT_DIR": "codebuddy",
-        "FACTORY_PROJECT_DIR": "droid",
-        "GEMINI_PROJECT_DIR": "gemini",
-        "QODER_PROJECT_DIR": "qoder",
-        "KIRO_PROJECT_DIR": "kiro",
-        "COPILOT_PROJECT_DIR": "copilot",
-        "TRAE_PROJECT_DIR": "trae",
-        # Last: the shared alias, only meaningful once no vendor key matched.
-        "CLAUDE_PROJECT_DIR": "claude",
-    }
-    for env_name, platform in env_map.items():
-        if os.environ.get(env_name):
-            return platform
-    if _is_antigravity_script_path():
-        return "antigravity"
-    script_parts = set(Path(sys.argv[0]).parts)
-    if ".claude" in script_parts:
-        return "claude"
-    if ".cursor" in script_parts:
-        return "cursor"
-    if ".gemini" in script_parts:
-        return "gemini"
-    if ".qoder" in script_parts:
-        return "qoder"
-    if ".codebuddy" in script_parts:
-        return "codebuddy"
-    if ".factory" in script_parts:
-        return "droid"
-    if ".kiro" in script_parts:
-        return "kiro"
-    if ".zcode" in script_parts:
-        return "zcode"
-    return None
 
 
 def get_current_task(
@@ -431,7 +118,7 @@ def get_current_task(
     except Exception:
         return None
 
-    resolved_platform = platform or _detect_platform(input_data)
+    resolved_platform = platform or _rt.detect_platform(input_data, check_subagent_start=True)
     if fallback_requires_missing_identity and resolve_context_key(
         input_data,
         resolved_platform,
@@ -830,7 +517,7 @@ def _resolve_deep_audit_section(
         else:
             roots_found = None
             try:
-                roots_found = _walk_trellis_roots(Path(os.getcwd()))
+                roots_found = _rt.walk_trellis_roots(Path(os.getcwd()))
             except OSError:
                 roots_found = None
             if roots_found is not None:
@@ -1379,7 +1066,7 @@ def _resolve_effective_product_root(
         wt_p = Path(wt_path)
         try:
             if wt_p.is_dir() and (wt_p / ".git").is_file():
-                linked_main = _probe_linked_main_worktree(wt_p)
+                linked_main = _rt.probe_linked_main_worktree(wt_p)
                 if linked_main is not None and linked_main == trellis_p.resolve():
                     return str(wt_p.resolve())
         except OSError:
@@ -1553,7 +1240,6 @@ def get_finish_context(
     )
 
 
-
 def _git_constraint_line(workspace_mode: str = "inherit") -> str:
     if workspace_mode in ("share", "branch"):
         return (
@@ -1718,7 +1404,6 @@ Curated finish specs and task artifacts are already injected below. Do **not** r
 - Do **not** edit `.trellis/spec/` directly during check — report durable spec-update candidates back to the main session instead
 {git_rule}
 - Verify all acceptance criteria in `prd.md` and constraints in `design.md`/`implement.md` when present"""
-
 
 
 def get_research_context(
@@ -1909,16 +1594,9 @@ Provide structured search results including:
 {report_delivery}"""
 
 
-def _string_value(value: Any) -> str:
-    if isinstance(value, str):
-        stripped = value.strip()
-        return stripped
-    return ""
-
-
 def _hook_event_name(input_data: dict) -> str:
     """Return a hook event name from the documented snake/camel-case fields."""
-    return _string_value(
+    return _rt.string_value(
         input_data.get("hook_event_name") or input_data.get("hookEventName")
     )
 
@@ -1927,7 +1605,7 @@ def _codex_subagent_type(input_data: dict) -> str:
     """Return a Trellis Codex agent type only for a native start event."""
     if _hook_event_name(input_data) != "SubagentStart":
         return ""
-    agent_type = _string_value(
+    agent_type = _rt.string_value(
         input_data.get("agent_type") or input_data.get("agentType")
     )
     return agent_type if agent_type in AGENTS_ALL else ""
@@ -1973,17 +1651,17 @@ def _handle_codex_subagent_start(input_data: dict) -> None:
     a task from another Codex window when that parent id is absent or stale.
     """
     subagent_type = _codex_subagent_type(input_data)
-    parent_session_id = _string_value(input_data.get("session_id"))
+    parent_session_id = _rt.string_value(input_data.get("session_id"))
     if not subagent_type or not parent_session_id:
         return
 
     # Payload cwd first, then our own — some hosts (CodeBuddy IDE 4.10.4)
     # report "/" for every hook event. See inject-workflow-state.py.
     roots_found = None
-    for candidate in (_string_value(input_data.get("cwd")), os.getcwd()):
+    for candidate in (_rt.string_value(input_data.get("cwd")), os.getcwd()):
         if not candidate or candidate == "/":
             continue
-        roots_found = _walk_trellis_roots(Path(candidate))
+        roots_found = _rt.walk_trellis_roots(Path(candidate))
         if roots_found is not None:
             break
     if roots_found is None:
@@ -2076,7 +1754,7 @@ def _extract_subagent_name(value: Any) -> str:
     which can appear in hook JSON as either ``{"custom": {"name": "..."}}``
     or ``{"type": {"case": "custom", "value": {"name": "..."}}}``.
     """
-    direct = _string_value(value)
+    direct = _rt.string_value(value)
     if direct:
         return direct
 
@@ -2084,33 +1762,33 @@ def _extract_subagent_name(value: Any) -> str:
         return ""
 
     for key in ("name", "subagent_type_name", "subagentTypeName"):
-        direct = _string_value(value.get(key))
+        direct = _rt.string_value(value.get(key))
         if direct:
             return direct
 
     custom = value.get("custom")
     if isinstance(custom, dict):
-        custom_name = _string_value(custom.get("name"))
+        custom_name = _rt.string_value(custom.get("name"))
         if custom_name:
             return custom_name
 
     oneof = value.get("type")
     if isinstance(oneof, dict):
-        case_name = _string_value(oneof.get("case"))
+        case_name = _rt.string_value(oneof.get("case"))
         if case_name == "custom":
             nested_value = oneof.get("value")
             if isinstance(nested_value, dict):
-                custom_name = _string_value(nested_value.get("name"))
+                custom_name = _rt.string_value(nested_value.get("name"))
                 if custom_name:
                     return custom_name
         if case_name:
             return case_name
 
-    case_name = _string_value(value.get("case"))
+    case_name = _rt.string_value(value.get("case"))
     if case_name == "custom":
         nested_value = value.get("value")
         if isinstance(nested_value, dict):
-            custom_name = _string_value(nested_value.get("name"))
+            custom_name = _rt.string_value(nested_value.get("name"))
             if custom_name:
                 return custom_name
     if case_name:
@@ -2157,11 +1835,11 @@ def _parse_hook_input(input_data: dict) -> tuple[str, str, dict]:
     # Antigravity (2.0 / IDE / CLI): PreToolUse payload uses toolCall.{name,args}
     tool_call = input_data.get("toolCall")
     if isinstance(tool_call, dict):
-        tc_name = _string_value(tool_call.get("name"))
+        tc_name = _rt.string_value(tool_call.get("name"))
         tc_args = tool_call.get("args")
         if tc_name == "invoke_subagent" and isinstance(tc_args, dict):
             return (
-                _string_value(tc_args.get("TypeName")),
+                _rt.string_value(tc_args.get("TypeName")),
                 str(tc_args.get("Prompt", "")),
                 tc_args,
             )
@@ -2199,262 +1877,6 @@ def _parse_hook_input(input_data: dict) -> tuple[str, str, dict]:
     return "", "", tool_input
 
 
-def _load_hook_input() -> dict:
-    """Read hook JSON without trusting host runners to close stdin.
-
-    Kiro IDE `runCommand` and similar hook runners can leave stdin open while
-    sending no payload. A plain `json.load(sys.stdin)` then blocks forever.
-    Normal hook runners write the complete JSON payload and close stdin, so the
-    short daemon read preserves that path while failing closed to `{}` for
-    non-piping hosts. The abandoned daemon thread is safe: interpreter
-    shutdown discards daemon threads outright (threading docs), so the
-    process exits without waiting for the pipe.
-    """
-    result_queue: "queue.Queue[str | Exception]" = queue.Queue(maxsize=1)
-
-    def _read() -> None:
-        """Read all of stdin onto the queue; never raises."""
-        try:
-            result_queue.put(sys.stdin.read())
-        except Exception as exc:
-            result_queue.put(exc)
-
-    reader = threading.Thread(target=_read, daemon=True)
-    reader.start()
-    try:
-        raw = result_queue.get(timeout=0.2)
-    except queue.Empty:
-        return {}
-
-    if isinstance(raw, Exception):
-        return {}
-    try:
-        data = json.loads(raw) if raw.strip() else {}
-    except (json.JSONDecodeError, ValueError):
-        return {}
-    return data if isinstance(data, dict) else {}
-
-
-def _extract_agy_brain_workspace_candidates(hook_input: dict) -> list[Path]:
-    if not _is_antigravity_payload(hook_input):
-        return []
-    conv_brain_dir: Path | None = None
-    adp = hook_input.get("artifactDirectoryPath")
-    if isinstance(adp, str) and adp.strip():
-        cand = Path(adp.strip())
-        if (cand / ".system_generated").is_dir():
-            conv_brain_dir = cand
-    if conv_brain_dir is None:
-        tp = hook_input.get("transcriptPath") or hook_input.get("transcript_path")
-        if isinstance(tp, str) and tp.strip():
-            tp_path = Path(tp.strip())
-            if (
-                len(tp_path.parents) >= 3
-                and tp_path.parent.name == "logs"
-                and tp_path.parents[1].name == ".system_generated"
-                and tp_path.parents[1].is_dir()
-            ):
-                conv_brain_dir = tp_path.parents[2]
-    if conv_brain_dir is None:
-        return []
-
-    brain_root = conv_brain_dir.parent
-    worktrees_root: Path | None = None
-    try:
-        worktrees_root = (brain_root.parent / "worktrees").resolve()
-    except OSError:
-        worktrees_root = None
-
-    conv_id = hook_input.get("conversationId") or hook_input.get("conversation_id")
-    cur_id = conv_id.strip() if isinstance(conv_id, str) and conv_id.strip() else conv_brain_dir.name
-    visited: set[str] = {cur_id}
-    ancestors: list[str] = []
-    cur_dir = conv_brain_dir
-    for _ in range(8):
-        parent_id: str | None = None
-        for rel_dir in (".system_generated/messages/undelivered", ".system_generated/messages"):
-            msg_dir = cur_dir / rel_dir
-            if not msg_dir.is_dir():
-                continue
-            try:
-                msg_files = sorted(msg_dir.glob("*.json"))[:50]
-            except OSError:
-                continue
-            for mf in msg_files:
-                if mf.name == "read.json":
-                    continue
-                try:
-                    msg_data = json.loads(mf.read_text(encoding="utf-8"))
-                except (OSError, json.JSONDecodeError, UnicodeDecodeError):
-                    continue
-                if not isinstance(msg_data, dict):
-                    continue
-                sender = msg_data.get("sender")
-                if not isinstance(sender, str) or not sender.strip() or "/" in sender or sender == "system":
-                    continue
-                sender = sender.strip()
-                if (brain_root / sender / ".system_generated" / "subagents" / f"{cur_id}.json").is_file():
-                    parent_id = sender
-                    break
-            if parent_id:
-                break
-        if not parent_id or parent_id in visited:
-            break
-        visited.add(parent_id)
-        ancestors.append(parent_id)
-        cur_dir = brain_root / parent_id
-
-    out: list[Path] = []
-    for anc_id in reversed(ancestors):
-        sub_dir = brain_root / anc_id / ".system_generated" / "subagents"
-        if not sub_dir.is_dir():
-            continue
-        try:
-            sub_files = sorted(sub_dir.glob("*.json"))[:50]
-        except OSError:
-            continue
-        for sf in sub_files:
-            try:
-                sdata = json.loads(sf.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError, UnicodeDecodeError):
-                continue
-            if not isinstance(sdata, dict):
-                continue
-            uris = sdata.get("workspaceUris")
-            if not isinstance(uris, list):
-                continue
-            for u in uris:
-                if not isinstance(u, str):
-                    continue
-                decoded = _decode_file_uri_or_local_path(u, brain_root)
-                if decoded is None:
-                    continue
-                try:
-                    resolved = decoded.resolve()
-                except OSError:
-                    continue
-                if worktrees_root is not None:
-                    try:
-                        resolved.relative_to(worktrees_root)
-                        continue
-                    except ValueError:
-                        pass  # Path is outside ephemeral worktrees root; keep candidate.
-                if resolved not in out:
-                    out.append(resolved)
-    return out
-
-
-def _bootstrap_trellis_roots(
-    input_data: dict,
-) -> tuple[Path, Path, bool] | None:
-    candidates: list[Path] = []
-    raw_cwd = input_data.get("cwd")
-    if isinstance(raw_cwd, str) and raw_cwd.strip() and raw_cwd.strip() != "/":
-        candidates.append(Path(raw_cwd.strip()))
-    ws_paths = input_data.get("workspacePaths")
-    if isinstance(ws_paths, list):
-        for ws in ws_paths:
-            if isinstance(ws, str) and ws.strip() and ws.strip() != "/":
-                candidates.append(Path(ws.strip()))
-    try:
-        candidates.append(Path(os.getcwd()))
-    except OSError:
-        pass  # Process cwd unavailable; continue with remaining candidates.
-
-    for cand in candidates:
-        found = _walk_trellis_roots(cand)
-        if found is not None:
-            return found
-
-    fallback_code_root = (
-        _normalize_code_root(candidates[0]) if candidates else Path.cwd().resolve()
-    )
-    extra: list[Path] = list(_extract_agy_brain_workspace_candidates(input_data))
-    hook_repo = _installed_hook_repo_candidate()
-    if hook_repo is not None:
-        extra.append(hook_repo)
-    for tcand in extra:
-        found = _walk_trellis_roots(tcand)
-        if found is not None:
-            return (
-                fallback_code_root,
-                found[1],
-                _is_usable_trellis_dir(fallback_code_root),
-            )
-    return None
-
-
-def _ensure_scripts_on_path(trellis_root: Path | None) -> None:
-    if trellis_root is not None:
-        scripts_dir = trellis_root / DIR_WORKFLOW / "scripts"
-        if str(scripts_dir) not in sys.path:
-            sys.path.insert(0, str(scripts_dir))
-    try:
-        template_scripts = Path(__file__).resolve().parents[1] / "trellis" / "scripts"
-        if (template_scripts / "common").is_dir() and str(template_scripts) not in sys.path:
-            sys.path.append(str(template_scripts))
-    except OSError:
-        pass  # Ignore template sibling fallback errors.
-
-
-def _should_defer_global_antigravity_hook_fallback(
-    argv0: str | Path,
-    code_root: Path | None,
-    hook_name: str,
-) -> bool:
-    if code_root is None or not hook_name:
-        return False
-    expanded = Path(os.path.abspath(os.path.expanduser(str(argv0))))
-    for ws_dir_name in (".agents", ".agent"):
-        ws_dir = Path(os.path.abspath(str(code_root / ws_dir_name)))
-        if expanded == ws_dir or ws_dir in expanded.parents:
-            return False
-    candidates = [expanded]
-    try:
-        resolved_argv = expanded.resolve()
-        if resolved_argv != expanded:
-            candidates.append(resolved_argv)
-    except OSError:
-        pass  # Ignore unresolvable argv0; lexical check still runs.
-    if not any(_has_gemini_config_parts(c.parts) for c in candidates):
-        return False
-    for dir_name in (".agents", ".agent"):
-        hooks_json = code_root / dir_name / "hooks.json"
-        if not hooks_json.is_file():
-            continue
-        try:
-            parsed = json.loads(hooks_json.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
-            continue
-        if isinstance(parsed, dict):
-            entry = parsed.get(hook_name)
-            if not isinstance(entry, dict):
-                nested = parsed.get("hooks")
-                if isinstance(nested, dict):
-                    entry = nested.get(hook_name)
-            if isinstance(entry, dict) and entry.get("enabled") is not False:
-                return True
-    return False
-
-
-def _should_defer_global_hook(
-    trellis_root: Path,
-    code_root: Path,
-    hook_name: str,
-) -> bool:
-    _ensure_scripts_on_path(trellis_root)
-    try:
-        from common.antigravity import should_defer_global_antigravity_hook  # type: ignore[import-not-found]
-
-        return bool(
-            should_defer_global_antigravity_hook(sys.argv[0], code_root, hook_name)
-        )
-    except Exception:
-        return _should_defer_global_antigravity_hook_fallback(
-            sys.argv[0], code_root, hook_name
-        )
-
-
 def _has_explicit_context_identity(repo_root: str, input_data: dict) -> bool:
     """Return True when the hook input or env provides an explicit context key."""
     scripts_dir = Path(repo_root) / DIR_WORKFLOW / "scripts"
@@ -2464,7 +1886,7 @@ def _has_explicit_context_identity(repo_root: str, input_data: dict) -> bool:
         from common.active_task import resolve_context_key  # type: ignore[import-not-found]
     except Exception:
         return False
-    return resolve_context_key(input_data, platform=_detect_platform(input_data)) is not None
+    return resolve_context_key(input_data, platform=_rt.detect_platform(input_data, check_subagent_start=True)) is not None
 
 
 def _read_task_status(repo_root: str, task_dir: str) -> str | None:
@@ -2571,12 +1993,12 @@ def _extract_invoke_workspace_mode(input_data: dict) -> str:
     tool_call = input_data.get("toolCall")
     if not isinstance(tool_call, dict):
         return "inherit"
-    if _string_value(tool_call.get("name")) != "invoke_subagent":
+    if _rt.string_value(tool_call.get("name")) != "invoke_subagent":
         return "inherit"
     tc_args = tool_call.get("args")
     if not isinstance(tc_args, dict):
         return "inherit"
-    raw = (_string_value(tc_args.get("Workspace") or tc_args.get("workspace")) or "inherit").lower()
+    raw = (_rt.string_value(tc_args.get("Workspace") or tc_args.get("workspace")) or "inherit").lower()
     return raw if raw in ("share", "branch") else "inherit"
 
 
@@ -2588,18 +2010,18 @@ def _handle_antigravity_swarm(
     trellis_root: Path,
     task_lookup_input: dict,
 ) -> str | None:
-    if _string_value(tc_args.get("action")) != "add":
+    if _rt.string_value(tc_args.get("action")) != "add":
         return None
     brief = tc_args.get("brief")
     if not isinstance(brief, str) or not brief.strip():
         return None
     if "<!-- trellis-swarm-injected -->" in brief:
         return None
-    name = _string_value(tc_args.get("name"))
+    name = _rt.string_value(tc_args.get("name"))
     if name and re.match(r"^(monitor|narrator)(-\d+)?$", name, re.IGNORECASE):
         return None
 
-    _ensure_scripts_on_path(trellis_root)
+    _rt.ensure_scripts_on_path(trellis_root)
     repo_root = str(trellis_root)
     raw_task_dir = get_current_task(
         repo_root,
@@ -2642,11 +2064,11 @@ def _handle_antigravity_swarm(
 def main():
     """Rewrite the spawned sub-agent prompt with Trellis task context."""
     if os.environ.get("TRELLIS_HOOKS") == "0" or os.environ.get("TRELLIS_DISABLE_HOOKS") == "1":
-        if _is_antigravity_script_path():
+        if _rt.is_antigravity_script_path():
             print('{"decision": "ask"}')
         sys.exit(0)
 
-    input_data = _load_hook_input()
+    input_data = _rt.load_hook_input()
     if not isinstance(input_data, dict):
         sys.exit(0)
 
@@ -2659,8 +2081,8 @@ def main():
             pass  # Fail-open on Codex native SubagentStart.
         sys.exit(0)
 
-    platform = _detect_platform(input_data)
-    is_agy = platform == "antigravity" or _is_antigravity_script_path()
+    platform = _rt.detect_platform(input_data, check_subagent_start=True)
+    is_agy = platform == "antigravity" or _rt.is_antigravity_script_path()
 
     def _exit_noop() -> NoReturn:
         if is_agy:
@@ -2672,11 +2094,11 @@ def main():
     tool_call = input_data.get("toolCall")
     is_agy_swarm = (
         isinstance(tool_call, dict)
-        and _string_value(tool_call.get("name")) == "swarm"
+        and _rt.string_value(tool_call.get("name")) == "swarm"
     )
     if is_agy_swarm:
         tc_args = tool_call.get("args") if isinstance(tool_call, dict) else None
-        if not isinstance(tc_args, dict) or _string_value(tc_args.get("action")) != "add":
+        if not isinstance(tc_args, dict) or _rt.string_value(tc_args.get("action")) != "add":
             _exit_noop()
         brief_val = tc_args.get("brief")
         if (
@@ -2685,7 +2107,7 @@ def main():
             or "<!-- trellis-swarm-injected -->" in brief_val
         ):
             _exit_noop()
-        worker_name = _string_value(tc_args.get("name"))
+        worker_name = _rt.string_value(tc_args.get("name"))
         if worker_name and re.match(
             r"^(monitor|narrator)(-\d+)?$", worker_name, re.IGNORECASE
         ):
@@ -2698,10 +2120,10 @@ def main():
             _exit_noop()
 
     # Bootstrap Dual-Root (code_root, trellis_root, has_local_trellis_path)
-    bootstrapped = _bootstrap_trellis_roots(input_data)
+    bootstrapped = _rt.bootstrap_trellis_roots(_rt.collect_input_path_candidates(input_data), input_data)
     caller_child: Any = None
     if is_agy:
-        _ensure_scripts_on_path(bootstrapped[1] if bootstrapped is not None else None)
+        _rt.ensure_scripts_on_path(bootstrapped[1] if bootstrapped is not None else None)
         try:
             from common.antigravity import (  # type: ignore[import-not-found]
                 detect_antigravity_child,
@@ -2714,14 +2136,14 @@ def main():
                 if anc_roots is not None:
                     raw_cwd = input_data.get("cwd")
                     eff_code = (
-                        _normalize_code_root(Path(raw_cwd.strip()))
+                        _rt.normalize_code_root(Path(raw_cwd.strip()))
                         if isinstance(raw_cwd, str) and raw_cwd.strip() and raw_cwd.strip() != "/"
                         else anc_roots[0]
                     )
                     bootstrapped = (
                         eff_code,
                         anc_roots[1],
-                        _is_usable_trellis_dir(eff_code),
+                        _rt.is_usable_trellis_dir(eff_code),
                     )
         except Exception:
             caller_child = None
@@ -2730,7 +2152,7 @@ def main():
         _exit_noop()
 
     code_root_p, trellis_root_p, has_local_trellis_path = bootstrapped
-    _ensure_scripts_on_path(trellis_root_p)
+    _rt.ensure_scripts_on_path(trellis_root_p)
     try:
         from common.paths import find_trellis_roots  # type: ignore[import-not-found]
 
@@ -2742,7 +2164,7 @@ def main():
     except Exception:
         pass  # Keep bootstrapped dual-root tuple when common.paths lacks find_trellis_roots.
 
-    if is_agy and _should_defer_global_hook(
+    if is_agy and _rt.should_defer_global_hook(
         trellis_root_p, code_root_p, "trellis-subagent-context"
     ):
         _exit_noop()

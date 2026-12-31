@@ -1,6 +1,11 @@
+import { execFileSync } from "node:child_process";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
   SHARED_HOOKS_BY_PLATFORM,
+  SHARED_HOOK_RUNTIME_FILE,
+  getSharedHookRuntimeScript,
   getSharedHookScripts,
   getSharedHookScriptsForPlatform,
   type SharedHookName,
@@ -42,6 +47,7 @@ describe("shared-hooks capability table", () => {
       for (const h of hooks) distributed.add(h);
     }
     for (const hook of getSharedHookScripts()) {
+      if (hook.name === SHARED_HOOK_RUNTIME_FILE) continue;
       expect(
         distributed.has(hook.name),
         `${hook.name} exists under shared-hooks/ but no platform installs it — dead template`,
@@ -213,24 +219,56 @@ describe("shared-hooks capability table", () => {
     );
   });
 
-  it("getSharedHookScriptsForPlatform returns exactly the declared set per platform", () => {
+  it("getSharedHookScriptsForPlatform returns the declared set plus _hook_runtime.py per platform", () => {
     for (const platform of Object.keys(
       SHARED_HOOKS_BY_PLATFORM,
     ) as SharedHookPlatform[]) {
       const names = getSharedHookScriptsForPlatform(platform)
         .map((h) => h.name)
         .sort();
-      const expected = [...SHARED_HOOKS_BY_PLATFORM[platform]].sort();
+      const declared = SHARED_HOOKS_BY_PLATFORM[platform];
+      const expected =
+        declared.length > 0
+          ? [...declared, SHARED_HOOK_RUNTIME_FILE].sort()
+          : [];
       expect(names).toEqual(expected);
     }
+    expect(getSharedHookRuntimeScript().name).toBe(SHARED_HOOK_RUNTIME_FILE);
   });
 
-  it("shared-hooks directory only contains files enumerated by ALL_HOOK_FILES", () => {
+  it("shared-hooks directory only contains files enumerated by ALL_HOOK_FILES plus _hook_runtime.py", () => {
     // Guards against a new shared hook being added without the capability
     // table being updated.
     const actual = new Set(getSharedHookScripts().map((h) => h.name));
-    const expected = new Set(ALL_HOOK_FILES);
+    const expected = new Set<string>([...ALL_HOOK_FILES, SHARED_HOOK_RUNTIME_FILE]);
     expect(actual).toEqual(expected);
+  });
+
+  it("shared-hooks Python files have zero cross-file duplicated top-level helper defs (excluding main)", () => {
+    const sharedHooksDir = path.dirname(
+      fileURLToPath(new URL("../../src/templates/shared-hooks/index.ts", import.meta.url)),
+    );
+    const pyCmd = process.platform === "win32" ? "python" : "python3";
+    const audit = execFileSync(
+      pyCmd,
+      [
+        "-c",
+        [
+          "import ast, collections, json, pathlib, sys",
+          "hooks_dir = pathlib.Path(sys.argv[1])",
+          "fn_files = collections.defaultdict(list)",
+          "for f in sorted(hooks_dir.glob('*.py')):",
+          "    tree = ast.parse(f.read_text(encoding='utf-8'))",
+          "    for node in tree.body:",
+          "        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name != 'main':",
+          "            fn_files[node.name].append(f.name)",
+          "print(json.dumps({k: v for k, v in sorted(fn_files.items()) if len(v) > 1}))",
+        ].join("\n"),
+        sharedHooksDir,
+      ],
+      { encoding: "utf-8" },
+    );
+    expect(JSON.parse(audit.trim())).toEqual({});
   });
 
   it("shared hooks do not read legacy .current-task state", () => {
@@ -260,6 +298,7 @@ describe("shared-hooks capability table", () => {
 
   it("generated session and workflow-state hooks document fail-open exception suppression", () => {
     for (const name of [
+      SHARED_HOOK_RUNTIME_FILE,
       "session-start.py",
       "inject-workflow-state.py",
       "guard-workflow-write.py",

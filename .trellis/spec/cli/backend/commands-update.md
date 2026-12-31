@@ -54,6 +54,21 @@ Note that `force` / `skipAll` / `createNew` are mutually exclusive in spirit but
 
 ---
 
+## Module Structure
+
+`commands/update.ts` is a thin orchestrator and re-export facade preserving 100% of public and `@internal` exports. Implementation lives in 6 strictly acyclic sub-modules under `commands/update/`, alongside 3 unchanged sibling helpers (`update-backup.ts`, `update-diff.ts`, `update-legacy-skills.ts`):
+
+| Module | Responsibility |
+|---|---|
+| `update/types.ts` | Shared types (`UpdateOptions`, `FileChange`, `ChangeAnalysis`, `ConflictAction`, `SafeFileDeleteClassified`, `TemplateWriteResult`, `AggregatedMigrationMetadata`) |
+| `update/config-and-managed.ts` | Managed-block merging (`AGENTS.md`, Copilot instructions), `PROTECTED_PATHS`, `update.skip` parsing, additive `config.yaml` section extraction/append, scalar/registry/`statusLine` preservation |
+| `update/snapshot-backup.ts` | Full managed-dir snapshot backups, backup exclusions, `.version` read/write, npm latest check, symlink-safe recursive file scan |
+| `update/template-collector.ts` | `needsCodexUpgrade`, registry & platform template collection, symlink alias deduplication & stale hash pruning, `analyzeChanges`, `collectUnchangedFileHashRepairs`, summary printing |
+| `update/migrations-runner.ts` | `safe-file-delete` classification/execution, orphaned migration detection, `dirHasManifestEntries` ownership gate, `classifyMigrations`, depth-sorted `executeMigrations`, `renameTracesToJournal` |
+| `update/apply-and-reporting.ts` | Interactive conflict resolution, template write loop, `commitUpdatedHashes`, `createMigrationTaskIfNeeded` (strict `.developer` regex), version header, breaking-change gates/banners, final summary |
+
+---
+
 ## Split Topic Specs
 
 - [Update Plan Composition, Flags, Migration Triggers, Apply & Legacy Skill Cleanup](./commands-update/plan-flags-and-apply.md)

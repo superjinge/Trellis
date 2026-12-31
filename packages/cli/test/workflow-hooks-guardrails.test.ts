@@ -421,6 +421,10 @@ describe("workflow hooks, write guardrails, and cross-platform convergence", () 
     const ssHook = path.join(claudeHooksDir, "session-start.py");
     const wsHook = path.join(claudeHooksDir, "inject-workflow-state.py");
     fs.copyFileSync(
+      path.join(TEMPLATES_ROOT, "shared-hooks", "_hook_runtime.py"),
+      path.join(claudeHooksDir, "_hook_runtime.py"),
+    );
+    fs.copyFileSync(
       path.join(TEMPLATES_ROOT, "shared-hooks", "session-start.py"),
       ssHook,
     );

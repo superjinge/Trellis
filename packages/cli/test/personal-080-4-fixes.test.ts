@@ -234,6 +234,11 @@ describe("0.8.0-personal.4 core framework fixes", () => {
       );
       fs.mkdirSync(path.dirname(hookPath), { recursive: true });
       fs.writeFileSync(
+        path.join(path.dirname(hookPath), "_hook_runtime.py"),
+        getSharedHook("_hook_runtime.py"),
+        "utf-8",
+      );
+      fs.writeFileSync(
         hookPath,
         getSharedHook("inject-subagent-context.py"),
         "utf-8",
@@ -334,7 +339,10 @@ describe("0.8.0-personal.4 core framework fixes", () => {
       );
       fs.mkdirSync(path.dirname(hookPath), { recursive: true });
       fs.mkdirSync(path.dirname(claudeHookPath), { recursive: true });
+      const runtimeSrc = getSharedHook("_hook_runtime.py");
       const guardSrc = getSharedHook("guard-workflow-write.py");
+      fs.writeFileSync(path.join(path.dirname(hookPath), "_hook_runtime.py"), runtimeSrc, "utf-8");
+      fs.writeFileSync(path.join(path.dirname(claudeHookPath), "_hook_runtime.py"), runtimeSrc, "utf-8");
       fs.writeFileSync(hookPath, guardSrc, "utf-8");
       fs.writeFileSync(claudeHookPath, guardSrc, "utf-8");
 
@@ -440,6 +448,7 @@ describe("0.8.0-personal.4 core framework fixes", () => {
       // 1. Python hook
       const hookSrc = getSharedHook("inject-subagent-context.py");
       const hookPath = path.join(tmpDir, "inject-subagent-context.py");
+      fs.writeFileSync(path.join(tmpDir, "_hook_runtime.py"), getSharedHook("_hook_runtime.py"), "utf-8");
       fs.writeFileSync(hookPath, hookSrc, "utf-8");
 
       const pyCheck = spawnSync(
@@ -561,6 +570,11 @@ print("PY_OK")
         "inject-shell-session-context.py",
       );
       fs.mkdirSync(path.dirname(hookPath), { recursive: true });
+      fs.writeFileSync(
+        path.join(path.dirname(hookPath), "_hook_runtime.py"),
+        getSharedHook("_hook_runtime.py"),
+        "utf-8",
+      );
       fs.writeFileSync(
         hookPath,
         getSharedHook("inject-shell-session-context.py"),
@@ -794,11 +808,13 @@ ${workflowMdTemplate}`;
 
     beforeEach(() => {
       origCwd = process.cwd();
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: false }));
       vi.spyOn(console, "log").mockImplementation(() => undefined);
       vi.spyOn(console, "warn").mockImplementation(() => undefined);
     });
 
     afterEach(() => {
+      vi.unstubAllGlobals();
       process.chdir(origCwd);
     });
 
