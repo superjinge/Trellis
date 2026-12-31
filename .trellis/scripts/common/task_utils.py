@@ -245,13 +245,23 @@ def resolve_task_dir(target_dir: str, repo_root: Path) -> Path | None:
         print("Error: task directory is required", file=sys.stderr)
         return None
 
+    if "\x00" in target_dir:
+        print(f"Error: invalid task directory {target_dir!r}: contains NUL byte", file=sys.stderr)
+        return None
+
     normalized = target_dir.replace("\\", "/")
     while normalized.startswith("./"):
         normalized = normalized[2:]
 
     tasks_dir = get_tasks_dir(repo_root)
 
-    if Path(target_dir).is_absolute():
+    try:
+        is_abs = Path(target_dir).is_absolute()
+    except ValueError:
+        print(f"Error: invalid task directory {target_dir!r}", file=sys.stderr)
+        return None
+
+    if is_abs:
         candidate = Path(target_dir)
     elif "/" in normalized or normalized.startswith(".trellis"):
         # Relative path (contains path separator or starts with .trellis)
@@ -273,7 +283,7 @@ def resolve_task_dir(target_dir: str, repo_root: Path) -> Path | None:
         resolved = candidate.resolve()
         tasks_lexical = get_tasks_dir(repo_root.resolve())
         tasks_resolved = tasks_lexical.resolve()
-    except (OSError, RuntimeError) as e:
+    except (OSError, RuntimeError, ValueError) as e:
         print(f"Error: could not resolve task directory '{target_dir}': {e}", file=sys.stderr)
         return None
 

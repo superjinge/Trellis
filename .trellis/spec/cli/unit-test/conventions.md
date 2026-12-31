@@ -471,3 +471,15 @@ If production code starts using `tasks/.length === 0` as the discriminator betwe
 - Don't add `typeof` or `Array.isArray` checks in TypeScript tests
 - Don't duplicate the same assertion across multiple test files
 - Don't write tautological tests that just verify `x === x`
+
+---
+
+## Property-Based Tests & Cross-Repo Golden Contracts
+
+- **Deterministic seeding**: Pass a fixed seed (e.g., `Number(process.env.FC_SEED ?? 20261231)`) to `fast-check`, and `@settings(derandomize=True, ...)` to `hypothesis`, so failures reproduce identically in CI and locally.
+- **Locations**:
+  - Core TS: `packages/core/test/property/*.property.test.ts` (`fast-check` is `devDependencies`-only; `packages/core` keeps zero runtime deps).
+  - CLI TS: `packages/cli/test/property/*.property.test.ts` (and `golden-contracts.test.ts`).
+  - Python: `packages/cli/test/property/python/test_*_pbt.py` — **never** place Python tests under `.trellis/scripts/`, because `regression.test.ts` enforces exact `.py` file-set byte-parity with `packages/cli/src/templates/trellis/scripts/`. Run via:
+    `uv run --with pytest --with hypothesis pytest -v packages/cli/test/property/python`
+- **Cross-repo Golden Contracts**: Versioned fixtures (`schemaVersion: 1`) live at `contracts/golden/*.json` and must stay byte-identical with `trellis-hud/Tests/TrellisCoreTests/Fixtures/golden/*.json`. Both `packages/cli/test/property/golden-contracts.test.ts` and `trellis-hud` `GoldenContractTests.swift` enforce parity.

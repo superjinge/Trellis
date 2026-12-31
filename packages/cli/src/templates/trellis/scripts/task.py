@@ -59,7 +59,12 @@ from common.io import (
     write_json,
 )
 from common.task_utils import active_task_conflict, resolve_task_dir, run_task_hooks
-from common.tasks import iter_active_tasks, children_progress, display_task_status
+from common.tasks import (
+    iter_active_tasks,
+    children_progress,
+    display_task_status,
+    get_archived_task_names,
+)
 from common.workflow_check import (
     check_workflow_file,
     cmd_workflow_check,
@@ -658,9 +663,13 @@ def cmd_workflow(args: argparse.Namespace) -> int:
 # Command: list
 # =============================================================================
 
-def _display_status(t, all_statuses: dict) -> str:
+def _display_status(
+    t,
+    all_statuses: dict,
+    archived_names: set[str] | frozenset[str] | None = None,
+) -> str:
     """Return the status label to show for a task in `list` output."""
-    return display_task_status(t, all_statuses)
+    return display_task_status(t, all_statuses, archived_names=archived_names)
 
 
 def cmd_list(args: argparse.Namespace) -> int:
@@ -676,6 +685,7 @@ def cmd_list(args: argparse.Namespace) -> int:
     # Single pass: collect all tasks via shared iterator
     all_tasks = {t.dir_name: t for t in iter_active_tasks(tasks_dir)}
     all_statuses = {name: t.status for name, t in all_tasks.items()}
+    archived_names = get_archived_task_names(tasks_dir)
 
     if as_json:
         if filter_mine and not developer:
@@ -697,7 +707,7 @@ def cmd_list(args: argparse.Namespace) -> int:
                 "id": t.raw.get("id") or dir_name,
                 "title": t.title,
                 "status": t.status,
-                "display_status": _display_status(t, all_statuses),
+                "display_status": _display_status(t, all_statuses, archived_names),
                 "priority": t.priority,
                 "assignee": t.assignee or None,
                 "parent": t.parent,
@@ -717,8 +727,10 @@ def cmd_list(args: argparse.Namespace) -> int:
         print(colored("All active tasks:", Colors.BLUE))
     print()
 
-    # Display tasks hierarchically
+    # Display tasks hierarchically (cycle-safe: visited prevents recursion loops
+    # and the fallback sweep ensures detached cycles never disappear).
     count = 0
+    visited: set[str] = set()
 
     def _print_task(dir_name: str, indent: int = 0) -> None:
         """Print and count matching tasks, recursing through hidden ancestors.
@@ -726,6 +738,9 @@ def cmd_list(args: argparse.Namespace) -> int:
         Increase indentation only for visible ancestors in the task tree.
         """
         nonlocal count
+        if dir_name in visited:
+            return
+        visited.add(dir_name)
         t = all_tasks[dir_name]
 
         # Hidden ancestors must not hide matching descendants or add indentation.
@@ -744,7 +759,7 @@ def cmd_list(args: argparse.Namespace) -> int:
 
         # Children progress
         progress = children_progress(t.children, all_statuses)
-        status_label = _display_status(t, all_statuses)
+        status_label = _display_status(t, all_statuses, archived_names)
 
         # Package tag
         pkg_tag = f" @{t.package}" if t.package else ""
@@ -769,6 +784,11 @@ def cmd_list(args: argparse.Namespace) -> int:
         parent = all_tasks[dir_name].parent
         if not parent or parent not in all_tasks:
             _print_task(dir_name)
+
+    # Fallback sweep for any unvisited nodes (e.g. hand-edited detached cycles).
+    for dir_name in sorted(all_tasks.keys()):
+        if dir_name not in visited:
+            _print_task(dir_name, 0)
 
     if count == 0:
         if filter_mine:

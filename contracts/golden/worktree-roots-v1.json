@@ -1,0 +1,113 @@
+{
+  "schemaVersion": 1,
+  "contract": "worktree-roots",
+  "layouts": [
+    {
+      "id": "normal-main-repo",
+      "dirs": [
+        "main-repo/.git",
+        "main-repo/.trellis/tasks",
+        "main-repo/Sources"
+      ],
+      "files": {},
+      "symlinks": {},
+      "queries": [
+        { "path": "main-repo", "expectedCodeRoot": "main-repo", "expectedTrellisRoot": "main-repo", "expectedIsLinkedWorktree": false },
+        { "path": "main-repo/Sources", "expectedCodeRoot": "main-repo", "expectedTrellisRoot": "main-repo", "expectedIsLinkedWorktree": false }
+      ]
+    },
+    {
+      "id": "dual-root-linked-worktree",
+      "dirs": [
+        "main-repo/.git/worktrees/wt1",
+        "main-repo/.trellis/tasks",
+        "wt-dual/Sources/Feature"
+      ],
+      "files": {
+        "wt-dual/.git": "gitdir: ../main-repo/.git/worktrees/wt1\n",
+        "main-repo/.git/worktrees/wt1/commondir": "../..\n"
+      },
+      "symlinks": {},
+      "queries": [
+        { "path": "wt-dual", "expectedCodeRoot": "wt-dual", "expectedTrellisRoot": "main-repo", "expectedIsLinkedWorktree": true },
+        { "path": "wt-dual/Sources/Feature", "expectedCodeRoot": "wt-dual", "expectedTrellisRoot": "main-repo", "expectedIsLinkedWorktree": true }
+      ]
+    },
+    {
+      "id": "missing-commondir-fallback",
+      "dirs": [
+        "main-repo/.git/worktrees/wt-missing-cd",
+        "main-repo/.trellis/tasks",
+        "wt-no-cd"
+      ],
+      "files": {
+        "wt-no-cd/.git": "gitdir: ../main-repo/.git/worktrees/wt-missing-cd\n"
+      },
+      "symlinks": {},
+      "queries": [
+        { "path": "wt-no-cd", "expectedCodeRoot": "wt-no-cd", "expectedTrellisRoot": "main-repo", "expectedIsLinkedWorktree": true }
+      ]
+    },
+    {
+      "id": "empty-commondir-rejected",
+      "dirs": [
+        "main-repo/.git/worktrees/wt-empty-cd",
+        "main-repo/.trellis/tasks",
+        "wt-empty-cd"
+      ],
+      "files": {
+        "wt-empty-cd/.git": "gitdir: ../main-repo/.git/worktrees/wt-empty-cd\n",
+        "main-repo/.git/worktrees/wt-empty-cd/commondir": "   \n"
+      },
+      "symlinks": {},
+      "queries": [
+        { "path": "wt-empty-cd", "expectedCodeRoot": null, "expectedTrellisRoot": null, "expectedIsLinkedWorktree": false }
+      ]
+    },
+    {
+      "id": "submodule-excluded",
+      "dirs": [
+        "super-repo/.git/modules/sub",
+        "super-repo/.trellis/tasks",
+        "sub-module"
+      ],
+      "files": {
+        "sub-module/.git": "gitdir: ../super-repo/.git/modules/sub\n"
+      },
+      "symlinks": {},
+      "queries": [
+        { "path": "sub-module", "expectedCodeRoot": null, "expectedTrellisRoot": null, "expectedIsLinkedWorktree": false }
+      ]
+    },
+    {
+      "id": "symlinked-trellis-worktree",
+      "dirs": [
+        "main-repo/.git",
+        "main-repo/.trellis/tasks",
+        "wt-symlink"
+      ],
+      "files": {},
+      "symlinks": {
+        "wt-symlink/.trellis": "../main-repo/.trellis"
+      },
+      "queries": [
+        {
+          "path": "wt-symlink",
+          "expectedCodeRoot": "wt-symlink",
+          "expectedTrellisRoot": "main-repo",
+          "expectedIsLinkedWorktree": true,
+          "pythonNote": "paths.py only sets is_shared_main_trellis=true when .git is a linked-worktree file",
+          "expectedPythonCodeRoot": "wt-symlink",
+          "expectedPythonTrellisRoot": "wt-symlink",
+          "expectedPythonIsLinkedWorktree": false
+        }
+      ]
+    }
+  ],
+  "familyBoundaryCases": [
+    { "family": ["/tmp/repo"], "candidate": "/tmp/repo", "expected": true },
+    { "family": ["/tmp/repo"], "candidate": "/tmp/repo/Sources/A.swift", "expected": true },
+    { "family": ["/tmp/repo"], "candidate": "/tmp/repo-worktrees/a", "expected": false },
+    { "family": ["/tmp/repo"], "candidate": "/tmp/repo2", "expected": false }
+  ]
+}

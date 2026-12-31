@@ -34,6 +34,7 @@ from .tasks import (
     load_task,
     children_progress,
     display_task_status,
+    get_archived_task_names,
 )
 from .paths import (
     DIR_SCRIPTS,
@@ -778,6 +779,7 @@ def get_context_text(
     tasks_dir = get_tasks_dir(repo_root)
     all_tasks = {t.dir_name: t for t in iter_active_tasks(tasks_dir)}
     all_statuses = {name: t.status for name, t in all_tasks.items()}
+    archived_names = get_archived_task_names(tasks_dir)
 
     # Current task
     lines.append("## CURRENT TASK")
@@ -807,7 +809,9 @@ def get_context_text(
             )
             if ct:
                 lines.append(f"Name: {ct.name}")
-                lines.append(f"Status: {display_task_status(ct, all_statuses)}")
+                lines.append(
+                    f"Status: {display_task_status(ct, all_statuses, archived_names=archived_names)}"
+                )
                 lines.append(f"Created: {ct.raw.get('createdAt', 'unknown')}")
                 wt_path = ct.raw.get("worktree_path")
                 if isinstance(wt_path, str) and wt_path.strip():
@@ -832,12 +836,18 @@ def get_context_text(
     # Active tasks
     lines.append("## ACTIVE TASKS")
     task_count = 0
+    visited_tree: set[str] = set()
 
     def _print_task_tree(name: str, indent: int = 0) -> None:
         nonlocal task_count
+        if name in visited_tree:
+            return
+        visited_tree.add(name)
         t = all_tasks[name]
         progress = children_progress(t.children, all_statuses)
-        status_label = display_task_status(t, all_statuses)
+        status_label = display_task_status(
+            t, all_statuses, archived_names=archived_names
+        )
         prefix = "  " * indent
         lines.append(f"{prefix}- {name}/ ({status_label}){progress} @{t.assignee or '-'}")
         task_count += 1
@@ -846,8 +856,13 @@ def get_context_text(
                 _print_task_tree(child, indent + 1)
 
     for dir_name in sorted(all_tasks.keys()):
-        if not all_tasks[dir_name].parent:
+        parent = all_tasks[dir_name].parent
+        if not parent or parent not in all_tasks:
             _print_task_tree(dir_name)
+
+    for dir_name in sorted(all_tasks.keys()):
+        if dir_name not in visited_tree:
+            _print_task_tree(dir_name, 0)
 
     if task_count == 0:
         lines.append("(no active tasks)")
@@ -861,7 +876,9 @@ def get_context_text(
     for t in all_tasks.values():
         if t.assignee == developer and t.status != "done":
             progress = children_progress(t.children, all_statuses)
-            status_label = display_task_status(t, all_statuses)
+            status_label = display_task_status(
+                t, all_statuses, archived_names=archived_names
+            )
             lines.append(f"- [{t.priority}] {t.title} ({status_label}){progress}")
             my_task_count += 1
 
@@ -1051,11 +1068,14 @@ def get_context_text_record(
     all_tasks_list = list(iter_active_tasks(tasks_dir))
     all_tasks_map = {t.dir_name: t for t in all_tasks_list}
     all_statuses = {t.dir_name: t.status for t in all_tasks_list}
+    archived_names = get_archived_task_names(tasks_dir)
 
     for t in all_tasks_list:
         if t.assignee == developer:
             progress = children_progress(t.children, all_statuses)
-            status_label = display_task_status(t, all_statuses)
+            status_label = display_task_status(
+                t, all_statuses, archived_names=archived_names
+            )
             lines.append(f"- [{t.priority}] {t.title} ({status_label}){progress} — {t.dir_name}")
             my_task_count += 1
 
@@ -1103,7 +1123,9 @@ def get_context_text_record(
             )
             if ct:
                 lines.append(f"Name: {ct.name}")
-                lines.append(f"Status: {display_task_status(ct, all_statuses)}")
+                lines.append(
+                    f"Status: {display_task_status(ct, all_statuses, archived_names=archived_names)}"
+                )
                 wt_path = ct.raw.get("worktree_path")
                 if isinstance(wt_path, str) and wt_path.strip():
                     lines.append(f"Worktree: {wt_path.strip()}")

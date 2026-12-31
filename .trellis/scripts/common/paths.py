@@ -690,16 +690,22 @@ def resolve_task_ref(task_ref: str, repo_root: Path | None = None) -> Path | Non
     if repo_root is None:
         repo_root = get_repo_root()
 
+    if "\x00" in task_ref:
+        return None
+
     normalized = normalize_task_ref(task_ref)
     if not normalized:
         return None
 
     try:
         root = repo_root.resolve()
-    except OSError:
+    except (OSError, RuntimeError, ValueError):
         return None
 
-    path_obj = Path(normalized)
+    try:
+        path_obj = Path(normalized)
+    except ValueError:
+        return None
     if path_obj.is_absolute():
         candidate = path_obj
     elif normalized.startswith(f"{DIR_WORKFLOW}/"):
@@ -713,7 +719,7 @@ def resolve_task_ref(task_ref: str, repo_root: Path | None = None) -> Path | Non
     try:
         resolved = candidate.resolve()
         workflow_real = (root / DIR_WORKFLOW).resolve()
-    except OSError:
+    except (OSError, RuntimeError, ValueError):
         return None
 
     try:

@@ -69,6 +69,7 @@
     "@vitest/coverage-v8": "^4.0.18",
     "basedpyright": "^1.37.2",
     "eslint": "^9.18.0",
+    "fast-check": "^4.11.1",
     "prettier": "^3.4.2",
     "typescript": "^5.7.2",
     "typescript-eslint": "^8.21.0",

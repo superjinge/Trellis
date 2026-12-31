@@ -222,16 +222,22 @@ def resolve_task_ref(task_ref: str, repo_root: Path) -> Path | None:
     rather than imported because this module is loaded standalone — hooks add
     it to `sys.path` directly — so it stays zero-relative-import on purpose.
     """
+    if "\x00" in task_ref:
+        return None
+
     normalized = normalize_task_ref(task_ref)
     if not normalized:
         return None
 
     try:
         root = repo_root.resolve()
-    except OSError:
+    except (OSError, RuntimeError, ValueError):
         return None
 
-    path_obj = Path(normalized)
+    try:
+        path_obj = Path(normalized)
+    except ValueError:
+        return None
     if path_obj.is_absolute():
         candidate = path_obj
     elif normalized.startswith(f"{DIR_WORKFLOW}/"):
@@ -245,7 +251,7 @@ def resolve_task_ref(task_ref: str, repo_root: Path) -> Path | None:
     try:
         resolved = candidate.resolve()
         workflow_real = (root / DIR_WORKFLOW).resolve()
-    except OSError:
+    except (OSError, RuntimeError, ValueError):
         return None
 
     try:

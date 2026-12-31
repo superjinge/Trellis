@@ -1,0 +1,96 @@
+{
+  "schemaVersion": 1,
+  "contract": "task-hierarchy",
+  "displayStatusCases": [
+    {
+      "id": "planning-parent-in-progress-child",
+      "parent": { "dir": "12-00-epic", "status": "planning", "archived": false, "children": ["12-01-child"] },
+      "children": [
+        { "dir": "12-01-child", "status": "in_progress", "archived": false, "parent": "12-00-epic" }
+      ],
+      "expectedDisplayStatus": "active",
+      "expectedEffectivePhase": "execute",
+      "expectedCompleted": 0,
+      "expectedTotal": 1
+    },
+    {
+      "id": "planning-parent-all-planning-children",
+      "parent": { "dir": "12-10-epic", "status": "planning", "archived": false, "children": ["12-11-child"] },
+      "children": [
+        { "dir": "12-11-child", "status": "planning", "archived": false, "parent": "12-10-epic" }
+      ],
+      "expectedDisplayStatus": "planning",
+      "expectedEffectivePhase": "plan",
+      "expectedCompleted": 0,
+      "expectedTotal": 1
+    },
+    {
+      "id": "planning-parent-one-archived-one-planning",
+      "parent": { "dir": "12-20-epic", "status": "planning", "archived": false, "children": ["12-21-done", "12-22-todo"] },
+      "children": [
+        { "dir": "12-21-done", "status": "completed", "archived": true, "parent": "12-20-epic" },
+        { "dir": "12-22-todo", "status": "planning", "archived": false, "parent": "12-20-epic" }
+      ],
+      "expectedDisplayStatus": "active",
+      "expectedEffectivePhase": "execute",
+      "expectedCompleted": 1,
+      "expectedTotal": 2
+    },
+    {
+      "id": "planning-parent-all-children-archived",
+      "parent": { "dir": "12-30-epic", "status": "planning", "archived": false, "children": ["12-31-a", "12-32-b"] },
+      "children": [
+        { "dir": "12-31-a", "status": "completed", "archived": true, "parent": "12-30-epic" },
+        { "dir": "12-32-b", "status": "completed", "archived": true, "parent": "12-30-epic" }
+      ],
+      "expectedDisplayStatus": "active",
+      "expectedEffectivePhase": "finish",
+      "expectedCompleted": 2,
+      "expectedTotal": 2
+    },
+    {
+      "id": "planning-parent-unresolved-typo-only",
+      "parent": { "dir": "12-40-epic", "status": "planning", "archived": false, "children": ["12-41-missing"] },
+      "children": [],
+      "expectedDisplayStatus": "planning",
+      "expectedEffectivePhase": "plan",
+      "expectedCompleted": 0,
+      "expectedTotal": 1,
+      "pythonOnlySkipProgress": true
+    }
+  ],
+  "umbrellaWarningSuppression": {
+    "warningText": "Context manifests (implement.jsonl / check.jsonl) have no real entries",
+    "expectSuppressedForUmbrella": true
+  },
+  "cycleCases": [
+    {
+      "id": "two-node-cycle",
+      "nodes": [
+        { "dir": "12-50-a", "status": "planning", "assignee": "alice", "parent": "12-51-b", "children": ["12-51-b"] },
+        { "dir": "12-51-b", "status": "planning", "assignee": "alice", "parent": "12-50-a", "children": ["12-50-a"] }
+      ],
+      "expectedAllDirs": ["12-50-a", "12-51-b"]
+    },
+    {
+      "id": "self-parent",
+      "nodes": [
+        { "dir": "12-52-self", "status": "planning", "assignee": "alice", "parent": "12-52-self", "children": ["12-52-self"] }
+      ],
+      "expectedAllDirs": ["12-52-self"]
+    }
+  ],
+  "filterDescendantCase": {
+    "developer": "tester",
+    "nodes": [
+      { "dir": "12-60-root", "status": "in_progress", "assignee": "other", "parent": null, "children": ["12-61-match"] },
+      { "dir": "12-61-match", "status": "in_progress", "assignee": "tester", "parent": "12-60-root", "children": ["12-62-bridge"] },
+      { "dir": "12-62-bridge", "status": "in_progress", "assignee": "other", "parent": "12-61-match", "children": ["12-63-leaf"] },
+      { "dir": "12-63-leaf", "status": "in_progress", "assignee": "tester", "parent": "12-62-bridge", "children": [] }
+    ],
+    "expectedMineVisible": [
+      { "dir": "12-61-match", "indent": 2 },
+      { "dir": "12-63-leaf", "indent": 4 }
+    ]
+  }
+}

@@ -1,0 +1,54 @@
+{
+  "schemaVersion": 1,
+  "contract": "hook-events",
+  "stdoutPolicyCases": [
+    { "agent": "antigravity", "event": "PreToolUse", "expected": "{\"decision\":\"ask\"}" },
+    { "agent": "antigravity", "event": "pre_tool_use", "expected": "{\"decision\":\"ask\"}" },
+    { "agent": "antigravity", "event": "SessionStart", "expected": "{}" },
+    { "agent": "antigravity", "event": "PreInvocation", "expected": "{}" },
+    { "agent": "antigravity", "event": "PostToolUse", "expected": "{}" },
+    { "agent": "antigravity", "event": "Stop", "expected": "{}" },
+    { "agent": "cursor", "event": "SessionStart", "expected": "{}" },
+    { "agent": "claude", "event": "PreToolUse", "expected": null },
+    { "agent": "codex", "event": "PreToolUse", "expected": null }
+  ],
+  "classifyToolCases": [
+    { "toolName": "Bash", "command": "python3 .trellis/scripts/task.py create \"t\" -d \"d\"", "skill": "", "subagentType": null, "expected": "create" },
+    { "toolName": "Bash", "command": "python3 .trellis/scripts/task.py start 01-01-a", "skill": "", "subagentType": null, "expected": "activate" },
+    { "toolName": "Bash", "command": "python3 .trellis/scripts/task.py add-context 01-01-a implement a.md", "skill": "", "subagentType": null, "expected": "context" },
+    { "toolName": "Bash", "command": "python3 .trellis/scripts/task.py archive 01-01-a", "skill": "", "subagentType": null, "expected": "archive" },
+    { "toolName": "Bash", "command": "python3 .trellis/scripts/task.py rollback 01-01-a", "skill": "", "subagentType": null, "expected": "rollback" },
+    { "toolName": "Bash", "command": "python3 .trellis/scripts/get_context.py --mode packages", "skill": "", "subagentType": null, "expected": "context" },
+    { "toolName": "invoke_subagent", "command": "", "skill": "", "subagentType": "trellis-implement", "expected": "implement" },
+    { "toolName": "invoke_subagent", "command": "", "skill": "", "subagentType": "trellis-check", "expected": "check" },
+    { "toolName": "invoke_subagent", "command": "", "skill": "", "subagentType": "trellis-research", "expected": "research" },
+    { "toolName": "swarm", "command": "", "skill": "", "subagentType": null, "expected": "swarm" },
+    { "toolName": "Skill", "command": "", "skill": "trellis-decompose", "subagentType": null, "expected": "decompose" }
+  ],
+  "extractTaskDirCases": [
+    { "text": "cat .trellis/tasks/12-31-demo/prd.md", "expected": "12-31-demo" },
+    { "text": "type \"C:\\repo\\.trellis\\tasks\\12-30-win\\task.json\"", "expected": "12-30-win" },
+    { "text": "cat .trellis/tasks/archive/2026-12/12-01-old/prd.md", "expected": null },
+    { "text": "echo no task reference here", "expected": null }
+  ],
+  "timestampCases": [
+    { "raw": 1735600000, "expectedSeconds": 1735600000 },
+    { "raw": 1735600000123, "expectedSeconds": 1735600000 }
+  ],
+  "multiWorkspaceSelectionCases": [
+    {
+      "id": "longest-prefix-file-path",
+      "workspaceRoots": ["file:///tmp/ws-root", "file:///tmp/ws-root/sub-app"],
+      "filePath": "/tmp/ws-root/sub-app/src/main.ts",
+      "command": "",
+      "expectedRootSuffix": "ws-root/sub-app"
+    },
+    {
+      "id": "quoted-command-path",
+      "workspaceRoots": ["file:///tmp/ws-alpha", "file:///tmp/ws-beta"],
+      "filePath": null,
+      "command": "cat \"/tmp/ws-beta/Sources/App.swift\"",
+      "expectedRootSuffix": "ws-beta"
+    }
+  ]
+}

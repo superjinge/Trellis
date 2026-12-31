@@ -182,46 +182,57 @@ def resolve_context_path(
     Returns ``(resolved_candidate_path, None)`` on success, or
     ``(None, error_message)`` when the target resolves outside allowed roots.
     """
+    if "\x00" in raw_path:
+        return (
+            None,
+            f"Disallowed context path {raw_path!r}: contains NUL byte",
+        )
+
     effective_code_root = code_root if code_root is not None else trellis_root
     expanded = expand_user_path(raw_path)
-
-    if os.path.isabs(expanded):
-        candidate = Path(expanded)
-    else:
-        norm = expanded.replace("\\", "/")
-        while norm.startswith("./"):
-            norm = norm[2:]
-        if norm == DIR_WORKFLOW or norm.startswith(f"{DIR_WORKFLOW}/"):
-            candidate = trellis_root / expanded
-        else:
-            primary = effective_code_root / expanded
-            if primary.exists():
-                candidate = primary
-            else:
-                candidate = primary
-                for extra in extra_roots:
-                    extra_cand = extra / expanded
-                    if extra_cand.exists():
-                        candidate = extra_cand
-                        break
-                else:
-                    if effective_code_root != trellis_root:
-                        trellis_cand = trellis_root / expanded
-                        if trellis_cand.exists():
-                            candidate = trellis_cand
-
-    roots = (
-        tuple(allowed_roots)
-        if allowed_roots is not None
-        else resolve_allowed_context_roots(
-            trellis_root,
-            effective_code_root,
-            extra_roots=extra_roots,
+    if "\x00" in expanded:
+        return (
+            None,
+            f"Disallowed context path {raw_path!r}: contains NUL byte",
         )
-    )
+
     try:
+        if os.path.isabs(expanded):
+            candidate = Path(expanded)
+        else:
+            norm = expanded.replace("\\", "/")
+            while norm.startswith("./"):
+                norm = norm[2:]
+            if norm == DIR_WORKFLOW or norm.startswith(f"{DIR_WORKFLOW}/"):
+                candidate = trellis_root / expanded
+            else:
+                primary = effective_code_root / expanded
+                if primary.exists():
+                    candidate = primary
+                else:
+                    candidate = primary
+                    for extra in extra_roots:
+                        extra_cand = extra / expanded
+                        if extra_cand.exists():
+                            candidate = extra_cand
+                            break
+                    else:
+                        if effective_code_root != trellis_root:
+                            trellis_cand = trellis_root / expanded
+                            if trellis_cand.exists():
+                                candidate = trellis_cand
+
+        roots = (
+            tuple(allowed_roots)
+            if allowed_roots is not None
+            else resolve_allowed_context_roots(
+                trellis_root,
+                effective_code_root,
+                extra_roots=extra_roots,
+            )
+        )
         target_real = os.path.realpath(str(candidate))
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         return None, f"Could not resolve context path '{raw_path}': {exc}"
 
     if not is_real_path_contained(target_real, roots):
@@ -251,6 +262,7 @@ def discover_skill_file(
     """
     if (
         not skill_name
+        or "\x00" in skill_name
         or "/" in skill_name
         or "\\" in skill_name
         or skill_name in (".", "..")
@@ -314,7 +326,7 @@ def discover_skill_file(
             if not os.path.isfile(str(candidate)):
                 continue
             target_real = os.path.realpath(str(candidate))
-        except OSError:
+        except (OSError, ValueError):
             continue
         if is_real_path_contained(target_real, roots):
             return candidate

@@ -33,6 +33,7 @@ import {
 } from "../utils/template-hash.js";
 import { compareVersions } from "../utils/compare-versions.js";
 import { toPosix } from "../utils/posix.js";
+import { mergeTrellisGitignore } from "../utils/gitignore-merge.js";
 import { setupProxy } from "../utils/proxy.js";
 import { emptyTaskJson } from "../utils/task-json.js";
 
@@ -281,43 +282,6 @@ function buildCopilotInstructionsTemplate(cwd: string): string {
     COPILOT_INSTRUCTIONS_BLOCK_START,
     COPILOT_INSTRUCTIONS_BLOCK_END,
   );
-}
-
-/** Add missing bundled ignore rules without changing user rules or negations. */
-function mergeTrellisGitignore(existingContent: string): string {
-  const bom = existingContent.startsWith("\uFEFF") ? "\uFEFF" : "";
-  const existingRules = existingContent.slice(bom.length);
-  const existingLines = new Set(existingRules.split(/\r?\n/));
-  const hasUserNegations = [...existingLines].some((rule) =>
-    rule.startsWith("!"),
-  );
-  const directoryContentsRule = (line: string): string =>
-    `${line.slice(0, -1).includes("/") ? "" : "**/"}${line}**`;
-  const missingPatterns = gitignoreTemplate
-    .split(/\r?\n/)
-    .filter(
-      (line) =>
-        line.length > 0 &&
-        !line.startsWith("#") &&
-        !line.startsWith("!") &&
-        !existingLines.has(line) &&
-        !(line.endsWith("/") && existingLines.has(directoryContentsRule(line))),
-    )
-    .flatMap((line) => {
-      if (line.endsWith("/") && hasUserNegations) {
-        // Ignore contents while keeping directories traversable: Git cannot
-        // honor a descendant negation when its parent directory is excluded.
-        // This also permits basename/glob exceptions, without guessing which
-        // directories their patterns will match.
-        const contentsRule = directoryContentsRule(line);
-        return [contentsRule, `!${contentsRule}/`];
-      }
-      return [line];
-    });
-  if (missingPatterns.length === 0) return existingContent;
-  const newline = existingRules.includes("\r\n") ? "\r\n" : "\n";
-  // User negations remain later in the file, so their precedence is preserved.
-  return `${bom}# Trellis local state ignore rules${newline}${missingPatterns.join(newline)}${newline}${newline}${existingRules}`;
 }
 
 /** Match update.skip using the existing exact-path or directory-prefix rules. */

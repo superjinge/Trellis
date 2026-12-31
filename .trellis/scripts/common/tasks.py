@@ -97,20 +97,42 @@ def get_all_statuses(tasks_dir: Path) -> dict[str, str]:
     return {t.dir_name: t.status for t in iter_active_tasks(tasks_dir)}
 
 
+def get_archived_task_names(tasks_dir: Path) -> set[str]:
+    """Return directory names of archived tasks under ``tasks_dir/archive/<month>/``."""
+    archive_dir = tasks_dir / "archive"
+    if not archive_dir.is_dir():
+        return set()
+    names: set[str] = set()
+    try:
+        for month_dir in archive_dir.iterdir():
+            if not month_dir.is_dir():
+                continue
+            for task_dir in month_dir.iterdir():
+                if task_dir.is_dir():
+                    names.add(task_dir.name)
+    except OSError:
+        return names
+    return names
+
+
 def display_task_status(
     task: TaskInfo,
     all_statuses: dict[str, str],
+    archived_names: set[str] | frozenset[str] | None = None,
 ) -> str:
     """Return the display status label for a task.
 
     A parent task's stored status stays ``planning`` until someone runs
     ``task.py start`` on the parent directly, even while its children are
     actively being worked (#399 item 3). Show ``active`` instead when at least
-    one child is past ``planning``; the stored task.json status is untouched.
+    one active child is past ``planning`` or has been archived (when
+    ``archived_names`` is provided); the stored task.json status is untouched.
     """
     if task.status == "planning" and task.children:
         child_in_flight = any(
-            all_statuses.get(c) not in (None, "planning") for c in task.children
+            (c in all_statuses and all_statuses[c] != "planning")
+            or (archived_names is not None and c in archived_names)
+            for c in task.children
         )
         if child_in_flight:
             return "active"

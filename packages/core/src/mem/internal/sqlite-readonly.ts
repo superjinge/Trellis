@@ -146,12 +146,20 @@ function readVarint(
  * Decode a big-endian signed integer of `n` bytes (1,2,3,4,6,8) into a
  * JS number. Used for INTEGER column serial types.
  *
- * Like `readVarint`, this accumulates via multiplication (`* 256`) rather than
- * `<<`, which would wrap to int32 past 2³¹. For n=8 (serial type 6, the full
- * 64-bit INTEGER) values beyond 2⁵³ still lose precision — this is inherent to
- * JS numbers and acceptable here (ZCode never stores such large integers).
+ * Uses `BigInt` for `n > 6` so negative 64-bit integers within JS's safe
+ * integer range (`[-2^53+1, 2^53-1]`) never lose low bits while accumulating
+ * unsigned values near `2^64` in float64.
  */
 function readSignedBE(buf: Uint8Array, off: number, n: number): number {
+  if (n > 6) {
+    let val = 0n;
+    for (let i = 0; i < n; i++) {
+      val = (val << 8n) | BigInt(byteAt(buf, off + i));
+    }
+    const bits = BigInt(n * 8);
+    if (val >= 1n << (bits - 1n)) val -= 1n << bits;
+    return Number(val);
+  }
   let val = 0;
   for (let i = 0; i < n; i++) val = val * 256 + byteAt(buf, off + i);
   // Sign-extend if the high bit is set.
@@ -672,7 +680,7 @@ function decodeRecord(
   const headerLenInfo = readVarint(payload, 0);
   const headerLen = headerLenInfo.value;
   const headerEnd = headerLenInfo.next;
-  if (headerLen > payload.length) {
+  if (headerLen < headerEnd || headerLen > payload.length) {
     throw new SqliteParseError("record header length exceeds payload");
   }
 
@@ -681,6 +689,9 @@ function decodeRecord(
   let p = headerEnd;
   while (p < headerLen) {
     const st = readVarint(payload, p);
+    if (st.next > headerLen) {
+      throw new SqliteParseError("record serial type overflows header");
+    }
     serialTypes.push(st.value);
     p = st.next;
   }
@@ -688,19 +699,28 @@ function decodeRecord(
   // Decode body values.
   const values: unknown[] = [];
   let bodyOff = headerLen;
+  const ensureBytes = (len: number): void => {
+    if (len < 0 || bodyOff + len > payload.length) {
+      throw new SqliteParseError("record payload truncated");
+    }
+  };
   for (const st of serialTypes) {
     if (st === 0) {
       values.push(null);
     } else if (st <= 4) {
+      ensureBytes(st);
       values.push(readSignedBE(payload, bodyOff, st));
       bodyOff += st;
     } else if (st === 5) {
+      ensureBytes(6);
       values.push(readSignedBE(payload, bodyOff, 6));
       bodyOff += 6;
     } else if (st === 6) {
+      ensureBytes(8);
       values.push(readSignedBE(payload, bodyOff, 8));
       bodyOff += 8;
     } else if (st === 7) {
+      ensureBytes(8);
       // float64 big-endian
       const view = new DataView(
         payload.buffer,
@@ -716,11 +736,13 @@ function decodeRecord(
     } else if (st >= 12 && st % 2 === 0) {
       // BLOB
       const len = (st - 12) / 2;
+      ensureBytes(len);
       values.push(payload.subarray(bodyOff, bodyOff + len));
       bodyOff += len;
     } else if (st >= 13 && st % 2 === 1) {
       // TEXT
       const len = (st - 13) / 2;
+      ensureBytes(len);
       values.push(td.decode(payload.subarray(bodyOff, bodyOff + len)));
       bodyOff += len;
     } else {
@@ -967,79 +989,366 @@ function decodeLeafCell(
 
 // ---------- column-name recovery from CREATE TABLE sql ----------
 
-/**
- * Best-effort column-name extractor for `CREATE TABLE name (col1 TYPE, col2, ...)`.
- * Returns the list of column names in order, or `null` when parsing fails (the
- * caller then falls back to `col0`, `col1`, ...).
- *
- * Strategy: split the parenthesised body on top-level commas, then take the
- * first identifier of each segment as the column name. Segments whose first
- * identifier is a table-constraint keyword (PRIMARY KEY / UNIQUE / CHECK /
- * FOREIGN KEY / CONSTRAINT) are dropped — they are table-level constraints,
- * not columns.
- */
-function parseColumnNames(sql: string): string[] | null {
-  const cleaned = stripSqlLineComments(sql);
-  const open = cleaned.indexOf("(");
-  const close = cleaned.lastIndexOf(")");
-  if (open < 0 || close < 0 || close <= open) return null;
-  const body = cleaned.slice(open + 1, close);
-
-  const segments = splitTopLevelCommas(body);
-  const cols: string[] = [];
-  for (const seg of segments) {
-    const trimmed = seg.trim();
-    if (!trimmed) continue;
-    const ident = firstIdentifier(trimmed);
-    if (!ident) continue;
-    if (isConstraintKeyword(ident)) continue;
-    cols.push(ident);
-  }
-  return cols.length ? cols : null;
+interface ParsedColumnDef {
+  name: string;
+  rawSegment: string;
+  defaultValue: unknown;
+  isIntegerType: boolean;
+  isInlinePrimaryKey: boolean;
+  isInlinePrimaryKeyDesc: boolean;
 }
 
-/** Split on commas that are not inside any parenthesised group. */
-function splitTopLevelCommas(body: string): string[] {
-  const out: string[] = [];
-  let depth = 0;
-  let start = 0;
-  for (let i = 0; i <= body.length; i++) {
-    const ch = body[i];
-    if (ch === "(") depth++;
-    else if (ch === ")") depth = Math.max(0, depth - 1);
-    else if ((ch === "," && depth === 0) || i === body.length) {
-      out.push(body.slice(start, i));
-      start = i + 1;
+interface ParsedTableSchema {
+  columns: ParsedColumnDef[];
+  tablePrimaryKeyCols: string[];
+}
+
+/** Single-pass quote-aware SQL comment stripper replacing `-- ...` and
+ * `/* ... *\/` outside quotes/brackets with spaces (newlines preserved). */
+function stripSqlComments(sql: string): string {
+  let out = "";
+  let i = 0;
+  while (i < sql.length) {
+    const ch = sql[i];
+    const next = sql[i + 1];
+    if (ch === "-" && next === "-") {
+      while (i < sql.length && sql[i] !== "\n") i++;
+      out += " ";
+      continue;
     }
+    if (ch === "/" && next === "*") {
+      i += 2;
+      while (i < sql.length && !(sql[i] === "*" && sql[i + 1] === "/")) i++;
+      i = i < sql.length ? i + 2 : sql.length;
+      out += " ";
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === "`") {
+      const quote = ch;
+      out += ch;
+      i++;
+      while (i < sql.length) {
+        const cur = sql[i];
+        out += cur;
+        if (cur === quote) {
+          if (sql[i + 1] === quote) {
+            out += sql[i + 1];
+            i += 2;
+            continue;
+          }
+          i++;
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+    if (ch === "[") {
+      while (i < sql.length) {
+        const cur = sql[i];
+        out += cur;
+        i++;
+        if (cur === "]") break;
+      }
+      continue;
+    }
+    out += ch;
+    i++;
   }
   return out;
 }
 
-/** First identifier of a column-definition piece, handling quoted forms. */
-function firstIdentifier(piece: string): string | null {
-  const m = piece.match(
-    /^\s*(?:"([^"]+)"|`([^`]+)`|\[([^\]]+)\]|([A-Za-z_][A-Za-z0-9_$]*))/,
+/** Replace SQL comments and quoted string/identifier literals with spaces
+ * when scanning for structural keywords (e.g. `PRIMARY KEY`, `WITHOUT ROWID`). */
+function stripSqlLiterals(sql: string): string {
+  return stripSqlComments(sql).replace(
+    /'(?:''|[^'])*'|"(?:""|[^"])*"|`(?:``|[^`])*`|\[[^\]]*\]/g,
+    " ",
   );
-  if (!m) return null;
-  return m[1] ?? m[2] ?? m[3] ?? m[4] ?? null;
+}
+
+/** Find the matching top-level `(` ... `)` body inside comment-stripped SQL,
+ * ignoring parens inside string literals or quoted identifiers. */
+function findTableBodyRange(cleaned: string): { open: number; close: number } | null {
+  let open = -1;
+  let close = -1;
+  let depth = 0;
+  let i = 0;
+  while (i < cleaned.length) {
+    const ch = cleaned[i];
+    if (ch === "'" || ch === '"' || ch === "`") {
+      const quote = ch;
+      i++;
+      while (i < cleaned.length) {
+        if (cleaned[i] === quote) {
+          if (cleaned[i + 1] === quote) {
+            i += 2;
+            continue;
+          }
+          i++;
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+    if (ch === "[") {
+      i++;
+      while (i < cleaned.length && cleaned[i] !== "]") i++;
+      i++;
+      continue;
+    }
+    if (ch === "(") {
+      if (open < 0) open = i;
+      depth++;
+    } else if (ch === ")" && depth > 0) {
+      depth--;
+      if (depth === 0 && open >= 0) {
+        close = i;
+        break;
+      }
+    }
+    i++;
+  }
+  if (open < 0 || close <= open) return null;
+  return { open, close };
+}
+
+/** Split on commas outside parentheses and outside quotes/brackets. */
+function splitTopLevelCommas(body: string): string[] {
+  const out: string[] = [];
+  let depth = 0;
+  let start = 0;
+  let i = 0;
+  while (i < body.length) {
+    const ch = body[i];
+    if (ch === "'" || ch === '"' || ch === "`") {
+      const quote = ch;
+      i++;
+      while (i < body.length) {
+        if (body[i] === quote) {
+          if (body[i + 1] === quote) {
+            i += 2;
+            continue;
+          }
+          i++;
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+    if (ch === "[") {
+      i++;
+      while (i < body.length && body[i] !== "]") i++;
+      i++;
+      continue;
+    }
+    if (ch === "(") depth++;
+    else if (ch === ")") depth = Math.max(0, depth - 1);
+    else if (ch === "," && depth === 0) {
+      out.push(body.slice(start, i));
+      start = i + 1;
+    }
+    i++;
+  }
+  out.push(body.slice(start));
+  return out;
+}
+
+/** Parse the leading identifier token (and its end index), unescaping doubled
+ * delimiters (`""` → `"`, `` `` `` → `` ` ``). */
+function firstIdentifierToken(
+  piece: string,
+): { value: string; end: number } | null {
+  let i = 0;
+  while (i < piece.length && /\s/.test(piece[i] ?? "")) i++;
+  if (i >= piece.length) return null;
+  const ch = piece[i];
+  if (ch === '"' || ch === "`") {
+    const quote = ch;
+    let value = "";
+    i++;
+    while (i < piece.length) {
+      const cur = piece[i];
+      if (cur === quote) {
+        if (piece[i + 1] === quote) {
+          value += quote;
+          i += 2;
+          continue;
+        }
+        return { value, end: i + 1 };
+      }
+      value += cur;
+      i++;
+    }
+    return null;
+  }
+  if (ch === "[") {
+    const close = piece.indexOf("]", i + 1);
+    if (close < 0) return null;
+    return { value: piece.slice(i + 1, close), end: close + 1 };
+  }
+  const match = piece.slice(i).match(/^([A-Za-z_][A-Za-z0-9_$]*)/);
+  if (!match?.[1]) return null;
+  return { value: match[1], end: i + match[1].length };
 }
 
 function isConstraintKeyword(id: string): boolean {
   return /^(primary|unique|check|foreign|constraint)$/i.test(id);
 }
 
-/** Strip SQL line/block comments and string/identifier literals (replacing
- * them with spaces) when checking trailing table options like `WITHOUT ROWID`. */
-function stripSqlCommentsAndLiterals(sql: string): string {
-  return sql.replace(
-    /--[^\n]*|\/\*[\s\S]*?\*\/|'(?:''|[^'])*'|"(?:""|[^"])*"|`(?:``|[^`])*`|\[[^\]]*\]/g,
-    " ",
-  );
+/** Extract a literal SQL `DEFAULT` value (string, number, or null). Dynamic
+ * expressions like `CURRENT_TIMESTAMP` or `(expr)` fall back to `null`. */
+function parseDefaultLiteral(restAfterIdent: string): unknown {
+  const sanitized = stripSqlLiterals(restAfterIdent);
+  const m = sanitized.match(/\bdefault\b/i);
+  if (m?.index === undefined) return null;
+  // Locate the matching `DEFAULT` keyword in the raw (comment-stripped) text.
+  let idx = 0;
+  while (idx < restAfterIdent.length) {
+    const ch = restAfterIdent[idx];
+    if (ch === "'" || ch === '"' || ch === "`") {
+      const quote = ch;
+      idx++;
+      while (idx < restAfterIdent.length) {
+        if (restAfterIdent[idx] === quote) {
+          if (restAfterIdent[idx + 1] === quote) {
+            idx += 2;
+            continue;
+          }
+          idx++;
+          break;
+        }
+        idx++;
+      }
+      continue;
+    }
+    if (ch === "[") {
+      const close = restAfterIdent.indexOf("]", idx + 1);
+      idx = close < 0 ? restAfterIdent.length : close + 1;
+      continue;
+    }
+    const kw = restAfterIdent.slice(idx).match(/^default(?![A-Za-z0-9_$])/i);
+    if (kw) {
+      const prev = idx > 0 ? restAfterIdent[idx - 1] ?? "" : "";
+      if (!/[A-Za-z0-9_$]/.test(prev)) {
+        const afterKw = restAfterIdent.slice(idx + kw[0].length).trimStart();
+        if (afterKw.startsWith("'")) {
+          let s = "";
+          let j = 1;
+          while (j < afterKw.length) {
+            if (afterKw[j] === "'") {
+              if (afterKw[j + 1] === "'") {
+                s += "'";
+                j += 2;
+                continue;
+              }
+              return s;
+            }
+            s += afterKw[j];
+            j++;
+          }
+          return null;
+        }
+        if (/^null\b/i.test(afterKw)) return null;
+        if (/^true\b/i.test(afterKw)) return 1;
+        if (/^false\b/i.test(afterKw)) return 0;
+        const numMatch = afterKw.match(
+          /^([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)(?![A-Za-z0-9_$])/,
+        );
+        if (numMatch?.[1]) {
+          const parsed = Number(numMatch[1]);
+          return Number.isFinite(parsed) ? parsed : null;
+        }
+        return null;
+      }
+    }
+    idx++;
+  }
+  return null;
+}
+
+/** Parse column definitions and table-level PRIMARY KEY clauses from a
+ * `CREATE TABLE` statement using comment- and quote-aware scanning. */
+function parseTableSchema(sql: string): ParsedTableSchema | null {
+  const cleaned = stripSqlComments(sql);
+  const range = findTableBodyRange(cleaned);
+  if (!range) return null;
+  const body = cleaned.slice(range.open + 1, range.close);
+
+  const columns: ParsedColumnDef[] = [];
+  const tablePrimaryKeyCols: string[] = [];
+
+  for (const rawSeg of splitTopLevelCommas(body)) {
+    const seg = rawSeg.trim();
+    if (!seg) continue;
+    const identTok = firstIdentifierToken(seg);
+    if (!identTok) continue;
+    const ident = identTok.value;
+
+    // Check table-level `[CONSTRAINT name] PRIMARY KEY (...)`
+    if (isConstraintKeyword(ident)) {
+      const sanitizedSeg = stripSqlLiterals(seg);
+      if (
+        /^(?:constraint\s+\S+\s+)?primary\s+key\s*\(/i.test(sanitizedSeg) ||
+        /^constraint\s+primary\s+key\s*\(/i.test(sanitizedSeg)
+      ) {
+        const pkRange = findTableBodyRange(seg);
+        if (pkRange) {
+          const pkBody = seg.slice(pkRange.open + 1, pkRange.close);
+          for (const pkPart of splitTopLevelCommas(pkBody)) {
+            const trimmedPart = pkPart.trim();
+            const pkTok = firstIdentifierToken(trimmedPart);
+            if (pkTok && !tablePrimaryKeyCols.includes(pkTok.value)) {
+              tablePrimaryKeyCols.push(pkTok.value);
+            }
+          }
+        }
+      }
+      continue;
+    }
+
+    const rest = seg.slice(identTok.end);
+    const restNoLit = stripSqlLiterals(rest);
+    const typeDecl = restNoLit
+      .trimStart()
+      .split(
+        /\b(?:primary|not|null|unique|check|default|collate|references|generated|as|constraint)\b/i,
+        1,
+      )[0]
+      ?.trim() ?? "";
+    const isExactInteger = typeDecl.toLowerCase() === "integer";
+    const isInlinePrimaryKey = /\bprimary\s+key\b/i.test(restNoLit);
+    const isInlinePrimaryKeyDesc =
+      isInlinePrimaryKey && /\bprimary\s+key\s+desc\b/i.test(restNoLit);
+
+    columns.push({
+      name: ident,
+      rawSegment: seg,
+      defaultValue: parseDefaultLiteral(rest),
+      isIntegerType: Boolean(isExactInteger),
+      isInlinePrimaryKey,
+      isInlinePrimaryKeyDesc,
+    });
+  }
+
+  return columns.length ? { columns, tablePrimaryKeyCols } : null;
+}
+
+/**
+ * Best-effort column-name extractor for `CREATE TABLE name (col1 TYPE, col2, ...)`.
+ * Returns the list of column names in order, or `null` when parsing fails (the
+ * caller then falls back to `col0`, `col1`, ...).
+ */
+function parseColumnNames(sql: string): string[] | null {
+  const schema = parseTableSchema(sql);
+  return schema ? schema.columns.map((c) => c.name) : null;
 }
 
 function isWithoutRowidTable(sql: string): boolean {
   if (!sql) return false;
-  const cleaned = stripSqlCommentsAndLiterals(sql);
+  const cleaned = stripSqlLiterals(sql);
   const close = cleaned.lastIndexOf(")");
   if (close < 0) return false;
   const tail = cleaned.slice(close + 1);
@@ -1054,34 +1363,17 @@ function withoutRowidRecordColumns(
   declaredColumns: string[] | null,
 ): string[] | null {
   if (!declaredColumns || !sql) return declaredColumns;
-  const cleaned = stripSqlLineComments(sql).replace(/\/\*[\s\S]*?\*\//g, " ");
-  const open = cleaned.indexOf("(");
-  const close = cleaned.lastIndexOf(")");
-  if (open < 0 || close <= open) return declaredColumns;
-  const body = cleaned.slice(open + 1, close);
-  const pkCols: string[] = [];
+  const schema = parseTableSchema(sql);
+  if (!schema) return declaredColumns;
 
-  for (const rawSeg of splitTopLevelCommas(body)) {
-    const seg = rawSeg.trim();
-    if (!seg) continue;
-    const tablePkMatch = seg.match(
-      /^(?:constraint\s+(?:"[^"]+"|`[^`]+`|\[[^\]]+\]|[A-Za-z_][A-Za-z0-9_$]*)\s+)?primary\s+key\s*\(([\s\S]+)\)/i,
-    );
-    if (tablePkMatch?.[1]) {
-      for (const pkPart of splitTopLevelCommas(tablePkMatch[1])) {
-        const pkIdent = firstIdentifier(pkPart.trim());
-        if (pkIdent && !pkCols.includes(pkIdent)) pkCols.push(pkIdent);
-      }
-      continue;
-    }
-    const colIdent = firstIdentifier(seg);
-    if (!colIdent || isConstraintKeyword(colIdent)) continue;
-    if (/\bprimary\s+key\b/i.test(seg) && !pkCols.includes(colIdent)) {
-      pkCols.push(colIdent);
+  const pkCols: string[] = [...schema.tablePrimaryKeyCols];
+  for (const col of schema.columns) {
+    if (col.isInlinePrimaryKey && !pkCols.includes(col.name)) {
+      pkCols.push(col.name);
     }
   }
-
   if (pkCols.length === 0) return declaredColumns;
+
   const lowerDeclared = new Map(
     declaredColumns.map((col) => [col.toLowerCase(), col]),
   );
@@ -1204,31 +1496,31 @@ export function openSqliteReadOnly(mainPath: string): SqliteReadOnly {
 
   /** Find the column index that is `INTEGER PRIMARY KEY` (the rowid alias), or
    * -1 if none. SQLite stores NULL in that column's record slot and the real
-   * value in the cell rowid; we splice it back so callers see correct values. */
+   * value in the cell rowid; we splice it back so callers see correct values.
+   * Per SQLite spec, inline `INTEGER PRIMARY KEY DESC` is NOT a rowid alias,
+   * while single-column table-level `PRIMARY KEY (col)` on exact `INTEGER` IS. */
   function rowidAliasIndex(
-    table: SqliteTableInfo,
+    schema: ParsedTableSchema | null,
     columns: string[] | null,
   ): number {
-    if (!table.sql || !columns) return -1;
-    const cleaned = stripSqlLineComments(table.sql);
-    const open = cleaned.indexOf("(");
-    const close = cleaned.lastIndexOf(")");
-    if (open < 0 || close < 0) return -1;
-    const body = cleaned.slice(open + 1, close);
-    const segments = splitTopLevelCommas(body);
-    let idx = 0;
-    for (const seg of segments) {
-      const trimmed = seg.trim();
-      const ident = firstIdentifier(trimmed);
-      if (!ident || isConstraintKeyword(ident)) continue;
-      // Match "INTEGER PRIMARY KEY" anywhere in this column definition (case-
-      // insensitive). The trailing \b guards against a false positive on
-      // something like `PRIMARY KEYDESC`. (`WITHOUT ROWID` tables bypass this
-      // helper and use `withoutRowidRecordColumns` instead.)
-      if (/integer\s+primary\s+key\b/i.test(trimmed)) {
-        return idx;
+    if (!schema || !columns) return -1;
+    for (let idx = 0; idx < schema.columns.length; idx++) {
+      const col = schema.columns[idx];
+      if (!col) continue;
+      if (col.isIntegerType && col.isInlinePrimaryKey) {
+        return col.isInlinePrimaryKeyDesc ? -1 : idx;
       }
-      idx++;
+    }
+    if (schema.tablePrimaryKeyCols.length === 1) {
+      const pkName = schema.tablePrimaryKeyCols[0]?.toLowerCase();
+      if (pkName) {
+        const idx = schema.columns.findIndex(
+          (col) => col.name.toLowerCase() === pkName,
+        );
+        if (idx >= 0 && schema.columns[idx]?.isIntegerType) {
+          return idx;
+        }
+      }
     }
     return -1;
   }
@@ -1247,6 +1539,7 @@ export function openSqliteReadOnly(mainPath: string): SqliteReadOnly {
         try {
           table = readSqliteMaster().find((t) => t.name === tableName);
           if (!table || table.rootPgno <= 0) return [];
+          const schema = table.sql ? parseTableSchema(table.sql) : null;
           const declaredColumns = columnsFor(table);
           const isWithoutRowid = isWithoutRowidTable(table.sql);
           const columns = isWithoutRowid
@@ -1254,7 +1547,13 @@ export function openSqliteReadOnly(mainPath: string): SqliteReadOnly {
             : declaredColumns;
           const aliasIdx = isWithoutRowid
             ? -1
-            : rowidAliasIndex(table, columns);
+            : rowidAliasIndex(schema, columns);
+          const defaultsByCol = new Map<string, unknown>();
+          if (schema) {
+            for (const col of schema.columns) {
+              defaultsByCol.set(col.name, col.defaultValue);
+            }
+          }
           const rows: SqliteRow[] = [];
           visitTableBtree(
             src,
@@ -1263,11 +1562,15 @@ export function openSqliteReadOnly(mainPath: string): SqliteReadOnly {
             header,
             ({ rowid, values }) => {
               const row: SqliteRow = {};
-              for (let i = 0; i < values.length; i++) {
+              const totalCols = Math.max(values.length, columns?.length ?? 0);
+              for (let i = 0; i < totalCols; i++) {
                 const key = columns?.[i] ?? `col${i}`;
-                // INTEGER PRIMARY KEY columns store NULL in the record; the real
-                // value is the cell rowid. Splice it in so callers see the integer.
-                if (i === aliasIdx && values[i] === null) {
+                if (i >= values.length) {
+                  // ALTER TABLE ADD COLUMN omits trailing columns on older rows.
+                  row[key] = defaultsByCol.get(key) ?? null;
+                } else if (i === aliasIdx && values[i] === null) {
+                  // INTEGER PRIMARY KEY columns store NULL in the record; the real
+                  // value is the cell rowid. Splice it in so callers see the integer.
                   row[key] = rowid;
                 } else {
                   row[key] = values[i];

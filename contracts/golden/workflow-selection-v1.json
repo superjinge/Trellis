@@ -1,0 +1,109 @@
+{
+  "schemaVersion": 1,
+  "contract": "workflow-selection-and-utf8",
+  "precedenceCases": [
+    {
+      "id": "task-pin-wins",
+      "taskWorkflow": "pin-wf",
+      "developerWorkflow": "dev-wf",
+      "configYaml": "default_workflow: cfg-wf\n",
+      "existingVariants": ["pin-wf", "dev-wf", "cfg-wf"],
+      "hasGlobalWorkflow": true,
+      "expectedId": "pin-wf",
+      "expectedSourcePath": ".trellis/workflows/pin-wf.md",
+      "expectWarning": false
+    },
+    {
+      "id": "developer-outranks-config",
+      "taskWorkflow": null,
+      "developerWorkflow": "dev-wf",
+      "configYaml": "default_workflow: cfg-wf\n",
+      "existingVariants": ["dev-wf", "cfg-wf"],
+      "hasGlobalWorkflow": true,
+      "expectedId": "dev-wf",
+      "expectedSourcePath": ".trellis/workflows/dev-wf.md",
+      "expectWarning": false
+    },
+    {
+      "id": "config-default-with-inline-comment",
+      "taskWorkflow": null,
+      "developerWorkflow": null,
+      "configYaml": "default_workflow: tdd # team default\n",
+      "existingVariants": ["tdd"],
+      "hasGlobalWorkflow": true,
+      "expectedId": "tdd",
+      "expectedSourcePath": ".trellis/workflows/tdd.md",
+      "expectWarning": false
+    },
+    {
+      "id": "config-default-quoted",
+      "taskWorkflow": null,
+      "developerWorkflow": null,
+      "configYaml": "default_workflow: \"review-first\"\n",
+      "existingVariants": ["review-first"],
+      "hasGlobalWorkflow": true,
+      "expectedId": "review-first",
+      "expectedSourcePath": ".trellis/workflows/review-first.md",
+      "expectWarning": false
+    },
+    {
+      "id": "config-commented-out-falls-back-global",
+      "taskWorkflow": null,
+      "developerWorkflow": null,
+      "configYaml": "default_workflow: # commented out\n",
+      "existingVariants": ["tdd"],
+      "hasGlobalWorkflow": true,
+      "expectedId": null,
+      "expectedSourcePath": ".trellis/workflow.md",
+      "expectWarning": false
+    },
+    {
+      "id": "missing-task-pin-warns-and-falls-through",
+      "taskWorkflow": "missing-wf",
+      "developerWorkflow": "dev-wf",
+      "configYaml": "default_workflow: cfg-wf\n",
+      "existingVariants": ["dev-wf", "cfg-wf"],
+      "hasGlobalWorkflow": true,
+      "expectedId": "dev-wf",
+      "expectedSourcePath": ".trellis/workflows/dev-wf.md",
+      "expectWarning": true
+    },
+    {
+      "id": "invalid-task-pin-warns-and-falls-through",
+      "taskWorkflow": "../escape",
+      "developerWorkflow": null,
+      "configYaml": "default_workflow: cfg-wf\n",
+      "existingVariants": ["cfg-wf"],
+      "hasGlobalWorkflow": true,
+      "expectedId": "cfg-wf",
+      "expectedSourcePath": ".trellis/workflows/cfg-wf.md",
+      "expectWarning": true
+    }
+  ],
+  "specBudgetCases": [
+    {
+      "id": "comments-and-quotes",
+      "configYaml": "context_injection:\n  max_file_bytes: 16384 # hard cap\nspec_injection:\n  max_spec_chars: \"9400\" # soft cap\n",
+      "expectedHardMaxBytes": 16384,
+      "expectedSoftMaxChars": 9400
+    },
+    {
+      "id": "zero-disables-caps",
+      "configYaml": "context_injection:\n  max_file_bytes: 0\nspec_injection:\n  max_spec_chars: 0\n",
+      "expectedHardMaxBytes": 0,
+      "expectedSoftMaxChars": 0
+    }
+  ],
+  "utf8TruncationCases": [
+    { "id": "ascii-exact", "input": "hello world", "cap": 5, "expectedHex": "68656c6c6f" },
+    { "id": "cjk-cut-mid-1", "input": "你好世界", "cap": 4, "expectedHex": "e4bda0" },
+    { "id": "cjk-cut-mid-2", "input": "你好世界", "cap": 5, "expectedHex": "e4bda0" },
+    { "id": "cjk-cut-exact", "input": "你好世界", "cap": 6, "expectedHex": "e4bda0e5a5bd" },
+    { "id": "emoji-cut-mid-3", "input": "a🎉b", "cap": 4, "expectedHex": "61" },
+    { "id": "emoji-cut-exact", "input": "a🎉b", "cap": 5, "expectedHex": "61f09f8e89" },
+    { "id": "latin-2byte-mid", "input": "éé", "cap": 3, "expectedHex": "c3a9" },
+    { "id": "cap-zero-unlimited", "input": "你好", "cap": 0, "expectedHex": "e4bda0e5a5bd" },
+    { "id": "cap-negative-unlimited", "input": "a🎉", "cap": -1, "expectedHex": "61f09f8e89" },
+    { "id": "cap-smaller-than-first-char", "input": "🎉", "cap": 2, "expectedHex": "" }
+  ]
+}

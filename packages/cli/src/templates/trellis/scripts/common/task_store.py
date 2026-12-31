@@ -1884,6 +1884,33 @@ def cmd_add_subtask(args: argparse.Namespace) -> int:
         print(colored(f"Error: Child task.json not found: {args.child_dir}", Colors.RED), file=sys.stderr)
         return 1
 
+    # Only active tasks directly under .trellis/tasks/ may be linked in the DAG.
+    if not is_within_tasks_dir(parent_dir, repo_root):
+        print(
+            colored(
+                f"Error: Parent task is not an active task under {get_tasks_dir(repo_root)}: {parent_dir}",
+                Colors.RED,
+            ),
+            file=sys.stderr,
+        )
+        return 1
+    if not is_within_tasks_dir(child_dir, repo_root):
+        print(
+            colored(
+                f"Error: Child task is not an active task under {get_tasks_dir(repo_root)}: {child_dir}",
+                Colors.RED,
+            ),
+            file=sys.stderr,
+        )
+        return 1
+
+    if parent_dir.resolve() == child_dir.resolve():
+        print(
+            colored(f"Error: Cannot link task to itself: {child_dir.name}", Colors.RED),
+            file=sys.stderr,
+        )
+        return 1
+
     parent_json_path = parent_dir / FILE_TASK_JSON
     child_json_path = child_dir / FILE_TASK_JSON
 
@@ -1910,9 +1937,36 @@ def cmd_add_subtask(args: argparse.Namespace) -> int:
         print(colored(f"Error: Child task already has a parent: {existing_parent}", Colors.RED), file=sys.stderr)
         return 1
 
+    # Reject ancestor cycles: walk upward from parent_dir using a visited set
+    # so pre-existing hand-edited cycles terminate safely as well.
+    tasks_dir = get_tasks_dir(repo_root)
+    child_dir_name = child_dir.name
+    seen_ancestors: set[str] = {parent_dir.name}
+    cursor_parent = parent_data.get("parent")
+    while isinstance(cursor_parent, str) and cursor_parent.strip():
+        ancestor_name = cursor_parent.strip()
+        if ancestor_name == child_dir_name:
+            print(
+                colored(
+                    f"Error: Linking {child_dir_name} under {parent_dir.name} would create a cycle",
+                    Colors.RED,
+                ),
+                file=sys.stderr,
+            )
+            return 1
+        if ancestor_name in seen_ancestors:
+            break
+        seen_ancestors.add(ancestor_name)
+        ancestor_dir = find_task_by_name(ancestor_name, tasks_dir)
+        if ancestor_dir is None or not is_within_tasks_dir(ancestor_dir, repo_root):
+            break
+        ancestor_data, _ = read_json_checked(ancestor_dir / FILE_TASK_JSON)
+        if ancestor_data is None:
+            break
+        cursor_parent = ancestor_data.get("parent")
+
     # Add child to parent's children list
     parent_children = _ensure_children_list(parent_data)
-    child_dir_name = child_dir.name
     if child_dir_name not in parent_children:
         parent_children.append(child_dir_name)
         parent_data["children"] = parent_children
