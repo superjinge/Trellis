@@ -253,3 +253,27 @@ Completed Campaign 4 across Trellis (c961ed00) and trellis-hud (c1692b2): added 
 ### Next Steps
 
 - All 4/4 child campaigns under 12-31-state-machine-elevation are archived; decide whether to archive the parent umbrella task and reinstall /Applications/TrellisHUD.app.
+
+
+## Session 8: High-Conviction & Craft Prompt Elevation (Layers A/B/C)
+<!-- trellis-session: v=2 fp=4904de8c3d5b5df8 -->
+
+**Date**: 2026-12-31
+**Task**: High-Conviction & Craft Prompt Elevation (Layers A/B/C)
+**Package**: cli
+**Branch**: `feat/personal-agy-pi-cursor`
+
+### Summary
+
+Integrated 9 linux.do/3454118 craft prompts and verbatim High-Conviction gate across Layer A workflow skills & 19+19 agent templates (slimmed: one-way-door/final-pass scoped, zero extra report headings, +6 net lines in brainstorm.md), Layer B global companion skills (frontend-design UI slop audit & code-review-expert 14-vuln business-logic/UI rules), and Layer C bundled trellis-elevate skill across 21 platforms.
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `3aa7307e` | feat(templates,skills,spec): add high-conviction craft gates and bundled trellis-elevate skill |
+| `9a12e33e` | chore(omp): resync stale .omp dogfood mirrors and add trellis-elevate |
+
+### Status
+
+[OK] **Completed**
