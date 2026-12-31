@@ -36,6 +36,9 @@ Source of truth: `packages/cli/scripts/release-preflight.js` (`check-versions`, 
 | Beta | `feat/vX.Y.Z-beta` (or long-lived beta branch) | `X.Y.Z-beta.N` | `beta` |
 | RC | RC or stabilized beta branch | `X.Y.Z-rc.N` | `rc` |
 | GA promotion | stable branch / `main` | `X.Y.Z` | `latest` |
+| Personal | `feat/personal-*` | `X.Y.Z-personal.N` | *(local/fork only — tag `personal/<version>`, never `v*`)* |
+
+**Tagging invariant**: always create an annotated git tag immediately after every version-bump commit (`git tag -a personal/<version> -m "<summary>"` on personal tracks so `.github/workflows/publish.yml` is not triggered; `v<version>` on release tracks).
 
 New beta cycles start from the current stable baseline with the next minor/major version (never continue an older beta line after RC/GA). Stable fixes cherry-pick `main` → beta/rc; beta-only features do not cherry-pick back to `main`.
 

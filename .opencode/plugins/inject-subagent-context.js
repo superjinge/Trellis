@@ -36,11 +36,11 @@ function extractActiveTaskHint(prompt) {
  * (`.trellis/tasks/foo`) or absolute; both are resolved via
  * `ctx.resolveTaskDir`.
  *
- * Read order (mirrors Python `get_implement_context`):
- *   1. All files in implement.jsonl (spec/research manifests)
- *   2. prd.md (requirements)
- *   3. design.md if present (technical design)
- *   4. implement.md if present (execution plan)
+ * Read order (artifact-first, mirrors Python `get_implement_context`):
+ *   1. prd.md (requirements)
+ *   2. design.md if present (technical design)
+ *   3. implement.md if present (execution plan)
+ *   4. All files in implement.jsonl (spec/research manifests)
  * All blocks share one total budget (issue #441).
  */
 function getImplementContext(ctx, taskDir) {
@@ -51,14 +51,7 @@ function getImplementContext(ctx, taskDir) {
   const limits = readContextInjectionLimits(ctx.directory)
   const budget = new ContextBudget(limits.max_total_bytes)
 
-  // 1. Read implement.jsonl
-  const jsonlPath = join(taskDirFull, "implement.jsonl")
-  const blocks = ctx.readJsonlWithFiles(jsonlPath, limits, budget)
-  if (blocks.length > 0) {
-    parts.push(ctx.buildContextFromEntries(blocks))
-  }
-
-  // 2. Requirements document
+  // 1. Requirements document
   const prdBlock = materializeArtifact(
     ctx.directory,
     `${taskDir}/prd.md`,
@@ -69,7 +62,7 @@ function getImplementContext(ctx, taskDir) {
   )
   if (prdBlock) parts.push(prdBlock)
 
-  // 3. Technical design for complex tasks
+  // 2. Technical design for complex tasks
   const designBlock = materializeArtifact(
     ctx.directory,
     `${taskDir}/design.md`,
@@ -80,7 +73,7 @@ function getImplementContext(ctx, taskDir) {
   )
   if (designBlock) parts.push(designBlock)
 
-  // 4. Execution plan for complex tasks
+  // 3. Execution plan for complex tasks
   const implementPlanBlock = materializeArtifact(
     ctx.directory,
     `${taskDir}/implement.md`,
@@ -90,6 +83,13 @@ function getImplementContext(ctx, taskDir) {
     budget,
   )
   if (implementPlanBlock) parts.push(implementPlanBlock)
+
+  // 4. Read implement.jsonl
+  const jsonlPath = join(taskDirFull, "implement.jsonl")
+  const blocks = ctx.readJsonlWithFiles(jsonlPath, limits, budget)
+  if (blocks.length > 0) {
+    parts.push(ctx.buildContextFromEntries(blocks))
+  }
 
   return parts.join("\n\n")
 }
@@ -106,12 +106,6 @@ function getCheckContext(ctx, taskDir) {
   const limits = readContextInjectionLimits(ctx.directory)
   const budget = new ContextBudget(limits.max_total_bytes)
 
-  const jsonlPath = join(taskDirFull, "check.jsonl")
-  const blocks = ctx.readJsonlWithFiles(jsonlPath, limits, budget)
-  if (blocks.length > 0) {
-    parts.push(ctx.buildContextFromEntries(blocks))
-  }
-
   const prdBlock = materializeArtifact(
     ctx.directory,
     `${taskDir}/prd.md`,
@@ -141,6 +135,12 @@ function getCheckContext(ctx, taskDir) {
     budget,
   )
   if (implementPlanBlock) parts.push(implementPlanBlock)
+
+  const jsonlPath = join(taskDirFull, "check.jsonl")
+  const blocks = ctx.readJsonlWithFiles(jsonlPath, limits, budget)
+  if (blocks.length > 0) {
+    parts.push(ctx.buildContextFromEntries(blocks))
+  }
 
   return parts.join("\n\n")
 }
@@ -261,14 +261,6 @@ function buildPrompt(agentType, originalPrompt, context, isFinish = false, deepA
 
 You are the Implement Agent in the Multi-Agent Pipeline.
 
-## Your Context
-
-Curated specs and task artifacts (\`prd.md\`, \`design.md\`, \`implement.md\`) are already injected below. Do **not** re-read those injected files or run \`get_context.py\`:
-
-${context}
-
----
-
 ## Your Task
 
 ${originalPrompt}
@@ -277,7 +269,7 @@ ${originalPrompt}
 
 ## Workflow
 
-1. **Use injected context as-is** - Rely on the specs and task artifacts injected above; only read additional source files you need to inspect or edit
+1. **Use injected context as-is** - Rely on the specs and task artifacts injected below; only read additional source files you need to inspect or edit
 2. **Change Boundary & Owning-Module Gate** - Before editing non-trivial code (>1 file, cross-layer, public interface, or unfamiliar code), verify: (a) the smallest behavior gap, (b) the **owning module** where the behavior truly belongs (fix at the true owner, NOT via a caller workaround), (c) exact target files, and (d) explicit non-goals. Stop and report back if fixing at the true owner requires crossing the agreed scope or redesigning a public interface
 3. **Deep-Module & Surgical Discipline** - Follow project naming, layering, and error-handling conventions, **never imitating existing God classes or copy-pasting branches**. When touching a bloated file, isolate cohesive policy/parsing logic behind a small, pure, side-effect-free interface (\`Accept dependencies, don't create them\`; \`Return results, don't produce side effects\`). Obey the **Deletion Test** and **Two-Adapter Rule** (\`One adapter = hypothetical seam; two adapters = real seam\` — no single-impl speculative interfaces). Keep diffs surgical; clean only orphans you created
 4. **Targeted Fast Verification** - Run lint, typecheck, and targeted tests for the changed scope and fix failures before reporting
@@ -286,22 +278,20 @@ ${originalPrompt}
 
 - Do **not** execute \`git commit\`, \`git push\`, \`git merge\`, or \`task.py create/start/finish/archive\`
 - Do **not** re-read hook-injected specs/artifacts or call \`get_context.py\`
-- Report list of modified/created files and verification results when done`,
+- Report list of modified/created files and verification results when done
+
+---
+
+## Your Context
+
+Curated specs and task artifacts (\`prd.md\`, \`design.md\`, \`implement.md\`) are already injected below. Do **not** re-read those injected files or run \`get_context.py\`:
+
+${context}`,
 
     check: isFinish ? `<!-- trellis-hook-injected -->
 # Finish Agent Task
 
 You are performing the final check before creating a PR.
-
-## Your Context
-
-Curated finish specs and task artifacts are already injected below. Do **not** re-read those injected files or run \`get_context.py\`:
-
-${context}
-
-${auditSection}
-
----
 
 ## Your Task
 
@@ -324,21 +314,21 @@ ${originalPrompt}
 
 - Do **not** edit \`.trellis/spec/\` directly during check — report durable spec-update candidates back to the main session instead
 - Do **not** execute \`git commit\`, \`git push\`, \`git merge\`, or \`task.py create/start/finish/archive\`
-- Verify all acceptance criteria in \`prd.md\` and constraints in \`design.md\`/\`implement.md\` when present` :
-      `<!-- trellis-hook-injected -->
-# Check Agent Task
-
-You are the Check Agent in the Multi-Agent Pipeline.
-
-## Your Context
-
-Curated check specs, dev specs, and task artifacts are already injected below. Do **not** re-read those injected files or run \`get_context.py\`:
-
-${context}
+- Verify all acceptance criteria in \`prd.md\` and constraints in \`design.md\`/\`implement.md\` when present
 
 ${auditSection}
 
 ---
+
+## Your Context
+
+Curated finish specs and task artifacts are already injected below. Do **not** re-read those injected files or run \`get_context.py\`:
+
+${context}` :
+      `<!-- trellis-hook-injected -->
+# Check Agent Task
+
+You are the Check Agent in the Multi-Agent Pipeline.
 
 ## Your Task
 
@@ -367,7 +357,17 @@ ${originalPrompt}
 ## Important Constraints
 
 - Do **not** edit \`.trellis/spec/\` directly during check — report durable spec-update candidates back to the main session instead
-- Do **not** execute \`git commit\`, \`git push\`, \`git merge\`, or \`task.py create/start/finish/archive\``,
+- Do **not** execute \`git commit\`, \`git push\`, \`git merge\`, or \`task.py create/start/finish/archive\`
+
+${auditSection}
+
+---
+
+## Your Context
+
+Curated check specs, dev specs, and task artifacts are already injected below. Do **not** re-read those injected files or run \`get_context.py\`:
+
+${context}`,
 
     research: `<!-- trellis-hook-injected -->
 # Research Agent Task
