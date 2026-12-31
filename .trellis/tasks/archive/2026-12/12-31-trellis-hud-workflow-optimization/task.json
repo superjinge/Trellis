@@ -1,0 +1,31 @@
+{
+  "id": "trellis-hud-workflow-optimization",
+  "name": "trellis-hud-workflow-optimization",
+  "title": "Trellis, HUD & Workflow Optimization Roadmap",
+  "description": "Four-campaign optimization program covering hot-path performance, property tests & cross-repo golden contracts, codebase deduplication, and workflow/spec burden reduction across Trellis and trellis-hud.",
+  "status": "completed",
+  "dev_type": null,
+  "scope": null,
+  "package": "cli",
+  "priority": "P1",
+  "creator": "tangtaizong",
+  "assignee": "tangtaizong",
+  "createdAt": "2026-12-31",
+  "completedAt": "2026-12-31",
+  "branch": null,
+  "base_branch": "main",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [
+    "12-31-opt-01-hotpath-perf",
+    "12-31-opt-02-property-tests-contracts",
+    "12-31-opt-03-dedup-and-deepening",
+    "12-31-opt-04-workflow-spec-slimming"
+  ],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {}
+}
