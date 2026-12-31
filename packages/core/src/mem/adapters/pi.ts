@@ -95,37 +95,70 @@ export function piListSessions(f: MemFilter): MemSessionInfo[] {
     const cwd = typeof header.cwd === "string" ? header.cwd : undefined;
     if (f.cwd && !sameProject(cwd, f.cwd)) continue;
 
-    let title: string | undefined;
+    let statMtime: Date | undefined;
+    try {
+      statMtime = fs.statSync(filePath).mtime;
+      if (f.since && statMtime.getTime() < f.since.getTime()) {
+        continue;
+      }
+    } catch {
+      /* proceed without mtime pre-filter */
+    }
+
+    let explicitTitle: string | undefined;
+    let fallbackTitle: string | undefined;
+    let hasDialogue = false;
     let lastActivityMs: number | undefined;
     readJsonl<PiEntry>(filePath, (entry) => {
       if (entry.type === "session_info") {
-        title =
-          typeof entry.name === "string" && entry.name.trim()
-            ? entry.name.trim()
-            : undefined;
+        if (typeof entry.name === "string" && entry.name.trim()) {
+          explicitTitle = entry.name.trim();
+        }
+        return;
+      }
+      if (entry.type === "compaction" || entry.type === "branch_summary") {
+        hasDialogue = true;
+        return;
+      }
+      if (entry.type === "custom_message") {
+        if (!hasDialogue && buildTurn("user", entry.content)) {
+          hasDialogue = true;
+        }
         return;
       }
       if (entry.type !== "message") return;
       const role = entry.message?.role;
+      if (role === "branchSummary" || role === "compactionSummary") {
+        hasDialogue = true;
+        return;
+      }
+      if (role === "custom") {
+        if (!hasDialogue && buildTurn("user", entry.message?.content)) {
+          hasDialogue = true;
+        }
+        return;
+      }
       if (role !== "user" && role !== "assistant") return;
+      if (!hasDialogue || (role === "user" && !fallbackTitle)) {
+        const turn = buildTurn(role, entry.message?.content);
+        if (turn) {
+          hasDialogue = true;
+          if (role === "user" && !fallbackTitle) {
+            fallbackTitle = deriveTitle(turn.text);
+          }
+        }
+      }
       const activityMs =
         timestampMs(entry.message?.timestamp) ?? timestampMs(entry.timestamp);
       if (activityMs !== undefined)
         lastActivityMs = Math.max(lastActivityMs ?? 0, activityMs);
     });
+    if (!hasDialogue) continue;
 
-    let updated: string | undefined;
-    try {
-      updated =
-        lastActivityMs !== undefined
-          ? new Date(lastActivityMs).toISOString()
-          : fs.statSync(filePath).mtime.toISOString();
-    } catch {
-      updated =
-        lastActivityMs !== undefined
-          ? new Date(lastActivityMs).toISOString()
-          : undefined;
-    }
+    const updated =
+      lastActivityMs !== undefined
+        ? new Date(lastActivityMs).toISOString()
+        : statMtime?.toISOString();
     const created =
       typeof header.timestamp === "string" ? header.timestamp : undefined;
     if (!inRangeOverlap(created, updated, f)) continue;
@@ -133,7 +166,7 @@ export function piListSessions(f: MemFilter): MemSessionInfo[] {
     out.push({
       platform: "pi",
       id,
-      title,
+      title: explicitTitle ?? fallbackTitle,
       cwd,
       created,
       updated,
@@ -179,6 +212,19 @@ function candidateFiles(f: MemFilter): string[] {
     }
   }
   return out;
+}
+
+function deriveTitle(firstUserText: string | undefined): string | undefined {
+  if (!firstUserText) return undefined;
+  const firstLine = firstUserText
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find(Boolean);
+  if (!firstLine) return undefined;
+  const codepoints = Array.from(firstLine);
+  return codepoints.length > 80
+    ? `${codepoints.slice(0, 77).join("")}...`
+    : firstLine;
 }
 
 function idFromFile(filePath: string): string {

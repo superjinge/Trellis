@@ -295,6 +295,31 @@ function readSummaryCatalog(
             : undefined;
         map.set(id, { workspaces, parentId, nestingDepth, title });
       });
+
+      const parentsTable = db
+        .listTables()
+        .find((item) => item.name === "conversation_parents");
+      if (
+        parentsTable &&
+        declaresColumn(parentsTable, "conversation_id") &&
+        declaresColumn(parentsTable, "parent_id")
+      ) {
+        scanAndDiscard(db, "conversation_parents", (row) => {
+          const childId =
+            typeof row.conversation_id === "string"
+              ? row.conversation_id.trim()
+              : "";
+          const parentId =
+            typeof row.parent_id === "string" ? row.parent_id.trim() : "";
+          if (!childId || !parentId || parentId === childId) return;
+          const existing = map.get(childId);
+          if (existing) {
+            existing.parentId ??= parentId;
+          } else {
+            map.set(childId, { workspaces: [], parentId, nestingDepth: 1 });
+          }
+        });
+      }
       return map;
     },
   );

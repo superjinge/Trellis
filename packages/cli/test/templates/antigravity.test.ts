@@ -2063,4 +2063,188 @@ describe("Antigravity 2.0 & CLI integration", () => {
       "<session-context>",
     );
   });
+
+  it("ignores ~/.trellis global store and resolves second workspace in multi-workspace Antigravity hooks", async () => {
+    const fakeHome = path.join(tmpDir, "home");
+    const globalTrellis = path.join(fakeHome, ".trellis");
+    fs.mkdirSync(path.join(globalTrellis, "channels"), { recursive: true });
+    fs.mkdirSync(path.join(globalTrellis, "spec-inject"), { recursive: true });
+
+    const nonTrellisRepo = path.join(fakeHome, "plain-repo");
+    fs.mkdirSync(path.join(nonTrellisRepo, ".git"), { recursive: true });
+
+    const repoA = path.join(fakeHome, "repo-a");
+    const repoB = path.join(fakeHome, "repo-b");
+    const repoRoot = path.resolve(__dirname, "../../../..");
+    for (const repo of [repoA, repoB]) {
+      fs.mkdirSync(path.join(repo, ".git"), { recursive: true });
+      await configurePlatform("antigravity", repo);
+      fs.cpSync(
+        path.join(repoRoot, "packages/cli/src/templates/trellis"),
+        path.join(repo, ".trellis"),
+        { recursive: true },
+      );
+    }
+
+    const env = { ...process.env, HOME: fakeHome, USERPROFILE: fakeHome };
+    const hooksDir = path.join(repoA, ".agents", "hooks");
+    const globalHooksDir = path.join(fakeHome, ".gemini", "config", "hooks");
+    fs.mkdirSync(globalHooksDir, { recursive: true });
+    for (const script of ["session-start.py", "inject-workflow-state.py"]) {
+      fs.copyFileSync(
+        path.join(hooksDir, script),
+        path.join(globalHooksDir, script),
+      );
+    }
+
+    // 1. Non-Trellis repo under $HOME (with ~/.trellis/{channels,spec-inject} present) must NOT crash or match $HOME
+    for (const script of ["session-start.py", "inject-workflow-state.py"]) {
+      const out = execFileSync(PYTHON_CMD, [path.join(globalHooksDir, script)], {
+        cwd: tmpDir,
+        env,
+        input: JSON.stringify({
+          conversationId: "plain-conv-1",
+          workspacePaths: [nonTrellisRepo],
+          hookEventName:
+            script === "session-start.py" ? "SessionStart" : "PreInvocation",
+        }),
+        encoding: "utf-8",
+      });
+      expect(JSON.parse(out)).toEqual({});
+    }
+
+    // 2. Multi-workspace [nonTrellisRepo, repoA] resolves repoA cleanly without crashing
+    const ssOut = execFileSync(
+      PYTHON_CMD,
+      [path.join(hooksDir, "session-start.py")],
+      {
+        cwd: tmpDir,
+        env,
+        input: JSON.stringify({
+          conversationId: "multi-ws-conv-1",
+          workspacePaths: [nonTrellisRepo, repoA],
+          hookEventName: "SessionStart",
+        }),
+        encoding: "utf-8",
+      },
+    );
+    expect(
+      (
+        JSON.parse(ssOut) as {
+          injectSteps?: { systemMessage: { systemMessage: string } }[];
+        }
+      ).injectSteps?.[0]?.systemMessage.systemMessage,
+    ).toContain("<session-context>");
+
+    const wfOut = execFileSync(
+      PYTHON_CMD,
+      [path.join(hooksDir, "inject-workflow-state.py")],
+      {
+        cwd: tmpDir,
+        env,
+        input: JSON.stringify({
+          conversationId: "multi-ws-conv-1",
+          workspacePaths: [nonTrellisRepo, repoA],
+          hookEventName: "PreInvocation",
+          lastUserInput: "hello",
+        }),
+        encoding: "utf-8",
+      },
+    );
+    expect(
+      (
+        JSON.parse(wfOut) as {
+          injectSteps?: { systemMessage: { systemMessage: string } }[];
+        }
+      ).injectSteps?.[0]?.systemMessage.systemMessage,
+    ).toContain("<workflow-state>");
+
+    // 3. Multi-workspace [repoA, repoB] writing invalid content to repoB/.trellis/workflow.md MUST deny
+    const guardOut = execFileSync(
+      PYTHON_CMD,
+      [path.join(hooksDir, "guard-workflow-write.py")],
+      {
+        cwd: tmpDir,
+        env,
+        input: JSON.stringify({
+          workspacePaths: [repoA, repoB],
+          toolCall: {
+            name: "write_file",
+            args: {
+              Path: path.join(repoB, ".trellis", "workflow.md"),
+              Content: "# broken workflow\n",
+            },
+          },
+        }),
+        encoding: "utf-8",
+      },
+    );
+    const guardJson = JSON.parse(guardOut) as {
+      decision?: string;
+      reason?: string;
+    };
+    expect(guardJson.decision).toBe("deny");
+    expect(guardJson.reason).toContain("workflow.md");
+    // 4. Multi-workspace shell invocation targeting repoB/.trellis/scripts/task.py resolves repoB
+    const shellOut = execFileSync(
+      PYTHON_CMD,
+      [path.join(hooksDir, "inject-shell-session-context.py")],
+      {
+        cwd: tmpDir,
+        env,
+        input: JSON.stringify({
+          conversationId: "multi-ws-shell-1",
+          workspacePaths: [repoA, repoB],
+          toolCall: {
+            name: "run_command",
+            args: {
+              CommandLine: `python3 "${path.join(repoB, ".trellis", "scripts", "task.py")}" current`,
+            },
+          },
+        }),
+        encoding: "utf-8",
+      },
+    );
+    expect(JSON.parse(shellOut)).toMatchObject({ decision: "ask" });
+    const repoBTicketsDir = path.join(
+      repoB,
+      ".trellis",
+      ".runtime",
+      "shell-tickets",
+    );
+    const repoATicketsDir = path.join(
+      repoA,
+      ".trellis",
+      ".runtime",
+      "shell-tickets",
+    );
+    expect(fs.existsSync(repoBTicketsDir)).toBe(true);
+    expect(fs.readdirSync(repoBTicketsDir).length).toBeGreaterThan(0);
+    expect(
+      !fs.existsSync(repoATicketsDir) ||
+        fs.readdirSync(repoATicketsDir).length === 0,
+    ).toBe(true);
+
+    // 5. Leading `cd <repoB> && python3 .trellis/scripts/task.py current` also resolves repoB
+    const cdShellOut = execFileSync(
+      PYTHON_CMD,
+      [path.join(hooksDir, "inject-shell-session-context.py")],
+      {
+        cwd: tmpDir,
+        env,
+        input: JSON.stringify({
+          conversationId: "multi-ws-cd-shell-1",
+          workspacePaths: [repoA, repoB],
+          toolCall: {
+            name: "run_command",
+            args: {
+              CommandLine: `cd "${repoB}" && python3 .trellis/scripts/task.py current`,
+            },
+          },
+        }),
+        encoding: "utf-8",
+      },
+    );
+    expect(JSON.parse(cdShellOut)).toMatchObject({ decision: "ask" });
+  });
 });

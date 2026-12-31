@@ -544,5 +544,58 @@ db.execute("INSERT INTO conversation_summaries VALUES (?, ?)", ("conv-legacy-emp
       expect(sessions[0]?.id).toBe("conv-corrupt-db");
       expect(sessions[0]?.cwd).toBe(path.resolve(projectDir));
     });
+
+    it("filters subagents recorded only in WITHOUT ROWID conversation_parents table", () => {
+      const targetFile = path.join(projectDir, "main.ts");
+      fs.writeFileSync(targetFile, "export const ok = true;\n");
+
+      const dbPath = path.join(tmpRoot, "conversation_summaries.db");
+      runPythonScript(
+        tmpRoot,
+        SQLITE_PY,
+        `import sqlite3
+db = sqlite3.connect(${JSON.stringify(dbPath)})
+db.execute("""CREATE TABLE conversation_summaries (
+  conversation_id TEXT PRIMARY KEY,
+  title TEXT NOT NULL DEFAULT '',
+  workspace_uris TEXT NOT NULL DEFAULT '[]',
+  parent_conversation_id TEXT NOT NULL DEFAULT '',
+  nesting_depth INTEGER NOT NULL DEFAULT 0
+)""")
+db.execute("""CREATE TABLE conversation_parents (
+  conversation_id TEXT PRIMARY KEY,
+  parent_id TEXT NOT NULL
+) WITHOUT ROWID""")
+db.execute("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?)", ("conv-parent-only", "Main Session", ${JSON.stringify(JSON.stringify([pathToFileURL(projectDir).href]))}, "", 0))
+db.execute("INSERT INTO conversation_parents VALUES (?, ?)", ("conv-child-orphan", "conv-parent-only"))
+db.commit()
+db.close()
+`,
+      );
+
+      for (const id of ["conv-parent-only", "conv-child-orphan"]) {
+        writeTranscript(id, [
+          {
+            step_index: 1,
+            type: "USER_INPUT",
+            created_at: "2026-12-29T01:00:00Z",
+            content: `<USER_REQUEST>Work in ${id}</USER_REQUEST>`,
+          },
+          {
+            step_index: 2,
+            type: "PLANNER_RESPONSE",
+            created_at: "2026-12-29T01:01:00Z",
+            tool_calls: [
+              { name: "read_file", args: { Path: JSON.stringify(targetFile) } },
+            ],
+          },
+        ]);
+      }
+
+      const warnings: MemWarning[] = [];
+      const sessions = antigravityListSessions({ cwd: projectDir }, warnings);
+      expect(warnings).toEqual([]);
+      expect(sessions.map((s) => s.id)).toEqual(["conv-parent-only"]);
+    });
   });
 });

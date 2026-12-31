@@ -17,8 +17,8 @@
  *     cumulative header/frame checksum verification.
  *
  * Out of scope:
- *   - WITHOUT ROWID tables (return [] — their rows live in index b-trees,
- *     which this parser doesn't walk). ZCode's tables are normal rowid tables.
+ *   - Non-`WITHOUT ROWID` index b-trees (only `WITHOUT ROWID` table roots
+ *     traverse `0x02`/`0x0a` index pages; auxiliary indexes are skipped).
  *
  * Format references:
  *   - https://www.sqlite.org/fileformat2.html
@@ -741,6 +741,8 @@ function decodeTextDecoderEncoding(
 
 // ---------- b-tree traversal ----------
 
+const PAGE_INTERIOR_INDEX = 0x02;
+const PAGE_LEAF_INDEX = 0x0a;
 const PAGE_LEAF_TABLE = 0x0d;
 const PAGE_INTERIOR_TABLE = 0x05;
 
@@ -765,6 +767,7 @@ function visitTableBtree(
   textEncoding: 1 | 2 | 3,
   header: DbHeader,
   visit: (row: DecodedRow) => void,
+  allowIndexBtree = false,
 ): void {
   // Hoist one decoder per scan instead of allocating one per cell.
   const td = new TextDecoder(decodeTextDecoderEncoding(textEncoding));
@@ -783,16 +786,20 @@ function visitTableBtree(
     const hdrOff = pgno === 1 ? DB_HEADER_SIZE : 0;
     const pageType = byteAt(page, hdrOff);
     if (pageType === PAGE_INTERIOR_TABLE) {
-      walkInterior(page, hdrOff);
+      walkInteriorTable(page, hdrOff);
     } else if (pageType === PAGE_LEAF_TABLE) {
-      walkLeaf(page, hdrOff);
+      walkLeafTable(page, hdrOff);
+    } else if (allowIndexBtree && pageType === PAGE_INTERIOR_INDEX) {
+      walkInteriorIndex(page, hdrOff);
+    } else if (allowIndexBtree && pageType === PAGE_LEAF_INDEX) {
+      walkLeafIndex(page, hdrOff);
     } else {
-      // Not a table b-tree page (could be index/freelist). Silently skip — a
-      // corrupted root page will just yield no rows rather than crash.
+      // Not a supported b-tree page. Silently skip — a corrupted root page
+      // yields no rows rather than crashing.
     }
   }
 
-  function walkInterior(page: Uint8Array, hdrOff: number): void {
+  function walkInteriorTable(page: Uint8Array, hdrOff: number): void {
     const ncells = readUint16BE(page, hdrOff + 3);
     const cellPtrStart = hdrOff + 12; // interior header is 12 bytes
     for (let i = 0; i < ncells; i++) {
@@ -805,7 +812,7 @@ function visitTableBtree(
     if (rightMost !== 0) walk(rightMost);
   }
 
-  function walkLeaf(page: Uint8Array, hdrOff: number): void {
+  function walkLeafTable(page: Uint8Array, hdrOff: number): void {
     const ncells = readUint16BE(page, hdrOff + 3);
     const cellPtrStart = hdrOff + 8; // leaf header is 8 bytes
     for (let i = 0; i < ncells; i++) {
@@ -814,28 +821,59 @@ function visitTableBtree(
       visit({ rowid, values });
     }
   }
+
+  function walkInteriorIndex(page: Uint8Array, hdrOff: number): void {
+    const ncells = readUint16BE(page, hdrOff + 3);
+    const cellPtrStart = hdrOff + 12;
+    let synthRowid = 0;
+    for (let i = 0; i < ncells; i++) {
+      const cellOff = readUint16BE(page, cellPtrStart + i * 2);
+      const childPgno = readUint32BE(page, cellOff);
+      walk(childPgno);
+      const values = decodeIndexCell(page, cellOff + 4, src, header, td);
+      visit({ rowid: synthRowid++, values });
+    }
+    const rightMost = readUint32BE(page, hdrOff + 8);
+    if (rightMost !== 0) walk(rightMost);
+  }
+
+  function walkLeafIndex(page: Uint8Array, hdrOff: number): void {
+    const ncells = readUint16BE(page, hdrOff + 3);
+    const cellPtrStart = hdrOff + 8;
+    for (let i = 0; i < ncells; i++) {
+      const cellOff = readUint16BE(page, cellPtrStart + i * 2);
+      const values = decodeIndexCell(page, cellOff, src, header, td);
+      visit({ rowid: i, values });
+    }
+  }
 }
 
-/** Compute the overflow thresholds and reassemble a cell payload, following
- * overflow page chains when the payload spills past the leaf page. */
-function decodeLeafCell(
+/** Reassemble a cell payload (table leaf or index cell), following overflow
+ * page chains when the payload spills past the page. */
+function decodePayload(
   page: Uint8Array,
-  cellOff: number,
+  payloadStart: number,
+  payloadLen: number,
+  isIndexCell: boolean,
   src: PageSource,
   header: DbHeader,
   td: InstanceType<typeof TextDecoder>,
-): DecodedRow {
-  // leaf cell: payloadLen (varint) | rowid (varint) | payload [| overflow pgno]
-  let cur = cellOff;
-  const payloadLenInfo = readVarint(page, cur);
-  cur = payloadLenInfo.next;
-  const rowidInfo = readVarint(page, cur);
-  cur = rowidInfo.next;
-  const payloadLen = payloadLenInfo.value;
-
+): unknown[] {
+  // Bound payload length against the declared DB size (or a generous floor when
+  // dbSizePages is 0 in header-only synthetic DBs) so a corrupted varint cannot
+  // trigger a multi-gigabyte Uint8Array OOM crash.
+  const maxReasonableBytes = Math.max(
+    header.pageSize * Math.max(header.dbSizePages, 1),
+    64 * 1024 * 1024,
+  );
+  if (payloadLen < 0 || payloadLen > maxReasonableBytes) {
+    throw new SqliteParseError(`corrupt cell payload length ${payloadLen}`);
+  }
   // Overflow math (https://www.sqlite.org/fileformat2.html §1.6).
   const usableSize = header.pageSize - header.reservedBytes;
-  const maxLocal = usableSize - 35;
+  const maxLocal = isIndexCell
+    ? Math.floor(((usableSize - 12) * 64) / 255) - 23
+    : usableSize - 35;
   const minLocal = Math.floor(((usableSize - 12) * 32) / 255) - 23;
   let localBytes: number;
   let overflowPgno: number | null = null;
@@ -844,33 +882,86 @@ function decodeLeafCell(
   } else {
     const k = minLocal + ((payloadLen - minLocal) % (usableSize - 4));
     localBytes = k <= maxLocal ? k : minLocal;
-    overflowPgno = readUint32BE(page, cur + localBytes);
+    if (payloadStart + localBytes + 4 > page.length) {
+      throw new SqliteParseError("truncated cell overflow pointer");
+    }
+    overflowPgno = readUint32BE(page, payloadStart + localBytes);
+  }
+  if (localBytes < 0 || payloadStart + localBytes > page.length) {
+    throw new SqliteParseError("truncated cell local payload");
   }
 
-  // Build the full payload buffer.
   let payload: Uint8Array;
   if (overflowPgno === null) {
-    payload = page.subarray(cur, cur + localBytes);
+    payload = page.subarray(payloadStart, payloadStart + localBytes);
   } else {
     const full = new Uint8Array(payloadLen);
-    full.set(page.subarray(cur, cur + localBytes), 0);
+    full.set(page.subarray(payloadStart, payloadStart + localBytes), 0);
     let written = localBytes;
     let nextPgno = overflowPgno;
-    // Guard against pathological chains.
     let guard = 0;
     while (nextPgno !== 0 && written < payloadLen && guard < 100000) {
       guard++;
       const ovPage = src.getPage(nextPgno);
       const nextPage = readUint32BE(ovPage, 0);
       const chunkLen = Math.min(payloadLen - written, usableSize - 4);
+      if (4 + chunkLen > ovPage.length) {
+        throw new SqliteParseError("truncated overflow page payload");
+      }
       full.set(ovPage.subarray(4, 4 + chunkLen), written);
       written += chunkLen;
       nextPgno = nextPage;
     }
+    if (written < payloadLen) {
+      throw new SqliteParseError("incomplete overflow page chain");
+    }
     payload = full;
   }
 
-  const { values } = decodeRecord(payload, td);
+  return decodeRecord(payload, td).values;
+}
+
+function decodeIndexCell(
+  page: Uint8Array,
+  curStart: number,
+  src: PageSource,
+  header: DbHeader,
+  td: InstanceType<typeof TextDecoder>,
+): unknown[] {
+  const payloadLenInfo = readVarint(page, curStart);
+  return decodePayload(
+    page,
+    payloadLenInfo.next,
+    payloadLenInfo.value,
+    true,
+    src,
+    header,
+    td,
+  );
+}
+
+/** Decode a table b-tree leaf cell (payloadLen | rowid | payload). */
+function decodeLeafCell(
+  page: Uint8Array,
+  cellOff: number,
+  src: PageSource,
+  header: DbHeader,
+  td: InstanceType<typeof TextDecoder>,
+): DecodedRow {
+  let cur = cellOff;
+  const payloadLenInfo = readVarint(page, cur);
+  cur = payloadLenInfo.next;
+  const rowidInfo = readVarint(page, cur);
+  cur = rowidInfo.next;
+  const values = decodePayload(
+    page,
+    cur,
+    payloadLenInfo.value,
+    false,
+    src,
+    header,
+    td,
+  );
   return { rowid: rowidInfo.value, values };
 }
 
@@ -935,6 +1026,78 @@ function firstIdentifier(piece: string): string | null {
 
 function isConstraintKeyword(id: string): boolean {
   return /^(primary|unique|check|foreign|constraint)$/i.test(id);
+}
+
+/** Strip SQL line/block comments and string/identifier literals (replacing
+ * them with spaces) when checking trailing table options like `WITHOUT ROWID`. */
+function stripSqlCommentsAndLiterals(sql: string): string {
+  return sql.replace(
+    /--[^\n]*|\/\*[\s\S]*?\*\/|'(?:''|[^'])*'|"(?:""|[^"])*"|`(?:``|[^`])*`|\[[^\]]*\]/g,
+    " ",
+  );
+}
+
+function isWithoutRowidTable(sql: string): boolean {
+  if (!sql) return false;
+  const cleaned = stripSqlCommentsAndLiterals(sql);
+  const close = cleaned.lastIndexOf(")");
+  if (close < 0) return false;
+  const tail = cleaned.slice(close + 1);
+  return /\bwithout\s+rowid\b/i.test(tail);
+}
+
+/** Return stored record column order for a `WITHOUT ROWID` table: PRIMARY KEY
+ * columns in PK declaration order first, followed by remaining columns in
+ * declaration order (matches `PRAGMA index_xinfo` on the table's autoindex). */
+function withoutRowidRecordColumns(
+  sql: string,
+  declaredColumns: string[] | null,
+): string[] | null {
+  if (!declaredColumns || !sql) return declaredColumns;
+  const cleaned = stripSqlLineComments(sql).replace(/\/\*[\s\S]*?\*\//g, " ");
+  const open = cleaned.indexOf("(");
+  const close = cleaned.lastIndexOf(")");
+  if (open < 0 || close <= open) return declaredColumns;
+  const body = cleaned.slice(open + 1, close);
+  const pkCols: string[] = [];
+
+  for (const rawSeg of splitTopLevelCommas(body)) {
+    const seg = rawSeg.trim();
+    if (!seg) continue;
+    const tablePkMatch = seg.match(
+      /^(?:constraint\s+(?:"[^"]+"|`[^`]+`|\[[^\]]+\]|[A-Za-z_][A-Za-z0-9_$]*)\s+)?primary\s+key\s*\(([\s\S]+)\)/i,
+    );
+    if (tablePkMatch?.[1]) {
+      for (const pkPart of splitTopLevelCommas(tablePkMatch[1])) {
+        const pkIdent = firstIdentifier(pkPart.trim());
+        if (pkIdent && !pkCols.includes(pkIdent)) pkCols.push(pkIdent);
+      }
+      continue;
+    }
+    const colIdent = firstIdentifier(seg);
+    if (!colIdent || isConstraintKeyword(colIdent)) continue;
+    if (/\bprimary\s+key\b/i.test(seg) && !pkCols.includes(colIdent)) {
+      pkCols.push(colIdent);
+    }
+  }
+
+  if (pkCols.length === 0) return declaredColumns;
+  const lowerDeclared = new Map(
+    declaredColumns.map((col) => [col.toLowerCase(), col]),
+  );
+  const ordered: string[] = [];
+  const used = new Set<string>();
+  for (const pk of pkCols) {
+    const canonical = lowerDeclared.get(pk.toLowerCase());
+    if (canonical && !used.has(canonical)) {
+      used.add(canonical);
+      ordered.push(canonical);
+    }
+  }
+  for (const col of declaredColumns) {
+    if (!used.has(col)) ordered.push(col);
+  }
+  return ordered;
 }
 
 /** Strip `-- line comments` so a comma on the previous line still reveals
@@ -1060,8 +1223,8 @@ export function openSqliteReadOnly(mainPath: string): SqliteReadOnly {
       if (!ident || isConstraintKeyword(ident)) continue;
       // Match "INTEGER PRIMARY KEY" anywhere in this column definition (case-
       // insensitive). The trailing \b guards against a false positive on
-      // something like `PRIMARY KEYDESC`. This is a heuristic; WITHOUT ROWID
-      // and other edge cases are out of scope (ZCode tables don't use them).
+      // something like `PRIMARY KEYDESC`. (`WITHOUT ROWID` tables bypass this
+      // helper and use `withoutRowidRecordColumns` instead.)
       if (/integer\s+primary\s+key\b/i.test(trimmed)) {
         return idx;
       }
@@ -1084,8 +1247,14 @@ export function openSqliteReadOnly(mainPath: string): SqliteReadOnly {
         try {
           table = readSqliteMaster().find((t) => t.name === tableName);
           if (!table || table.rootPgno <= 0) return [];
-          const columns = columnsFor(table);
-          const aliasIdx = rowidAliasIndex(table, columns);
+          const declaredColumns = columnsFor(table);
+          const isWithoutRowid = isWithoutRowidTable(table.sql);
+          const columns = isWithoutRowid
+            ? withoutRowidRecordColumns(table.sql, declaredColumns)
+            : declaredColumns;
+          const aliasIdx = isWithoutRowid
+            ? -1
+            : rowidAliasIndex(table, columns);
           const rows: SqliteRow[] = [];
           visitTableBtree(
             src,
@@ -1106,6 +1275,7 @@ export function openSqliteReadOnly(mainPath: string): SqliteReadOnly {
               }
               if (!predicate || predicate(row)) rows.push(row);
             },
+            isWithoutRowid,
           );
           return rows;
         } catch (error) {

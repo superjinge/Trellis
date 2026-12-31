@@ -24,11 +24,42 @@ function isGitFile(dir: string): boolean {
    }
 }
 
+const TRELLIS_PROJECT_MARKERS = new Set([
+   "workflow.md",
+   "workflows",
+   "scripts",
+   "tasks",
+   "spec",
+   "config.yaml",
+   "workspace",
+   ".developer",
+   ".version",
+   ".template-hashes.json",
+   ".runtime",
+]);
+const TRELLIS_GLOBAL_ONLY_ENTRIES = new Set(["channels", "spec-inject", ".DS_Store"]);
+
 function isUsableTrellisDir(dir: string): boolean {
    const marker = join(dir, ".trellis");
    try {
       if (!existsSync(marker) || !statSync(marker).isDirectory()) return false;
-      if (isGitFile(dir)) return readdirSync(marker).length > 0;
+      const entries = readdirSync(marker);
+      let isHome = false;
+      try {
+         isHome = realpathSync(dir) === realpathSync(homedir());
+      } catch {
+         isHome = resolve(dir) === resolve(homedir());
+      }
+      if (isHome) {
+         return entries.some((name) => TRELLIS_PROJECT_MARKERS.has(name));
+      }
+      const nonDs = entries.filter((name) => name !== ".DS_Store");
+      if (isGitFile(dir)) {
+         return nonDs.length > 0 && !nonDs.every((name) => TRELLIS_GLOBAL_ONLY_ENTRIES.has(name));
+      }
+      if (nonDs.length > 0 && nonDs.every((name) => TRELLIS_GLOBAL_ONLY_ENTRIES.has(name))) {
+         return false;
+      }
       return true;
    } catch {
       return false;

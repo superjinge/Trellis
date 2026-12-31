@@ -85,15 +85,43 @@ def _resolve_task_dir(trellis_dir: Path, task_ref: str) -> Path:
     return trellis_dir / "tasks" / path_obj
 
 
+_TRELLIS_PROJECT_MARKERS = frozenset(
+    {
+        "workflow.md",
+        "workflows",
+        "scripts",
+        "tasks",
+        "spec",
+        "config.yaml",
+        "workspace",
+        ".developer",
+        ".version",
+        ".template-hashes.json",
+        ".runtime",
+    }
+)
+_TRELLIS_GLOBAL_ONLY_ENTRIES = frozenset({"channels", "spec-inject", ".DS_Store"})
+
+
 def _is_usable_trellis_dir(cur: Path) -> bool:
     trellis_dir = cur / ".trellis"
     if not trellis_dir.is_dir():
         return False
+    try:
+        entries = {entry.name for entry in trellis_dir.iterdir()}
+    except OSError:
+        return False
+    try:
+        is_home = cur.resolve() == Path.home().resolve()
+    except (OSError, RuntimeError):
+        is_home = False
+    if is_home:
+        return bool(entries & _TRELLIS_PROJECT_MARKERS)
     if (cur / ".git").is_file():
-        try:
-            return any(trellis_dir.iterdir())
-        except OSError:
-            return False
+        non_ds = entries - {".DS_Store"}
+        return bool(non_ds) and not non_ds.issubset(_TRELLIS_GLOBAL_ONLY_ENTRIES)
+    if entries and entries.issubset(_TRELLIS_GLOBAL_ONLY_ENTRIES):
+        return not bool(entries - {".DS_Store"})
     return True
 
 

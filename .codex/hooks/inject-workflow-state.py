@@ -84,15 +84,43 @@ If you have not already loaded Trellis context this session, read the `trellis-s
 # CWD-robust Trellis root discovery (fixes hook-path-robustness for this hook)
 # ---------------------------------------------------------------------------
 
+_TRELLIS_PROJECT_MARKERS = frozenset(
+    {
+        "workflow.md",
+        "workflows",
+        "scripts",
+        "tasks",
+        "spec",
+        "config.yaml",
+        "workspace",
+        ".developer",
+        ".version",
+        ".template-hashes.json",
+        ".runtime",
+    }
+)
+_TRELLIS_GLOBAL_ONLY_ENTRIES = frozenset({"channels", "spec-inject", ".DS_Store"})
+
+
 def _is_usable_trellis_dir(cur: Path) -> bool:
     trellis_dir = cur / ".trellis"
     if not trellis_dir.is_dir():
         return False
+    try:
+        entries = {entry.name for entry in trellis_dir.iterdir()}
+    except OSError:
+        return False
+    try:
+        is_home = cur.resolve() == Path.home().resolve()
+    except (OSError, RuntimeError):
+        is_home = False
+    if is_home:
+        return bool(entries & _TRELLIS_PROJECT_MARKERS)
     if (cur / ".git").is_file():
-        try:
-            return any(trellis_dir.iterdir())
-        except OSError:
-            return False
+        non_ds = entries - {".DS_Store"}
+        return bool(non_ds) and not non_ds.issubset(_TRELLIS_GLOBAL_ONLY_ENTRIES)
+    if entries and entries.issubset(_TRELLIS_GLOBAL_ONLY_ENTRIES):
+        return not bool(entries - {".DS_Store"})
     return True
 
 
@@ -378,7 +406,23 @@ def _resolve_active_task(root: Path, input_data: dict):
     scripts_dir = root / ".trellis" / "scripts"
     if str(scripts_dir) not in sys.path:
         sys.path.insert(0, str(scripts_dir))
-    from common.active_task import resolve_active_task  # type: ignore[import-not-found]
+    try:
+        from common.active_task import resolve_active_task  # type: ignore[import-not-found]
+    except ImportError as exc:
+        if exc.name not in ("common", "common.active_task"):
+            print(
+                f"[inject-workflow-state] Warning: failed to import common.active_task ({exc}).",
+                file=sys.stderr,
+            )
+        from types import SimpleNamespace
+
+        return SimpleNamespace(
+            task_path=None,
+            source_type="none",
+            context_key=None,
+            stale=False,
+            source="none",
+        )
 
     return resolve_active_task(root, input_data, platform=_detect_platform(input_data))
 
@@ -1316,7 +1360,6 @@ def main() -> int:
         for ws in ws_paths:
             if isinstance(ws, str) and ws.strip() and ws.strip() != "/":
                 candidates.append(Path(ws.strip()))
-                break
     try:
         candidates.append(Path(os.getcwd()))
     except OSError:

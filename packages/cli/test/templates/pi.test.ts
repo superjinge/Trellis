@@ -1,9 +1,17 @@
 import { describe, expect, it, vi } from "vitest";
 import { createRequire } from "node:module";
-import { existsSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import {
+  cpSync,
+  existsSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+} from "node:fs";
 import { mkdtempSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 import ts from "typescript";
 import { collectPiTemplates } from "../../src/configurators/pi.js";
@@ -98,6 +106,17 @@ interface PiExtensionInternals {
     key?: string | null,
     parentSessionId?: string | null,
   ) => NodeJS.ProcessEnv;
+  isUsableTrellisDir: (dir: string) => boolean;
+  detectGenericSubagentMisdispatch: (
+    root: string,
+    toolName: string | undefined,
+    input: unknown,
+  ) => { block: true; reason: string } | undefined;
+  guardWorkflowWrite: (
+    root: string,
+    toolName: string | undefined,
+    input: unknown,
+  ) => { block: true; reason: string } | undefined;
 }
 
 type MaxThinkingInternals = Pick<
@@ -162,6 +181,9 @@ export {
   currentSessionId,
   parentSessionIdForChild,
   buildChildEnv,
+  isUsableTrellisDir,
+  detectGenericSubagentMisdispatch,
+  guardWorkflowWrite,
 };
 `;
   return evaluateExtension<PiExtensionInternals>(source, cwd, env);
@@ -1798,6 +1820,228 @@ describe("pi extension: context injection limits (issue #441)", () => {
         expect(implOut).not.toContain("<trellis-subagent-guard>");
       } finally {
         rmSync(root, { recursive: true, force: true });
+      }
+    });
+  });
+
+  describe("Pi tool_call guards, root filtering, and agent toolsets", () => {
+    it("built-in Pi agent templates omit rigid tools allowlists so extension tools work", () => {
+      const files = collectPiTemplates();
+      for (const name of [
+        "trellis-implement",
+        "trellis-check",
+        "trellis-research",
+      ]) {
+        const content = files.get(`.pi/agents/${name}.md`) ?? "";
+        const fm = content.split("---\n")[1] ?? "";
+        expect(fm, `${name} should not hardcode tools:`).not.toMatch(
+          /^tools:/m,
+        );
+      }
+      expect(files.get(".pi/agents/trellis-research.md")).toContain(
+        "<!-- trellis-hook-injected -->",
+      );
+      expect(files.get(".pi/agents/trellis-research.md")).toContain(
+        "Write FORBIDDEN",
+      );
+    });
+
+    it("detectGenericSubagentMisdispatch blocks generic Agent/subagent calls targeting trellis-* agents only", () => {
+      const root = mkdtempSync(join(tmpdir(), "trellis-pi-misdispatch-"));
+      try {
+        mkdirSync(join(root, ".trellis", "tasks"), { recursive: true });
+        mkdirSync(join(root, ".pi", "agents"), { recursive: true });
+        for (const name of [
+          "trellis-implement",
+          "trellis-check",
+          "trellis-research",
+        ]) {
+          writeFileSync(
+            join(root, ".pi", "agents", `${name}.md`),
+            `---\nname: ${name}\n---\n# ${name}\n`,
+          );
+        }
+        const { detectGenericSubagentMisdispatch } = loadExtensionInternals();
+        expect(
+          detectGenericSubagentMisdispatch(root, "Agent", {
+            subagent_type: "trellis-implement",
+            prompt: "Do work",
+          })?.block,
+        ).toBe(true);
+        expect(
+          detectGenericSubagentMisdispatch(root, "subagent", {
+            agent: "trellis-check",
+            prompt: "Check work",
+          })?.block,
+        ).toBe(true);
+        expect(
+          detectGenericSubagentMisdispatch(root, "Agent", {
+            tasks: [{ subagent_type: "trellis-research", prompt: "Search" }],
+          })?.block,
+        ).toBe(true);
+        // Case-insensitive match blocks "Trellis-Implement" too.
+        expect(
+          detectGenericSubagentMisdispatch(root, "Agent", {
+            subagent_type: "Trellis-Implement",
+            prompt: "Go",
+          })?.block,
+        ).toBe(true);
+        // Non-trellis or unprefixed generic agents pass through.
+        expect(
+          detectGenericSubagentMisdispatch(root, "Agent", {
+            subagent_type: "Explore",
+            prompt: "Explore",
+          }),
+        ).toBeUndefined();
+        expect(
+          detectGenericSubagentMisdispatch(root, "Agent", {
+            subagent_type: "research",
+            prompt: "Search",
+          }),
+        ).toBeUndefined();
+        expect(
+          detectGenericSubagentMisdispatch(root, "Agent", {
+            subagent_type: "trellis-nonexistent",
+            prompt: "Nope",
+          }),
+        ).toBeUndefined();
+        // trellis_subagent itself is never blocked.
+        expect(
+          detectGenericSubagentMisdispatch(root, "trellis_subagent", {
+            agent: "trellis-implement",
+            prompt: "Go",
+          }),
+        ).toBeUndefined();
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+
+    it("guardWorkflowWrite blocks invalid workflow filenames and malformed content while allowing normal files", () => {
+      const root = mkdtempSync(join(tmpdir(), "trellis-pi-wfguard-"));
+      try {
+        const repoRoot = resolve(
+          dirname(fileURLToPath(import.meta.url)),
+          "../../../..",
+        );
+        cpSync(
+          join(repoRoot, "packages/cli/src/templates/trellis"),
+          join(root, ".trellis"),
+          { recursive: true },
+        );
+        const { guardWorkflowWrite } = loadExtensionInternals();
+
+        // Fast-path no-op on normal files
+        expect(
+          guardWorkflowWrite(root, "write", {
+            path: "src/index.ts",
+            content: "export const x = 1;\n",
+          }),
+        ).toBeUndefined();
+
+        // Blocks invalid workflow variant filenames (.custom.md & nested)
+        expect(
+          guardWorkflowWrite(root, "write", {
+            path: ".trellis/workflows/foo.custom.md",
+            content: "# custom\n",
+          })?.block,
+        ).toBe(true);
+        expect(
+          guardWorkflowWrite(root, "copy", {
+            path: "a.md",
+            to: ".trellis/workflows/sub/a.md",
+          })?.block,
+        ).toBe(true);
+
+        // Blocks malformed workflow.md content
+        const badRes = guardWorkflowWrite(root, "write", {
+          path: ".trellis/workflow.md",
+          content: "# broken workflow\n",
+        });
+        expect(badRes?.block).toBe(true);
+        expect(badRes?.reason).toContain("workflow contract violation");
+
+        // Allows valid workflow.md content
+        const validContent = readFileSync(
+          join(root, ".trellis", "workflow.md"),
+          "utf-8",
+        );
+        expect(
+          guardWorkflowWrite(root, "write", {
+            path: ".trellis/workflow.md",
+            content: validContent,
+          }),
+        ).toBeUndefined();
+
+        // Blocks edit that corrupts workflow.md
+        const badEdit = guardWorkflowWrite(root, "edit", {
+          path: ".trellis/workflow.md",
+          oldText: validContent,
+          newText: "# corrupted via edit\n",
+        });
+        expect(badEdit?.block).toBe(true);
+
+        // Blocks copy/move whose source contains invalid workflow content
+        const badSrc = join(root, "bad-wf.md");
+        writeFileSync(badSrc, "# broken copied workflow\n", "utf-8");
+        const badCopy = guardWorkflowWrite(root, "copy", {
+          path: badSrc,
+          to: ".trellis/workflow.md",
+        });
+        expect(badCopy?.block).toBe(true);
+
+        // Blocks symlink escape targeting outside .trellis/workflows/
+        const outsideTarget = join(root, "outside-wf.md");
+        writeFileSync(outsideTarget, "# outside\n", "utf-8");
+        mkdirSync(join(root, ".trellis", "workflows"), { recursive: true });
+        symlinkSync(
+          outsideTarget,
+          join(root, ".trellis", "workflows", "escape.md"),
+        );
+        const symRes = guardWorkflowWrite(root, "write", {
+          path: ".trellis/workflows/escape.md",
+          content: validContent,
+        });
+        expect(symRes?.block).toBe(true);
+
+        // Cross-repo absolute target is validated against the target repo, not cwd root
+        const otherRepo = mkdtempSync(join(tmpdir(), "trellis-pi-wfguard-b-"));
+        try {
+          cpSync(
+            join(repoRoot, "packages/cli/src/templates/trellis"),
+            join(otherRepo, ".trellis"),
+            { recursive: true },
+          );
+          const crossRepoRes = guardWorkflowWrite(root, "write", {
+            path: join(otherRepo, ".trellis", "workflow.md"),
+            content: "# broken in repo B\n",
+          });
+          expect(crossRepoRes?.block).toBe(true);
+        } finally {
+          rmSync(otherRepo, { recursive: true, force: true });
+        }
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+
+    it("isUsableTrellisDir rejects ~/.trellis global store with channels/spec-inject", () => {
+      const fakeHome = mkdtempSync(join(tmpdir(), "trellis-pi-home-"));
+      try {
+        mkdirSync(join(fakeHome, ".trellis", "channels"), { recursive: true });
+        mkdirSync(join(fakeHome, ".trellis", "spec-inject"), {
+          recursive: true,
+        });
+        const realProject = join(fakeHome, "real-project");
+        mkdirSync(join(realProject, ".trellis", "tasks"), { recursive: true });
+        const { isUsableTrellisDir } = loadExtensionInternals(fakeHome, {
+          HOME: fakeHome,
+          USERPROFILE: fakeHome,
+        });
+        expect(isUsableTrellisDir(fakeHome)).toBe(false);
+        expect(isUsableTrellisDir(realProject)).toBe(true);
+      } finally {
+        rmSync(fakeHome, { recursive: true, force: true });
       }
     });
   });

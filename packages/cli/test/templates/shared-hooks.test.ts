@@ -272,4 +272,25 @@ describe("shared-hooks capability table", () => {
       expect(content).not.toMatch(EMPTY_EXCEPT_PASS_RE);
     }
   });
+
+  it("extension templates share global-store exclusion markers without legacy .current-task", async () => {
+    const fs = await import("node:fs");
+    const path = await import("node:path");
+    const { fileURLToPath } = await import("node:url");
+    const templatesDir = path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      "../../src/templates",
+    );
+    for (const rel of [
+      "pi/extensions/trellis/index.ts.txt",
+      "omp/extensions/trellis/index.ts.txt",
+      "opencode/lib/trellis-context.js",
+    ]) {
+      const content = fs.readFileSync(path.join(templatesDir, rel), "utf-8");
+      expect(content, `${rel} must exclude global channels store`).toContain('"channels"');
+      expect(content, `${rel} must exclude global spec-inject store`).toContain('"spec-inject"');
+      expect(content, `${rel} must use marker-based isUsableTrellisDir`).toContain("isUsableTrellisDir");
+      expect(content, `${rel} must not contain stray whitespace in .version marker`).not.toContain('".version "');
+    }
+  });
 });

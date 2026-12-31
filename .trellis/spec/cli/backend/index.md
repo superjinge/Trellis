@@ -35,6 +35,60 @@ This directory contains guidelines for backend development. Fill in each file wi
 | [`trellis ablate` / `restore` Commands](./commands-ablate.md) | Reversible full project subtraction, external transactions, conflict-safe exact restore | Done |
 | [Uninstall Scrubbers](./uninstall-scrubbers.md) | Pure scrubber contract for structured config files (`settings.json`, `hooks.json`, `package.json`, `config.toml`) | Done |
 | [`trellis channel` Command](./commands-channel.md) | Multi-agent collaboration runtime: events.jsonl protocol, per-worker supervisor, provider adapters (claude / codex), project buckets, ephemeral / run lifecycle, ShutdownController state machine | Done |
+
+---
+
+## Split Topic Sub-Specs
+
+Focused sub-specs extracted from the hub guides above so every file stays under the 32KB sub-agent injection cap:
+
+### Platform Integration
+- [platform-integration/checklist-registry.md](./platform-integration/checklist-registry.md)
+- [platform-integration/checklist-shared-skills.md](./platform-integration/checklist-shared-skills.md)
+- [platform-integration/checklist-runtime.md](./platform-integration/checklist-runtime.md)
+- [platform-integration/checklist-codex-and-tests.md](./platform-integration/checklist-codex-and-tests.md)
+- [platform-integration/hooks-and-extensions.md](./platform-integration/hooks-and-extensions.md)
+- [platform-integration/subagent-context-classes.md](./platform-integration/subagent-context-classes.md)
+- [platform-integration/subagent-dispatch-contract.md](./platform-integration/subagent-dispatch-contract.md)
+- [platform-integration/artifacts-and-limits.md](./platform-integration/artifacts-and-limits.md)
+- [platform-integration/session-start-budget.md](./platform-integration/session-start-budget.md)
+- [platform-integration/workflow-state-breadcrumb.md](./platform-integration/workflow-state-breadcrumb.md)
+- [platform-integration/bootstrap-and-pitfalls.md](./platform-integration/bootstrap-and-pitfalls.md)
+
+### Script Conventions
+- [script-conventions/layout-and-standards.md](./script-conventions/layout-and-standards.md)
+- [script-conventions/shared-io-log-git.md](./script-conventions/shared-io-log-git.md)
+- [script-conventions/active-task-core.md](./script-conventions/active-task-core.md)
+- [script-conventions/active-task-tickets-and-env.md](./script-conventions/active-task-tickets-and-env.md)
+- [script-conventions/cross-platform-and-hooks.md](./script-conventions/cross-platform-and-hooks.md)
+- [script-conventions/git-safety.md](./script-conventions/git-safety.md)
+- [script-conventions/cli-modes-and-config.md](./script-conventions/cli-modes-and-config.md)
+- [script-conventions/patterns-and-errors.md](./script-conventions/patterns-and-errors.md)
+
+### `tl mem` Command
+- [commands-mem/platform-indexing.md](./commands-mem/platform-indexing.md)
+- [commands-mem/search-and-filtering.md](./commands-mem/search-and-filtering.md)
+- [commands-mem/phase-slicing.md](./commands-mem/phase-slicing.md)
+- [commands-mem/pitfalls-and-tests.md](./commands-mem/pitfalls-and-tests.md)
+
+### `trellis channel` Command
+- [commands-channel/signatures.md](./commands-channel/signatures.md)
+- [commands-channel/contracts-events-and-oom.md](./commands-channel/contracts-events-and-oom.md)
+- [commands-channel/contracts-codex-and-layout.md](./commands-channel/contracts-codex-and-layout.md)
+- [commands-channel/validation-tests-and-patterns.md](./commands-channel/validation-tests-and-patterns.md)
+
+### Quality Guidelines
+- [quality-guidelines/cli-design-patterns.md](./quality-guidelines/cli-design-patterns.md)
+- [quality-guidelines/audits-and-native-policy.md](./quality-guidelines/audits-and-native-policy.md)
+
+### Configurator Shared Helpers
+- [configurator-shared/helpers-and-template-maps.md](./configurator-shared/helpers-and-template-maps.md)
+- [configurator-shared/invariants-and-pitfalls.md](./configurator-shared/invariants-and-pitfalls.md)
+
+### `trellis update` Command
+- [commands-update/plan-flags-and-apply.md](./commands-update/plan-flags-and-apply.md)
+- [commands-update/hashing-pitfalls-and-tests.md](./commands-update/hashing-pitfalls-and-tests.md)
+
 ---
 
 ## Pre-Development Checklist

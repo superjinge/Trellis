@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -70,15 +71,43 @@ def _first_string(data: dict[str, Any], keys: tuple[str, ...]) -> str | None:
     return None
 
 
+_TRELLIS_PROJECT_MARKERS = frozenset(
+    {
+        "workflow.md",
+        "workflows",
+        "scripts",
+        "tasks",
+        "spec",
+        "config.yaml",
+        "workspace",
+        ".developer",
+        ".version",
+        ".template-hashes.json",
+        ".runtime",
+    }
+)
+_TRELLIS_GLOBAL_ONLY_ENTRIES = frozenset({"channels", "spec-inject", ".DS_Store"})
+
+
 def _is_usable_trellis_dir(cur: Path) -> bool:
     trellis_dir = cur / DIR_WORKFLOW
     if not trellis_dir.is_dir():
         return False
+    try:
+        entries = {entry.name for entry in trellis_dir.iterdir()}
+    except OSError:
+        return False
+    try:
+        is_home = cur.resolve() == Path.home().resolve()
+    except (OSError, RuntimeError):
+        is_home = False
+    if is_home:
+        return bool(entries & _TRELLIS_PROJECT_MARKERS)
     if (cur / ".git").is_file():
-        try:
-            return any(trellis_dir.iterdir())
-        except OSError:
-            return False
+        non_ds = entries - {".DS_Store"}
+        return bool(non_ds) and not non_ds.issubset(_TRELLIS_GLOBAL_ONLY_ENTRIES)
+    if entries and entries.issubset(_TRELLIS_GLOBAL_ONLY_ENTRIES):
+        return not bool(entries - {".DS_Store"})
     return True
 
 
@@ -377,6 +406,7 @@ def _resolve_trellis_roots(
     hook_input: dict[str, Any],
     *,
     extra_script_paths: list[str] | None = None,
+    command: str = "",
 ) -> tuple[Path, Path, bool] | None:
     """Locate (code_root, trellis_root, has_local_trellis_path) for the shell event."""
     candidates: list[Path] = []
@@ -389,11 +419,52 @@ def _resolve_trellis_roots(
             ws_val = _string_value(ws)
             if ws_val and ws_val != "/":
                 candidates.append(Path(ws_val))
-                break
     try:
         candidates.append(Path(os.getcwd()))
     except OSError:
         pass  # Process cwd unavailable; continue with remaining candidates.
+
+    # Extract simple leading `cd <dir>` base so `cd /repoB && python3 .trellis/scripts/task.py`
+    # resolves repoB instead of falling back to workspacePaths[0].
+    cd_base: Path | None = None
+    if command:
+        cd_match = re.match(
+            r"""^\s*cd\s+(?:"([^"]+)"|'([^']+)'|([^\s;&|]+))\s*(?:&&|;|\n)""",
+            command,
+        )
+        if cd_match:
+            raw_cd = cd_match.group(1) or cd_match.group(2) or cd_match.group(3)
+            if raw_cd:
+                cd_path = Path(os.path.expanduser(raw_cd))
+                if not cd_path.is_absolute() and candidates:
+                    cd_path = candidates[0] / cd_path
+                cd_base = cd_path
+
+    # When a shell command explicitly invokes an absolute script path (or a
+    # relative script path after a leading `cd <dir>`), prefer the referenced
+    # repo unless `payload_cwd` or a `workspacePaths` entry is already a linked
+    # worktree sharing that same `trellis_root`.
+    for raw_script in extra_script_paths or []:
+        cleaned = raw_script.strip("\"'")
+        if not cleaned:
+            continue
+        sp = Path(cleaned)
+        if not sp.is_absolute():
+            if cd_base is None:
+                continue
+            sp = cd_base / sp
+        script_roots = _walk_trellis_roots(sp.parent)
+        if script_roots is not None:
+            for ws_cand in candidates:
+                ws_roots = _walk_trellis_roots(ws_cand)
+                if ws_roots is not None and ws_roots[1] == script_roots[1]:
+                    return ws_roots
+            return script_roots
+
+    if cd_base is not None:
+        cd_roots = _walk_trellis_roots(cd_base)
+        if cd_roots is not None:
+            return cd_roots
 
     for candidate in candidates:
         found = _walk_trellis_roots(candidate)
@@ -935,7 +1006,11 @@ def main() -> int:
         return _exit_noop(is_antigravity)
 
     invoked_scripts = _extract_invoked_script_paths(command) if mentions_script else []
-    roots = _resolve_trellis_roots(hook_input, extra_script_paths=invoked_scripts)
+    roots = _resolve_trellis_roots(
+        hook_input,
+        extra_script_paths=invoked_scripts,
+        command=command,
+    )
     raw_payload_cwd = _string_value(hook_input.get("cwd"))
     code_root: Path | None = (
         roots[0]

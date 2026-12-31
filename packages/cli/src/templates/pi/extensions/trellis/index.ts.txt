@@ -1207,12 +1207,51 @@ function isGitFile(dir: string): boolean {
   }
 }
 
+const TRELLIS_PROJECT_MARKERS = new Set([
+  "workflow.md",
+  "workflows",
+  "scripts",
+  "tasks",
+  "spec",
+  "config.yaml",
+  "workspace",
+  ".developer",
+  ".version",
+  ".template-hashes.json",
+  ".runtime",
+]);
+const TRELLIS_GLOBAL_ONLY_ENTRIES = new Set([
+  "channels",
+  "spec-inject",
+  ".DS_Store",
+]);
+
 function isUsableTrellisDir(dir: string): boolean {
   const marker = join(dir, ".trellis");
   try {
     if (!existsSync(marker) || !statSync(marker).isDirectory()) return false;
+    const entries = readdirSync(marker);
+    let isHome = false;
+    try {
+      isHome = realpathSync(dir) === realpathSync(homedir());
+    } catch {
+      isHome = resolve(dir) === resolve(homedir());
+    }
+    if (isHome) {
+      return entries.some((name) => TRELLIS_PROJECT_MARKERS.has(name));
+    }
+    const nonDs = entries.filter((name) => name !== ".DS_Store");
     if (isGitFile(dir)) {
-      return readdirSync(marker).length > 0;
+      return (
+        nonDs.length > 0 &&
+        !nonDs.every((name) => TRELLIS_GLOBAL_ONLY_ENTRIES.has(name))
+      );
+    }
+    if (
+      nonDs.length > 0 &&
+      nonDs.every((name) => TRELLIS_GLOBAL_ONLY_ENTRIES.has(name))
+    ) {
+      return false;
     }
     return true;
   } catch {
@@ -1865,6 +1904,407 @@ function resolvePiAgentFile(root: string, agent: string): string | null {
     if (existsSync(sharedPath)) return sharedPath;
   }
   return null;
+}
+
+const GENERIC_SUBAGENT_TOOLS = new Set(["agent", "subagent", "task"]);
+const WORKFLOW_MUTATION_TOOLS = new Set([
+  "write",
+  "write_file",
+  "edit",
+  "edit_file",
+  "replace",
+  "replace_match",
+  "insert",
+  "copy",
+  "move",
+]);
+const WORKFLOW_FILENAME_RE = /^[A-Za-z0-9_-]+\.md$/;
+const WORKFLOW_CHECK_PY = [
+  "import json, sys",
+  "payload = json.loads(sys.stdin.read())",
+  "scripts_dir = payload['repo_root'] + '/.trellis/scripts'",
+  "if scripts_dir not in sys.path:",
+  "    sys.path.insert(0, scripts_dir)",
+  "from pathlib import Path",
+  "from common.workflow_check import check_workflow_content",
+  "res = check_workflow_content(payload['content'], filename=payload.get('filename'), repo_root=Path(payload['repo_root']))",
+  "print(json.dumps(res, ensure_ascii=False))",
+].join("\n");
+
+function collectSubagentCandidates(input: JsonObject): string[] {
+  const out: string[] = [];
+  const pushFrom = (obj: JsonObject) => {
+    for (const key of ["subagent_type", "subagentType", "agent", "name"]) {
+      const val = str(obj[key]);
+      if (val) out.push(val);
+    }
+  };
+  pushFrom(input);
+  if (Array.isArray(input.tasks)) {
+    for (const item of input.tasks) {
+      if (isObj(item)) pushFrom(item);
+    }
+  }
+  return out;
+}
+
+function detectGenericSubagentMisdispatch(
+  root: string,
+  toolName: string | undefined,
+  input: unknown,
+): { block: true; reason: string } | undefined {
+  if (!toolName || !GENERIC_SUBAGENT_TOOLS.has(toolName.toLowerCase()))
+    return undefined;
+  if (!isObj(input)) return undefined;
+  for (const candidate of collectSubagentCandidates(input)) {
+    const lower = candidate.toLowerCase();
+    if (!lower.startsWith("trellis-")) continue;
+    if (isTrellisAgent(root, lower)) {
+      return {
+        block: true,
+        reason:
+          `Blocked generic \`${toolName}\` call targeting \`${candidate}\`. ` +
+          "Use `trellis_subagent` instead so task context, specs, and sub-agent guards are injected properly. " +
+          'Start your prompt with: "Active task: <task path from `task.py current`>".',
+      };
+    }
+  }
+  return undefined;
+}
+
+function extractMutationTargetPaths(
+  lowerTool: string,
+  input: JsonObject,
+): string[] {
+  const keys =
+    lowerTool === "copy" || lowerTool === "move"
+      ? ["to", "dest", "destination"]
+      : ["path", "file_path", "filePath", "Path", "to", "dest", "destination"];
+  const targets: string[] = [];
+  for (const key of keys) {
+    const val = str(input[key]);
+    if (val) targets.push(val);
+  }
+  return targets;
+}
+
+function resolveTrellisRelativeTarget(
+  rawTarget: string,
+  codeRoot: string,
+  trellisRoot: string,
+): { rel: string; repoRoot: string; absTarget: string } | null {
+  const bases = codeRoot === trellisRoot ? [trellisRoot] : [codeRoot, trellisRoot];
+  for (const base of bases) {
+    const absTarget = isAbsolute(rawTarget)
+      ? resolve(rawTarget)
+      : resolve(base, rawTarget);
+    const rel = relative(trellisRoot, absTarget).replace(/\\/g, "/");
+    if (rel === ".trellis" || rel.startsWith(".trellis/")) {
+      return { rel, repoRoot: trellisRoot, absTarget };
+    }
+    if (codeRoot !== trellisRoot) {
+      const codeRel = relative(codeRoot, absTarget).replace(/\\/g, "/");
+      if (codeRel === ".trellis" || codeRel.startsWith(".trellis/")) {
+        return { rel: codeRel, repoRoot: codeRoot, absTarget };
+      }
+    }
+  }
+  // Cross-repo absolute target (e.g. Pi in repoA writing /repoB/.trellis/workflow.md)
+  if (isAbsolute(rawTarget)) {
+    const absTarget = resolve(rawTarget);
+    const targetRoots = findRoots(dirname(absTarget));
+    if (isUsableTrellisDir(targetRoots.trellisRoot)) {
+      const extRel = relative(targetRoots.trellisRoot, absTarget).replace(
+        /\\/g,
+        "/",
+      );
+      if (extRel === ".trellis" || extRel.startsWith(".trellis/")) {
+        return {
+          rel: extRel,
+          repoRoot: targetRoots.trellisRoot,
+          absTarget,
+        };
+      }
+    }
+    // Also detect literal `/.trellis/` segments even if target repo lacks markers.
+    const norm = absTarget.replace(/\\/g, "/");
+    const idx = norm.lastIndexOf("/.trellis/");
+    if (idx > 0) {
+      return {
+        rel: norm.slice(idx + 1),
+        repoRoot: norm.slice(0, idx),
+        absTarget,
+      };
+    }
+  }
+  return null;
+}
+
+function isWithinDir(target: string, parent: string): boolean {
+  const rel = relative(parent, target);
+  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+}
+
+function checkSymlinkEscapeInsideTrellis(
+  repoRoot: string,
+  rel: string,
+): string | null {
+  const parts = rel.split("/").filter(Boolean);
+  if (parts.length <= 1 || parts[0] !== ".trellis") return null;
+  const trellisDir = join(repoRoot, ".trellis");
+  let cur = trellisDir;
+  let hasSymlink = false;
+  for (let i = 1; i < parts.length; i++) {
+    cur = join(cur, parts[i]!);
+    try {
+      if (lstatSync(cur).isSymbolicLink()) {
+        hasSymlink = true;
+        break;
+      }
+    } catch {
+      break;
+    }
+  }
+  if (!hasSymlink) return null;
+  try {
+    const trellisReal = realpathSync(trellisDir);
+    const targetReal = realpathSync(join(repoRoot, ...parts));
+    if (rel.startsWith(".trellis/workflows/")) {
+      const wfReal = realpathSync(join(trellisDir, "workflows"));
+      if (!isWithinDir(wfReal, trellisReal) || !isWithinDir(targetReal, wfReal)) {
+        return `Blocked write to symlinked workflow target '${rel}': resolves outside .trellis/workflows/.`;
+      }
+    } else if (!isWithinDir(targetReal, trellisReal)) {
+      return `Blocked write to symlinked Trellis target '${rel}': resolves outside .trellis/.`;
+    }
+  } catch {
+    return `Blocked write to unresolvable symlink '${rel}'.`;
+  }
+  return null;
+}
+
+function applyEditOp(
+  text: string,
+  oldStr: string,
+  newStr: string,
+  replaceAll: boolean,
+): string {
+  if (!oldStr) return text;
+  if (replaceAll) return text.split(oldStr).join(newStr);
+  const idx = text.indexOf(oldStr);
+  if (idx < 0) return text;
+  return text.slice(0, idx) + newStr + text.slice(idx + oldStr.length);
+}
+
+function computeProspectiveWorkflowContent(
+  lowerTool: string,
+  input: JsonObject,
+  absTarget: string,
+  codeRoot: string,
+): string | null {
+  const existing = existsSync(absTarget) ? readText(absTarget) : "";
+  if (lowerTool === "write" || lowerTool === "write_file") {
+    const raw =
+      typeof input.content === "string"
+        ? input.content
+        : typeof input.Content === "string"
+          ? input.Content
+          : null;
+    if (raw === null) return null;
+    if (input.append === true || input.Append === true) return existing + raw;
+    return raw;
+  }
+  if (lowerTool === "copy" || lowerTool === "move") {
+    const srcRaw =
+      str(input.path) ??
+      str(input.from) ??
+      str(input.src) ??
+      str(input.source);
+    if (!srcRaw) return null;
+    const srcAbs = isAbsolute(srcRaw) ? resolve(srcRaw) : resolve(codeRoot, srcRaw);
+    return existsSync(srcAbs) ? readText(srcAbs) : null;
+  }
+  const edits = Array.isArray(input.edits)
+    ? input.edits
+    : Array.isArray(input.Edits)
+      ? input.Edits
+      : null;
+  if (edits && edits.length > 0) {
+    let updated = existing;
+    for (const item of edits) {
+      if (!isObj(item)) continue;
+      const oldStr =
+        typeof item.oldText === "string"
+          ? item.oldText
+          : typeof item.old_string === "string"
+            ? item.old_string
+            : typeof item.Target === "string"
+              ? item.Target
+              : null;
+      const newStr =
+        typeof item.newText === "string"
+          ? item.newText
+          : typeof item.new_string === "string"
+            ? item.new_string
+            : typeof item.Replacement === "string"
+              ? item.Replacement
+              : null;
+      if (oldStr !== null && newStr !== null) {
+        updated = applyEditOp(
+          updated,
+          oldStr,
+          newStr,
+          Boolean(item.replace_all ?? lowerTool === "edit_file"),
+        );
+      }
+    }
+    return updated;
+  }
+  const oldStr =
+    typeof input.oldText === "string"
+      ? input.oldText
+      : typeof input.old_string === "string"
+        ? input.old_string
+        : typeof input.Target === "string"
+          ? input.Target
+          : null;
+  const newStr =
+    typeof input.newText === "string"
+      ? input.newText
+      : typeof input.new_string === "string"
+        ? input.new_string
+        : typeof input.Replacement === "string"
+          ? input.Replacement
+          : null;
+  if (oldStr !== null && newStr !== null) {
+    return applyEditOp(
+      existing,
+      oldStr,
+      newStr,
+      Boolean(input.replace_all ?? lowerTool === "edit_file"),
+    );
+  }
+  return null;
+}
+
+function formatWorkflowCheckErrors(errors: unknown): string {
+  if (!Array.isArray(errors) || errors.length === 0)
+    return "workflow contract validation failed";
+  const items: string[] = [];
+  for (const err of errors.slice(0, 6)) {
+    if (!isObj(err)) continue;
+    const code = str(err.code) ?? "ERR";
+    const msg = (str(err.message) ?? "").trim();
+    const line = typeof err.line === "number" ? ` (line ${err.line})` : "";
+    items.push(`[${code}]${line} ${msg}`);
+  }
+  const rem = errors.length - items.length;
+  if (rem > 0) items.push(`... (+${rem} more)`);
+  return items.join("; ");
+}
+
+function guardWorkflowWrite(
+  root: string,
+  toolName: string | undefined,
+  input: unknown,
+): { block: true; reason: string } | undefined {
+  if (!toolName) return undefined;
+  const lowerTool = toolName.toLowerCase();
+  if (!WORKFLOW_MUTATION_TOOLS.has(lowerTool) || !isObj(input))
+    return undefined;
+  const targets = extractMutationTargetPaths(lowerTool, input);
+  if (targets.length === 0) return undefined;
+  // Ultra-fast pre-filter: skip fs/python work for non-.trellis paths.
+  if (!targets.some((t) => t.replace(/\\/g, "/").includes(".trellis")))
+    return undefined;
+
+  const { codeRoot, trellisRoot } = findRoots(root);
+  const trustedScriptsRepo = isUsableTrellisDir(trellisRoot)
+    ? trellisRoot
+    : null;
+
+  for (const rawTarget of targets) {
+    const resolved = resolveTrellisRelativeTarget(
+      rawTarget,
+      codeRoot,
+      trellisRoot,
+    );
+    if (!resolved) continue;
+    const { rel, repoRoot, absTarget } = resolved;
+
+    const symlinkErr = checkSymlinkEscapeInsideTrellis(repoRoot, rel);
+    if (symlinkErr) {
+      return { block: true, reason: symlinkErr };
+    }
+
+    if (rel === ".trellis/.template-hashes.json") {
+      return {
+        block: true,
+        reason:
+          "Blocked direct write to .trellis/.template-hashes.json — this file is auto-managed by `trellis init` / `trellis update`. Do not edit it manually.",
+      };
+    }
+
+    if (rel.startsWith(".trellis/workflows/")) {
+      const sub = rel.slice(".trellis/workflows/".length);
+      if (!WORKFLOW_FILENAME_RE.test(sub)) {
+        return {
+          block: true,
+          reason:
+            `Blocked invalid workflow path \`${rel}\`. ` +
+            "Workflow variants must live directly under `.trellis/workflows/<id>.md` where `<id>` matches `^[A-Za-z0-9_-]+$` (no nested subdirectories or `.custom.md`).",
+        };
+      }
+    } else if (rel !== ".trellis/workflow.md") {
+      continue;
+    }
+
+    const prospective = computeProspectiveWorkflowContent(
+      lowerTool,
+      input,
+      absTarget,
+      codeRoot,
+    );
+    if (prospective !== null && trustedScriptsRepo !== null) {
+      const py = process.platform === "win32" ? "python" : "python3";
+      try {
+        const res = spawnSync(py, ["-c", WORKFLOW_CHECK_PY], {
+          input: JSON.stringify({
+            content: prospective,
+            filename: rel,
+            repo_root: trustedScriptsRepo,
+          }),
+          encoding: "utf-8",
+          timeout: 5000,
+          windowsHide: true,
+        });
+        if (res.status !== 0 || !res.stdout) {
+          process.stderr.write(
+            `[trellis-pi] Warning: workflow check exited ${res.status ?? "?"}; failing open for ${rel}.\n`,
+          );
+          continue;
+        }
+        const parsed = JSON.parse(res.stdout) as JsonObject;
+        if (
+          parsed.ok === false ||
+          (Array.isArray(parsed.errors) && parsed.errors.length > 0)
+        ) {
+          return {
+            block: true,
+            reason:
+              `Blocked write to ${rel} — workflow contract violation: ` +
+              formatWorkflowCheckErrors(parsed.errors) +
+              ". Run `python3 ./.trellis/scripts/task.py workflow-check` to inspect.",
+          };
+        }
+      } catch (err) {
+        process.stderr.write(
+          `[trellis-pi] Warning: workflow check error (${err instanceof Error ? err.message : String(err)}); failing open for ${rel}.\n`,
+        );
+      }
+    }
+  }
+  return undefined;
 }
 
 function isTrellisAgent(root: string, agent: string): boolean {
@@ -2872,6 +3312,15 @@ export default function trellisExtension(pi: {
   pi.on?.("tool_call", (event, ctx) => {
     const k = getKey(event, ctx);
     const ev = event as { toolName?: string; input?: JsonObject };
+    const root = resolveRoot(ctx);
+    const misdispatch = detectGenericSubagentMisdispatch(
+      root,
+      ev.toolName,
+      ev.input,
+    );
+    if (misdispatch) return misdispatch;
+    const writeGuard = guardWorkflowWrite(root, ev.toolName, ev.input);
+    if (writeGuard) return writeGuard;
     if (
       ev.toolName === "bash" &&
       isObj(ev.input) &&
@@ -2879,6 +3328,7 @@ export default function trellisExtension(pi: {
       !cmdHasTrellisCtx(ev.input.command)
     )
       ev.input.command = `export TRELLIS_CONTEXT_ID=${shellQuote(k)}; ${ev.input.command}`;
+    return undefined;
   });
   // Preserve progress details from execute(); mark failed subagent results through
   // the official tool_result patch hook instead of throwing away renderer details.

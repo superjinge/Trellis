@@ -569,6 +569,98 @@ os._exit(0)
     expect(Object.keys(row ?? {}).sort()).toEqual(["id", "name"]);
     db.close();
   });
+
+  it("reads multi-page WITHOUT ROWID tables across 0x02 interior and 0x0a leaf index pages", () => {
+    nodeFs.rmSync(dbPath, { force: true });
+    nodeFs.rmSync(dbPath + "-wal", { force: true });
+    nodeFs.rmSync(dbPath + "-shm", { force: true });
+    const count = 180;
+    const pyScript = `import sqlite3
+db = sqlite3.connect(${JSON.stringify(dbPath)})
+db.execute("PRAGMA page_size = 1024")
+db.execute("CREATE TABLE conversation_parents (conversation_id TEXT PRIMARY KEY, parent_id TEXT NOT NULL) WITHOUT ROWID")
+rows = [(f"child-{i:04d}-{'x'*20}", f"parent-{i%10:02d}-{'p'*20}") for i in range(${count})]
+db.executemany("INSERT INTO conversation_parents VALUES (?, ?)", rows)
+db.commit()
+db.close()
+`;
+    const pyDir = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "py-wor-"));
+    const pyFile = nodePath.join(pyDir, "w.py");
+    nodeFs.writeFileSync(pyFile, pyScript);
+    const pyCmd = PYTHON[0];
+    if (!pyCmd) throw new Error("python unavailable");
+    try {
+      execFileSync(pyCmd, [pyFile], { stdio: "ignore" });
+    } finally {
+      nodeFs.rmSync(pyDir, { recursive: true, force: true });
+    }
+
+    const db = openSqliteReadOnly(dbPath);
+    const rows = db.scanTable("conversation_parents");
+    expect(rows).toHaveLength(count);
+    const seen = new Set(rows.map((r) => r.conversation_id));
+    expect(seen.size).toBe(count);
+    expect(rows.find((r) => r.conversation_id === `child-0000-${"x".repeat(20)}`)?.parent_id).toBe(
+      `parent-00-${"p".repeat(20)}`,
+    );
+    expect(rows.find((r) => r.conversation_id === `child-0179-${"x".repeat(20)}`)?.parent_id).toBe(
+      `parent-09-${"p".repeat(20)}`,
+    );
+    db.close();
+  });
+
+  it("handles non-prefix composite WITHOUT ROWID PKs and ignores comment/literal false positives", () => {
+    nodeFs.rmSync(dbPath, { force: true });
+    nodeFs.rmSync(dbPath + "-wal", { force: true });
+    nodeFs.rmSync(dbPath + "-shm", { force: true });
+    buildSqlite(dbPath, {
+      schema: [
+        "CREATE TABLE kv_comp (a TEXT, b TEXT, c INTEGER, PRIMARY KEY (c, a)) WITHOUT ROWID",
+        "CREATE TABLE rowid_comment (id INTEGER PRIMARY KEY, note TEXT) -- without rowid",
+        `CREATE TABLE rowid_literal (id INTEGER PRIMARY KEY, label TEXT DEFAULT 'WITHOUT ROWID')`,
+      ],
+      rows: {
+        kv_comp: [
+          { a: "alpha", b: "first", c: 2 },
+          { a: "beta", b: "second", c: 1 },
+        ],
+        rowid_comment: [{ id: 10, note: "still rowid" }],
+        rowid_literal: [{ id: 20, label: "still rowid too" }],
+      },
+    });
+    const db = openSqliteReadOnly(dbPath);
+    const comp = db.scanTable("kv_comp");
+    expect(comp).toHaveLength(2);
+    expect(comp.find((r) => r.c === 1)).toEqual({ a: "beta", b: "second", c: 1 });
+    expect(comp.find((r) => r.c === 2)).toEqual({ a: "alpha", b: "first", c: 2 });
+    expect(db.scanTable("rowid_comment")).toEqual([{ id: 10, note: "still rowid" }]);
+    expect(db.scanTable("rowid_literal")).toEqual([{ id: 20, label: "still rowid too" }]);
+    db.close();
+  });
+
+  it("throws SqliteParseError on truncated payload sizes", () => {
+    nodeFs.rmSync(dbPath, { force: true });
+    nodeFs.rmSync(dbPath + "-wal", { force: true });
+    nodeFs.rmSync(dbPath + "-shm", { force: true });
+    buildSqlite(dbPath, {
+      schema: ["CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"],
+      rows: { t: [{ id: 1, v: "hello world" }] },
+    });
+    const raw = Buffer.from(nodeFs.readFileSync(dbPath));
+    // Corrupt page 2 (leaf table page) cell payload size varint to claim 0x0fff_ffff bytes
+    const pageSize = raw.readUInt16BE(16) || 65536;
+    const p2 = raw.subarray(pageSize, pageSize * 2);
+    const cellPtr = p2.readUInt16BE(8);
+    // Write 4-byte varint encoding huge payload length (> file size)
+    p2[cellPtr] = 0x8f;
+    p2[cellPtr + 1] = 0xff;
+    p2[cellPtr + 2] = 0xff;
+    p2[cellPtr + 3] = 0x7f;
+    nodeFs.writeFileSync(dbPath, raw);
+    const db = openSqliteReadOnly(dbPath);
+    expect(() => db.scanTable("t")).toThrow(SqliteParseError);
+    db.close();
+  });
 });
 
 describe.skipIf(!SKIP)("sqlite-readonly parser (skipped: no python)", () => {

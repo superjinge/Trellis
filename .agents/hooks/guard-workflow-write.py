@@ -188,15 +188,43 @@ def _extract_target_path(args: dict[str, Any]) -> str | None:
     return None
 
 
+_TRELLIS_PROJECT_MARKERS = frozenset(
+    {
+        "workflow.md",
+        "workflows",
+        "scripts",
+        "tasks",
+        "spec",
+        "config.yaml",
+        "workspace",
+        ".developer",
+        ".version",
+        ".template-hashes.json",
+        ".runtime",
+    }
+)
+_TRELLIS_GLOBAL_ONLY_ENTRIES = frozenset({"channels", "spec-inject", ".DS_Store"})
+
+
 def _is_usable_trellis_dir(cur: Path) -> bool:
     trellis_dir = cur / DIR_WORKFLOW
     if not trellis_dir.is_dir():
         return False
+    try:
+        entries = {entry.name for entry in trellis_dir.iterdir()}
+    except OSError:
+        return False
+    try:
+        is_home = cur.resolve() == Path.home().resolve()
+    except (OSError, RuntimeError):
+        is_home = False
+    if is_home:
+        return bool(entries & _TRELLIS_PROJECT_MARKERS)
     if (cur / ".git").is_file():
-        try:
-            return any(trellis_dir.iterdir())
-        except OSError:
-            return False
+        non_ds = entries - {".DS_Store"}
+        return bool(non_ds) and not non_ds.issubset(_TRELLIS_GLOBAL_ONLY_ENTRIES)
+    if entries and entries.issubset(_TRELLIS_GLOBAL_ONLY_ENTRIES):
+        return not bool(entries - {".DS_Store"})
     return True
 
 
@@ -364,23 +392,67 @@ def _anchor_target_path(raw_target: str, hook_input: dict[str, Any]) -> Path:
     return Path(os.path.normpath(str(base / tpath)))
 
 
-def _resolve_repo_roots(
-    hook_input: dict[str, Any],
-    target_path: str,
-) -> tuple[Path, Path] | None:
-    candidates: list[Path] = []
+def _trusted_workspace_roots(hook_input: dict[str, Any]) -> list[Path]:
+    out: list[Path] = []
     payload_cwd = _string_value(hook_input.get("cwd"))
     if payload_cwd and payload_cwd != "/":
-        candidates.append(Path(payload_cwd))
+        out.append(Path(payload_cwd))
     ws_paths = hook_input.get("workspacePaths")
     if isinstance(ws_paths, list):
         for ws in ws_paths:
             ws_val = _string_value(ws)
             if ws_val and ws_val != "/":
-                candidates.append(Path(ws_val))
-                break
+                out.append(Path(ws_val))
+    return out
+
+
+def _is_trusted_scripts_root(resolved_root: Path, hook_input: dict[str, Any]) -> bool:
+    """Only execute `resolved_root/.trellis/scripts/common/workflow_check.py` when
+    the repo belongs to the active session's cwd/workspacePaths (or when the
+    payload carries neither, e.g. standalone unit tests)."""
+    trusted = _trusted_workspace_roots(hook_input)
+    if not trusted:
+        return True
+    try:
+        target_real = resolved_root.resolve()
+    except OSError:
+        return False
+    for cand in trusted:
+        walked = _walk_trellis_roots(cand)
+        if walked is None:
+            continue
+        try:
+            if walked[1].resolve() == target_real:
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _resolve_repo_roots(
+    hook_input: dict[str, Any],
+    target_path: str,
+) -> tuple[Path, Path] | None:
     anchored = _anchor_target_path(target_path, hook_input)
-    candidates.append(anchored.parent)
+    trusted = _trusted_workspace_roots(hook_input)
+    # 1. Prefer the trusted workspace/cwd entry that actually contains `anchored`
+    #    (longest prefix wins) so multi-workspace writes hit the exact target repo.
+    matched_ws: list[tuple[int, Path]] = []
+    for ws in trusted:
+        try:
+            anchored_real = anchored.resolve()
+            ws_real = ws.resolve()
+            if _is_within(anchored_real, ws_real) or _is_within(anchored, ws):
+                matched_ws.append((len(str(ws_real)), ws))
+        except OSError:
+            continue
+    for _, ws in sorted(matched_ws, key=lambda pair: pair[0], reverse=True):
+        found = _walk_trellis_roots(ws)
+        if found is not None:
+            return (found[0], found[1])
+
+    candidates: list[Path] = [anchored.parent]
+    candidates.extend(trusted)
     try:
         candidates.append(Path(os.getcwd()))
     except OSError:
@@ -677,12 +749,16 @@ def _check_workflow(
     content: str,
     *,
     filename: str | None = None,
+    hook_input: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Validate workflow content via ``common.workflow_check.check_workflow_content``.
 
     Returns ``None`` (fail-open with stderr warning) if ``common.workflow_check``
-    is unavailable in this workspace.
+    is unavailable in this workspace or if ``repo_root`` lies outside the active
+    session's trusted workspaces.
     """
+    if hook_input is not None and not _is_trusted_scripts_root(repo_root, hook_input):
+        return None
     scripts_dir = repo_root / DIR_WORKFLOW / "scripts"
     if str(scripts_dir) not in sys.path:
         sys.path.insert(0, str(scripts_dir))
@@ -759,6 +835,8 @@ def _guard_default_workflow_switch(
     old_val: str,
     new_present: bool,
     new_val: str,
+    *,
+    hook_input: dict[str, Any] | None = None,
 ) -> tuple[str, str] | None:
     """Validate changes to default_workflow / workflow=. Returns (decision, reason) or None."""
     if old_present == new_present and old_val == new_val:
@@ -796,6 +874,7 @@ def _guard_default_workflow_switch(
         repo_root,
         variant_content,
         filename=f".trellis/workflows/{new_val}.md",
+        hook_input=hook_input,
     )
     if check_res is not None and not check_res.get("ok", False):
         return (
@@ -989,7 +1068,12 @@ def evaluate_guard(
     if rel_posix == ".trellis/workflow.md":
         prospective = _compute_prospective_content(tool_name, args, target_file)
         if prospective is not None:
-            check_res = _check_workflow(resolved_root, prospective, filename=rel_posix)
+            check_res = _check_workflow(
+                resolved_root,
+                prospective,
+                filename=rel_posix,
+                hook_input=hook_input,
+            )
             if check_res is not None and not check_res.get("ok", False):
                 return (
                     "deny",
@@ -1027,6 +1111,7 @@ def evaluate_guard(
             old_val,
             new_present,
             new_val,
+            hook_input=hook_input,
         )
         if (
             switch_res is not None
@@ -1060,6 +1145,7 @@ def evaluate_guard(
             old_val,
             new_present,
             new_val,
+            hook_input=hook_input,
         )
         if (
             switch_res is not None
@@ -1085,7 +1171,12 @@ def evaluate_guard(
             )
         prospective = _compute_prospective_content(tool_name, args, target_file)
         if prospective is not None:
-            check_res = _check_workflow(resolved_root, prospective, filename=rel_posix)
+            check_res = _check_workflow(
+                resolved_root,
+                prospective,
+                filename=rel_posix,
+                hook_input=hook_input,
+            )
             if check_res is not None and not check_res.get("ok", False):
                 wf_id = rest[:-3]
                 return (

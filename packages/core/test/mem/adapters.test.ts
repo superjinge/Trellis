@@ -1367,6 +1367,90 @@ describe("piListSessions / piExtractDialogue", () => {
     // Pi kept the entry on the active branch, so recall finds it again.
     expect(piSearch(s, "discarded").count).toBe(1);
   });
+
+  it("derives fallback title from first user message, preserves explicit title on empty session_info, and skips empty sessions", () => {
+    const fallbackId = "018f0000-pi-fallback";
+    const fallbackFile = nodePath.join(
+      projectDir,
+      `2026-06-18_${fallbackId}.jsonl`,
+    );
+    writeJsonl(fallbackFile, [
+      {
+        type: "session",
+        version: 3,
+        id: fallbackId,
+        timestamp: "2026-06-18T11:00:00.000Z",
+        cwd: projectCwd,
+      },
+      {
+        type: "message",
+        id: "u1",
+        parentId: null,
+        timestamp: "2026-06-18T11:00:01.000Z",
+        message: {
+          role: "user",
+          content: "Investigate Pi fallback title generation\nSecond line",
+        },
+      },
+    ]);
+
+    const keepTitleId = "018f0000-pi-keep-title";
+    const keepTitleFile = nodePath.join(
+      projectDir,
+      `2026-06-18_${keepTitleId}.jsonl`,
+    );
+    writeJsonl(keepTitleFile, [
+      {
+        type: "session",
+        version: 3,
+        id: keepTitleId,
+        timestamp: "2026-06-18T11:01:00.000Z",
+        cwd: projectCwd,
+      },
+      {
+        type: "session_info",
+        id: "n1",
+        parentId: null,
+        timestamp: "2026-06-18T11:01:01.000Z",
+        name: "Explicit Pi Title",
+      },
+      {
+        type: "session_info",
+        id: "n2",
+        parentId: "n1",
+        timestamp: "2026-06-18T11:01:02.000Z",
+        name: "   ",
+      },
+      {
+        type: "message",
+        id: "u1",
+        parentId: "n2",
+        timestamp: "2026-06-18T11:01:03.000Z",
+        message: { role: "user", content: "Fallback should not win" },
+      },
+    ]);
+
+    const emptyId = "018f0000-pi-empty";
+    const emptyFile = nodePath.join(projectDir, `2026-06-18_${emptyId}.jsonl`);
+    writeJsonl(emptyFile, [
+      {
+        type: "session",
+        version: 3,
+        id: emptyId,
+        timestamp: "2026-06-18T11:02:00.000Z",
+        cwd: projectCwd,
+      },
+    ]);
+
+    const found = piListSessions(mkFilter({ cwd: projectCwd }));
+    expect(found.find((s) => s.id === fallbackId)?.title).toBe(
+      "Investigate Pi fallback title generation",
+    );
+    expect(found.find((s) => s.id === keepTitleId)?.title).toBe(
+      "Explicit Pi Title",
+    );
+    expect(found.find((s) => s.id === emptyId)).toBeUndefined();
+  });
 });
 
 // =============================================================================
