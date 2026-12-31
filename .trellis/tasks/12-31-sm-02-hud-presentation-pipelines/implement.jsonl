@@ -1,0 +1,5 @@
+{"file": ".trellis/tasks/12-31-state-machine-elevation/research/state-machine-audit.md", "reason": "Complete line-numbered audit of Campaign 2 presentation and pipeline state machines"}
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "Cross-layer seam and data-flow design guidance"}
+{"file": ".trellis/spec/guides/code-reuse-thinking-guide.md", "reason": "Shared StatusPulseIndicator and reuse principles"}
+{"file": "~/.gemini/config/skills/codebase-design/SKILL.md", "reason": "Deep module and seam vocabulary required before refactoring"}
+{"file": "~/.gemini/config/skills/codebase-design/DEEPENING.md", "reason": "Dependency categories and seam discipline for pure reducer extraction"}

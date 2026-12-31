@@ -1,0 +1,11 @@
+{"file": ".trellis/tasks/12-31-state-machine-elevation/research/state-machine-audit.md", "reason": "Complete line-numbered audit of Campaign 4 task, workflow, session, and CLI defects"}
+{"file": ".trellis/spec/core/backend/index.md", "reason": "Core package task and mem module conventions"}
+{"file": ".trellis/spec/cli/backend/workflow-state-contract.md", "reason": "Workflow state contract and cross-language invariants"}
+{"file": ".trellis/spec/cli/backend/script-conventions/active-task-core.md", "reason": "Session-scoped active task binding invariants"}
+{"file": ".trellis/spec/cli/backend/script-conventions/active-task-tickets-and-env.md", "reason": "Shell ticket bridge and environment resolution rules"}
+{"file": ".trellis/spec/cli/backend/commands-update/hashing-pitfalls-and-tests.md", "reason": "Template hashing, backup, and update ordering pitfalls"}
+{"file": ".trellis/spec/cli/backend/commands-ablate.md", "reason": "Ablation transaction status and restore invariants"}
+{"file": ".trellis/spec/cli/backend/filesystem-safety.md", "reason": "Atomic file write and locking safety conventions"}
+{"file": ".trellis/spec/cli/backend/platform-integration/hooks-and-extensions.md", "reason": "Hook integration and platform guard parity"}
+{"file": ".trellis/spec/cli/unit-test/conventions.md", "reason": "Vitest isolation and assertion conventions"}
+{"file": "~/.gemini/config/skills/codebase-design/SKILL.md", "reason": "Deep module and seam vocabulary required before refactoring"}

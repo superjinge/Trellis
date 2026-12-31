@@ -1,0 +1,4 @@
+{"file": ".trellis/tasks/12-31-state-machine-elevation/research/state-machine-audit.md", "reason": "Verify all Campaign 1 state machine defects are resolved"}
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "Verify session-lifecycle-v1.json cross-repo contract parity"}
+{"file": ".trellis/spec/cli/unit-test/conventions.md", "reason": "Verify deterministic unit test conventions"}
+{"file": "~/.gemini/config/skills/code-review-expert/SKILL.md", "reason": "Headless Deep Stack Audit gate"}

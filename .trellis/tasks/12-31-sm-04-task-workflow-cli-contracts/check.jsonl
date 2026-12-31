@@ -1,0 +1,7 @@
+{"file": ".trellis/tasks/12-31-state-machine-elevation/research/state-machine-audit.md", "reason": "Verify all Campaign 4 task, session, workflow, and CLI defects are resolved"}
+{"file": ".trellis/spec/cli/backend/workflow-state-contract.md", "reason": "Verify unified task lifecycle and workflow contract parity"}
+{"file": ".trellis/spec/cli/backend/script-conventions/active-task-core.md", "reason": "Verify active task binding and worktree isolation"}
+{"file": ".trellis/spec/cli/backend/commands-update/hashing-pitfalls-and-tests.md", "reason": "Verify hashes-before-version and corrupt hash handling"}
+{"file": ".trellis/spec/cli/backend/filesystem-safety.md", "reason": "Verify atomic writes and symlink safety"}
+{"file": ".trellis/spec/cli/unit-test/integration-patterns.md", "reason": "Verify CLI integration test patterns"}
+{"file": "~/.gemini/config/skills/code-review-expert/SKILL.md", "reason": "Headless Deep Stack Audit gate"}

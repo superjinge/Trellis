@@ -1,0 +1,7 @@
+{"file": ".trellis/tasks/12-31-state-machine-elevation/research/state-machine-audit.md", "reason": "Verify all Campaign 3 channel worker and lock defects are resolved"}
+{"file": ".trellis/spec/core/backend/index.md", "reason": "Verify core package purity and zero process.env mutation"}
+{"file": ".trellis/spec/cli/backend/commands-channel/contracts-events-and-oom.md", "reason": "Verify channel event and worker termination contracts"}
+{"file": ".trellis/spec/cli/backend/commands-channel/validation-tests-and-patterns.md", "reason": "Verify channel regression test patterns"}
+{"file": ".trellis/spec/cli/backend/filesystem-safety.md", "reason": "Verify atomic lock safety without 0-byte TOCTOU"}
+{"file": ".trellis/spec/cli/unit-test/conventions.md", "reason": "Verify test isolation and assertion conventions"}
+{"file": "~/.gemini/config/skills/code-review-expert/SKILL.md", "reason": "Headless Deep Stack Audit gate"}

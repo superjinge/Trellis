@@ -1,0 +1,10 @@
+{"file": ".trellis/tasks/12-31-state-machine-elevation/research/state-machine-audit.md", "reason": "Complete line-numbered audit of Campaign 3 channel worker and lock bugs"}
+{"file": ".trellis/spec/core/backend/index.md", "reason": "Core package architecture and export invariants"}
+{"file": ".trellis/spec/cli/backend/trellis-core-sdk.md", "reason": "Shared @mindfoldhq/trellis-core SDK conventions"}
+{"file": ".trellis/spec/cli/backend/commands-channel.md", "reason": "Channel command surface and invariants"}
+{"file": ".trellis/spec/cli/backend/commands-channel/contracts-events-and-oom.md", "reason": "Channel event log, worker lifecycle, and OOM contracts"}
+{"file": ".trellis/spec/cli/backend/commands-channel/contracts-codex-and-layout.md", "reason": "Channel adapter and disk layout contracts"}
+{"file": ".trellis/spec/cli/backend/commands-ablate.md", "reason": "Ablation lock reuse boundaries"}
+{"file": ".trellis/spec/cli/backend/filesystem-safety.md", "reason": "Atomic file write and locking safety conventions"}
+{"file": ".trellis/spec/cli/unit-test/conventions.md", "reason": "Vitest isolation and assertion conventions"}
+{"file": "~/.gemini/config/skills/codebase-design/SKILL.md", "reason": "Deep module and seam vocabulary required before refactoring"}
