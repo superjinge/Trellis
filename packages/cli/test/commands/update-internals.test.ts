@@ -15,7 +15,7 @@ import {
   applyConfigSectionsAdded,
   cleanupEmptyDirs,
   collectPendingConfigSections,
-  collectShadowedLegacyAntigravitySkills,
+  collectShadowedLegacySkills,
   deduplicateSymlinkAliasTemplates,
   executeShadowedLegacySkillDeletes,
   extractConfigSection,
@@ -682,10 +682,10 @@ describe("formatUnifiedDiff", () => {
 });
 
 // =============================================================================
-// Shadowed legacy Antigravity skills cleanup (.agent/skills/trellis-*)
+// Shadowed legacy skills cleanup (.agent/skills/trellis-*, .pi/skills/trellis-*)
 // =============================================================================
 
-describe("collectShadowedLegacyAntigravitySkills & executeShadowedLegacySkillDeletes", () => {
+describe("collectShadowedLegacySkills & executeShadowedLegacySkillDeletes", () => {
   let tmpDir: string;
 
   beforeEach(() => {
@@ -756,7 +756,7 @@ describe("collectShadowedLegacyAntigravitySkills & executeShadowedLegacySkillDel
     };
     saveHashes(tmpDir, hashes);
 
-    const classified = collectShadowedLegacyAntigravitySkills(
+    const classified = collectShadowedLegacySkills(
       tmpDir,
       templates,
       hashes,
@@ -828,7 +828,7 @@ describe("collectShadowedLegacyAntigravitySkills & executeShadowedLegacySkillDel
       "# old update-spec\n",
     );
 
-    const classified = collectShadowedLegacyAntigravitySkills(
+    const classified = collectShadowedLegacySkills(
       tmpDir,
       templates,
       {},
@@ -856,7 +856,213 @@ describe("collectShadowedLegacyAntigravitySkills & executeShadowedLegacySkillDel
           "dir",
         );
         expect(
-          collectShadowedLegacyAntigravitySkills(symDir, templates, {}, []),
+          collectShadowedLegacySkills(symDir, templates, {}, []),
+        ).toEqual([]);
+      } finally {
+        fs.rmSync(symDir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it("cleans unmodified legacy .pi/skills/trellis-* dirs, prunes hashes, removes empty parent, and respects safety guards", () => {
+    const templates = new Map<string, string>([
+      [".agents/skills/trellis-before-dev/SKILL.md", "# new before-dev\n"],
+      [".agents/skills/trellis-check/SKILL.md", "# new check\n"],
+      [".agents/skills/trellis-meta/SKILL.md", "# new meta\n"],
+      [".agents/skills/trellis-meta/references/overview.md", "# overview\n"],
+      [".agents/skills/trellis-update-spec/SKILL.md", "# new update-spec\n"],
+    ]);
+
+    // 1. Tracked unmodified legacy Pi skill -> delete
+    const oldBeforeDev = "# old before-dev\n";
+    fs.mkdirSync(path.join(tmpDir, ".pi/skills/trellis-before-dev"), {
+      recursive: true,
+    });
+    fs.writeFileSync(
+      path.join(tmpDir, ".pi/skills/trellis-before-dev/SKILL.md"),
+      oldBeforeDev,
+    );
+
+    // 2. Untracked legacy bundled copy matching canonical layout -> delete
+    fs.mkdirSync(path.join(tmpDir, ".pi/skills/trellis-meta/references"), {
+      recursive: true,
+    });
+    fs.writeFileSync(
+      path.join(tmpDir, ".pi/skills/trellis-meta/SKILL.md"),
+      "# old meta\n",
+    );
+    fs.writeFileSync(
+      path.join(tmpDir, ".pi/skills/trellis-meta/references/overview.md"),
+      "# old overview\n",
+    );
+
+    // 3. Modified tracked Pi skill -> skip-modified
+    fs.mkdirSync(path.join(tmpDir, ".pi/skills/trellis-check"), {
+      recursive: true,
+    });
+    fs.writeFileSync(
+      path.join(tmpDir, ".pi/skills/trellis-check/SKILL.md"),
+      "# user customized check\n",
+    );
+
+    // 4. Extra unknown file in legacy Pi skill -> skip-modified
+    fs.mkdirSync(path.join(tmpDir, ".pi/skills/trellis-update-spec"), {
+      recursive: true,
+    });
+    fs.writeFileSync(
+      path.join(tmpDir, ".pi/skills/trellis-update-spec/SKILL.md"),
+      "# old update-spec\n",
+    );
+    fs.writeFileSync(
+      path.join(tmpDir, ".pi/skills/trellis-update-spec/custom.md"),
+      "# keep me\n",
+    );
+
+    // 5. Custom non-trellis skill under .pi/skills/ -> never touched
+    fs.mkdirSync(path.join(tmpDir, ".pi/skills/my-custom"), {
+      recursive: true,
+    });
+    fs.writeFileSync(
+      path.join(tmpDir, ".pi/skills/my-custom/SKILL.md"),
+      "# custom skill\n",
+    );
+
+    const hashes: Record<string, string> = {
+      ".pi/skills/trellis-before-dev/SKILL.md": computeHash(oldBeforeDev),
+      ".pi/skills/trellis-check/SKILL.md": computeHash("# pristine check\n"),
+      ".agents/skills/trellis-before-dev/SKILL.md": computeHash(
+        "# new before-dev\n",
+      ),
+    };
+    saveHashes(tmpDir, hashes);
+
+    const classified = collectShadowedLegacySkills(
+      tmpDir,
+      templates,
+      hashes,
+      [],
+    );
+    expect(
+      Object.fromEntries(classified.map((c) => [c.skillName, c.action])),
+    ).toEqual({
+      "trellis-before-dev": "delete",
+      "trellis-check": "skip-modified",
+      "trellis-meta": "delete",
+      "trellis-update-spec": "skip-modified",
+    });
+    expect(classified.every((c) => c.legacyRoot === ".pi/skills")).toBe(true);
+
+    const deletedCount = executeShadowedLegacySkillDeletes(classified, tmpDir);
+    expect(deletedCount).toBe(2);
+    expect(
+      fs.existsSync(path.join(tmpDir, ".pi/skills/trellis-before-dev")),
+    ).toBe(false);
+    expect(fs.existsSync(path.join(tmpDir, ".pi/skills/trellis-meta"))).toBe(
+      false,
+    );
+    expect(
+      fs.existsSync(path.join(tmpDir, ".pi/skills/trellis-check/SKILL.md")),
+    ).toBe(true);
+    expect(
+      fs.existsSync(
+        path.join(tmpDir, ".pi/skills/trellis-update-spec/custom.md"),
+      ),
+    ).toBe(true);
+    expect(
+      fs.existsSync(path.join(tmpDir, ".pi/skills/my-custom/SKILL.md")),
+    ).toBe(true);
+
+    const remainingHashes = loadHashes(tmpDir);
+    expect(
+      remainingHashes[".pi/skills/trellis-before-dev/SKILL.md"],
+    ).toBeUndefined();
+    expect(remainingHashes[".pi/skills/trellis-check/SKILL.md"]).toBeDefined();
+    expect(
+      remainingHashes[".agents/skills/trellis-before-dev/SKILL.md"],
+    ).toBeDefined();
+
+    // Respect update.skip on .pi/skills/
+    const skippedTmp = fs.mkdtempSync(
+      path.join(os.tmpdir(), "trellis-legacy-pi-skip-"),
+    );
+    try {
+      fs.mkdirSync(path.join(skippedTmp, ".pi/skills/trellis-meta"), {
+        recursive: true,
+      });
+      fs.writeFileSync(
+        path.join(skippedTmp, ".pi/skills/trellis-meta/SKILL.md"),
+        "# old meta\n",
+      );
+      fs.mkdirSync(path.join(skippedTmp, ".agents/skills"), {
+        recursive: true,
+      });
+      const skipRes = collectShadowedLegacySkills(
+        skippedTmp,
+        new Map([
+          [".agents/skills/trellis-meta/SKILL.md", "# new meta\n"],
+        ]),
+        {},
+        [".pi/skills/trellis-meta"],
+      );
+      expect(skipRes).toEqual([
+        {
+          legacyRoot: ".pi/skills",
+          skillName: "trellis-meta",
+          relativeDir: ".pi/skills/trellis-meta",
+          action: "skip-update-skip",
+        },
+      ]);
+    } finally {
+      fs.rmSync(skippedTmp, { recursive: true, force: true });
+    }
+
+    // Empty .pi/skills/ parent directory is removed once its last legacy skill is deleted
+    const emptyTmp = fs.mkdtempSync(
+      path.join(os.tmpdir(), "trellis-legacy-pi-empty-"),
+    );
+    try {
+      fs.mkdirSync(path.join(emptyTmp, ".trellis"), { recursive: true });
+      fs.mkdirSync(path.join(emptyTmp, ".agents/skills"), { recursive: true });
+      fs.mkdirSync(path.join(emptyTmp, ".pi/skills/trellis-before-dev"), {
+        recursive: true,
+      });
+      fs.writeFileSync(
+        path.join(emptyTmp, ".pi/skills/trellis-before-dev/SKILL.md"),
+        oldBeforeDev,
+      );
+      const emptyClassified = collectShadowedLegacySkills(
+        emptyTmp,
+        new Map([
+          [".agents/skills/trellis-before-dev/SKILL.md", "# new before-dev\n"],
+        ]),
+        {},
+        [],
+      );
+      expect(executeShadowedLegacySkillDeletes(emptyClassified, emptyTmp)).toBe(
+        1,
+      );
+      expect(fs.existsSync(path.join(emptyTmp, ".pi/skills"))).toBe(false);
+    } finally {
+      fs.rmSync(emptyTmp, { recursive: true, force: true });
+    }
+
+    // Symlinked .pi/skills/ is ignored
+    if (process.platform !== "win32") {
+      const symDir = fs.mkdtempSync(
+        path.join(os.tmpdir(), "trellis-legacy-pi-sym-"),
+      );
+      try {
+        fs.mkdirSync(path.join(symDir, ".agents/skills/trellis-meta"), {
+          recursive: true,
+        });
+        fs.mkdirSync(path.join(symDir, ".pi"), { recursive: true });
+        fs.symlinkSync(
+          path.join(symDir, ".agents/skills"),
+          path.join(symDir, ".pi/skills"),
+          "dir",
+        );
+        expect(
+          collectShadowedLegacySkills(symDir, templates, {}, []),
         ).toEqual([]);
       } finally {
         fs.rmSync(symDir, { recursive: true, force: true });

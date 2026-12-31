@@ -1,6 +1,5 @@
 import { AI_TOOLS } from "../types/ai-tools.js";
 import {
-  applyPullBasedPreludeMarkdown,
   collectSkillTemplates,
   resolveCommands,
   resolveBundledSkills,
@@ -50,7 +49,7 @@ export function collectPiTemplates(): Map<string, string> {
     files.set(filePath, content);
   }
 
-  for (const agent of applyPullBasedPreludeMarkdown(getAllAgents())) {
+  for (const agent of getAllAgents()) {
     files.set(`.pi/agents/${agent.name}.md`, agent.content);
   }
 

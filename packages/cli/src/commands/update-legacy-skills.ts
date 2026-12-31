@@ -1,5 +1,6 @@
 /**
- * Shadowed legacy Antigravity skill cleanup (`.agent/skills/trellis-*` -> `.agents/skills/trellis-*`).
+ * Shadowed legacy skill cleanup (`.agent/skills/trellis-*` and
+ * `.pi/skills/trellis-*` -> `.agents/skills/trellis-*`).
  */
 
 import fs from "node:fs";
@@ -15,8 +16,24 @@ import {
   saveHashes,
 } from "../utils/template-hash.js";
 
-/** Classified shadowed legacy Antigravity skill directory under `.agent/skills/`. */
+interface ShadowedLegacySkillRoot {
+  legacyRoot: string;
+  legacyTypos?: Readonly<Record<string, string>>;
+}
+
+const SHADOWED_LEGACY_SKILL_ROOTS: readonly ShadowedLegacySkillRoot[] = [
+  {
+    legacyRoot: ".agent/skills",
+    legacyTypos: { "trellis-spec-bootstarp": "trellis-spec-bootstrap" },
+  },
+  {
+    legacyRoot: ".pi/skills",
+  },
+];
+
+/** Classified shadowed legacy skill directory under a retired skills root. */
 export interface ShadowedLegacySkillClassified {
+  legacyRoot: string;
   skillName: string;
   relativeDir: string;
   action: "delete" | "skip-modified" | "skip-update-skip";
@@ -50,13 +67,14 @@ function walkRegularFiles(dirPath: string): string[] {
 }
 
 /**
- * Collect legacy Trellis skill directories under `.agent/skills/trellis-*`
- * that shadow canonical shared skills under `.agents/skills/trellis-*`.
+ * Collect legacy Trellis skill directories under retired roots
+ * (`.agent/skills/trellis-*`, `.pi/skills/trellis-*`) that shadow canonical
+ * shared skills under `.agents/skills/trellis-*`.
  *
  * Safety invariants:
  * - Only runs when `templates` actively manages `.agents/skills/trellis-*`.
- * - Never touches non-Trellis custom skills inside `.agent/skills/`.
- * - Never follows symlinks (skips if `.agent/skills` or a skill dir is a symlink,
+ * - Never touches non-Trellis custom skills inside a legacy root.
+ * - Never follows symlinks (skips if a legacy root or skill dir is a symlink,
  *   or resolves to the same realpath as `.agents/skills`).
  * - Respects `update.skip`.
  * - Skips any skill directory containing user-modified tracked files or
@@ -64,7 +82,7 @@ function walkRegularFiles(dirPath: string): string[] {
  *
  * @internal Exported for testing only
  */
-export function collectShadowedLegacyAntigravitySkills(
+export function collectShadowedLegacySkills(
   cwd: string,
   templates: ReadonlyMap<string, string>,
   hashes: TemplateHashes,
@@ -91,164 +109,177 @@ export function collectShadowedLegacyAntigravitySkills(
 
   if (managedSkillFiles.size === 0) return [];
 
-  const legacyRoot = path.join(cwd, ".agent", "skills");
-  let legacyRootStat: fs.Stats;
-  try {
-    legacyRootStat = fs.lstatSync(legacyRoot);
-  } catch {
-    return [];
-  }
-  if (legacyRootStat.isSymbolicLink() || !legacyRootStat.isDirectory()) {
-    return [];
-  }
-
-  // Guard against aliasing `.agent/skills` and `.agents/skills` to the same directory.
   const sharedRoot = path.join(cwd, ".agents", "skills");
+  let sharedRealPath: string | null = null;
   try {
-    if (
-      fs.existsSync(sharedRoot) &&
-      fs.realpathSync(legacyRoot) === fs.realpathSync(sharedRoot)
-    ) {
-      return [];
+    if (fs.existsSync(sharedRoot)) {
+      sharedRealPath = fs.realpathSync(sharedRoot);
     }
   } catch {
     // Ignore realpath failure on dangling symlink; proceed safely.
   }
 
-  // Also clean up the legacy typo directory if `trellis-spec-bootstrap` is managed.
-  const candidateNames = Array.from(managedSkillFiles.keys()).sort();
-  if (managedSkillFiles.has("trellis-spec-bootstrap")) {
-    candidateNames.push("trellis-spec-bootstarp");
-  }
-
+  const baseCandidates = Array.from(managedSkillFiles.keys()).sort();
   const results: ShadowedLegacySkillClassified[] = [];
 
-  for (const skillName of candidateNames) {
-    const relativeDir = `.agent/skills/${skillName}`;
-    const fullDir = path.join(cwd, ".agent", "skills", skillName);
-
-    let dirStat: fs.Stats;
+  for (const spec of SHADOWED_LEGACY_SKILL_ROOTS) {
+    const legacyRootDir = path.join(cwd, ...spec.legacyRoot.split("/"));
+    let legacyRootStat: fs.Stats;
     try {
-      dirStat = fs.lstatSync(fullDir);
+      legacyRootStat = fs.lstatSync(legacyRootDir);
     } catch {
       continue;
     }
-    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+    if (legacyRootStat.isSymbolicLink() || !legacyRootStat.isDirectory()) {
       continue;
     }
 
-    const isSkipped = skipPaths.some((skip) => {
-      const norm = toPosix(skip).replace(/\/+$/, "");
-      if (!norm) return false;
-      return (
-        relativeDir === norm ||
-        relativeDir.startsWith(`${norm}/`) ||
-        norm.startsWith(`${relativeDir}/`)
-      );
-    });
-    if (isSkipped) {
-      results.push({ skillName, relativeDir, action: "skip-update-skip" });
-      continue;
-    }
-
-    const canonicalName =
-      skillName === "trellis-spec-bootstarp"
-        ? "trellis-spec-bootstrap"
-        : skillName;
-    const expectedSubPaths =
-      managedSkillFiles.get(canonicalName) ?? new Set<string>();
-
-    const files = walkRegularFiles(fullDir);
-    let hasUserModification = false;
-    let hasUntrackedFiles = false;
-
-    for (const fullPath of files) {
-      const relativePath = toPosix(path.relative(cwd, fullPath));
-      if (path.posix.basename(relativePath) === ".DS_Store") continue;
-
-      const subPath = relativePath.slice(relativeDir.length + 1);
-      const isTracked = hashes[relativePath] !== undefined;
-
-      if (isTracked) {
-        if (isTemplateModified(cwd, relativePath, hashes)) {
-          hasUserModification = true;
-          break;
+    // Guard against aliasing a legacy root and `.agents/skills` to the same directory.
+    if (sharedRealPath !== null) {
+      try {
+        if (fs.realpathSync(legacyRootDir) === sharedRealPath) {
+          continue;
         }
+      } catch {
+        // Ignore realpath failure on dangling symlink; proceed safely.
+      }
+    }
+
+    const typoMap = spec.legacyTypos ?? {};
+    const candidateNames = [...baseCandidates];
+    for (const [typoName, canonicalName] of Object.entries(typoMap)) {
+      if (managedSkillFiles.has(canonicalName)) {
+        candidateNames.push(typoName);
+      }
+    }
+
+    for (const skillName of candidateNames) {
+      const relativeDir = `${spec.legacyRoot}/${skillName}`;
+      const fullDir = path.join(legacyRootDir, skillName);
+
+      let dirStat: fs.Stats;
+      try {
+        dirStat = fs.lstatSync(fullDir);
+      } catch {
+        continue;
+      }
+      if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
         continue;
       }
 
-      if (!expectedSubPaths.has(subPath)) {
-        hasUserModification = true;
-        break;
+      const isSkipped = skipPaths.some((skip) => {
+        const norm = toPosix(skip).replace(/\/+$/, "");
+        if (!norm) return false;
+        return (
+          relativeDir === norm ||
+          relativeDir.startsWith(`${norm}/`) ||
+          norm.startsWith(`${relativeDir}/`)
+        );
+      });
+      if (isSkipped) {
+        results.push({
+          legacyRoot: spec.legacyRoot,
+          skillName,
+          relativeDir,
+          action: "skip-update-skip",
+        });
+        continue;
       }
-      hasUntrackedFiles = true;
-    }
 
-    results.push({
-      skillName,
-      relativeDir,
-      action: hasUserModification ? "skip-modified" : "delete",
-      hasUntrackedFiles,
-    });
+      const canonicalName = typoMap[skillName] ?? skillName;
+      const expectedSubPaths =
+        managedSkillFiles.get(canonicalName) ?? new Set<string>();
+
+      const files = walkRegularFiles(fullDir);
+      let hasUserModification = false;
+      let hasUntrackedFiles = false;
+
+      for (const fullPath of files) {
+        const relativePath = toPosix(path.relative(cwd, fullPath));
+        if (path.posix.basename(relativePath) === ".DS_Store") continue;
+
+        const subPath = relativePath.slice(relativeDir.length + 1);
+        const isTracked = hashes[relativePath] !== undefined;
+
+        if (isTracked) {
+          if (isTemplateModified(cwd, relativePath, hashes)) {
+            hasUserModification = true;
+            break;
+          }
+          continue;
+        }
+
+        if (!expectedSubPaths.has(subPath)) {
+          hasUserModification = true;
+          break;
+        }
+        hasUntrackedFiles = true;
+      }
+
+      results.push({
+        legacyRoot: spec.legacyRoot,
+        skillName,
+        relativeDir,
+        action: hasUserModification ? "skip-modified" : "delete",
+        hasUntrackedFiles,
+      });
+    }
   }
 
   return results;
 }
 
 /**
- * Print summary for shadowed legacy `.agent/skills/trellis-*` cleanup.
+ * Print summary for shadowed legacy skills cleanup, grouped by legacy root.
  */
 export function printShadowedLegacySkillsSummary(
   classified: ShadowedLegacySkillClassified[],
 ): void {
-  const toDelete = classified.filter((c) => c.action === "delete");
-  const modified = classified.filter((c) => c.action === "skip-modified");
-  const updateSkip = classified.filter((c) => c.action === "skip-update-skip");
+  if (classified.length === 0) return;
 
-  if (
-    toDelete.length === 0 &&
-    modified.length === 0 &&
-    updateSkip.length === 0
-  ) {
-    return;
-  }
+  for (const spec of SHADOWED_LEGACY_SKILL_ROOTS) {
+    const group = classified.filter((c) => c.legacyRoot === spec.legacyRoot);
+    if (group.length === 0) continue;
 
-  console.log(
-    chalk.cyan(
-      "  Shadowed legacy Antigravity skills cleanup (.agent/skills/ → .agents/skills/):",
-    ),
-  );
+    const toDelete = group.filter((c) => c.action === "delete");
+    const modified = group.filter((c) => c.action === "skip-modified");
+    const updateSkip = group.filter((c) => c.action === "skip-update-skip");
+    const typoMap = spec.legacyTypos ?? {};
 
-  for (const c of toDelete) {
-    const targetName =
-      c.skillName === "trellis-spec-bootstarp"
-        ? "trellis-spec-bootstrap"
-        : c.skillName;
-    const note = c.hasUntrackedFiles
-      ? " (legacy untracked bundled copy; backed up in .trellis/.backup-* before removal)"
-      : ` (superseded by .agents/skills/${targetName}/)`;
-    console.log(chalk.green(`    ✕ ${c.relativeDir}/${note}`));
-  }
-
-  for (const c of modified) {
     console.log(
-      chalk.yellow(
-        `    ? ${c.relativeDir}/ (contains modified or custom files, skipped — merge into .agents/skills/ manually)`,
+      chalk.cyan(
+        `  Shadowed legacy skills cleanup (${spec.legacyRoot}/ → .agents/skills/):`,
       ),
     );
-  }
 
-  for (const c of updateSkip) {
-    console.log(chalk.gray(`    ○ ${c.relativeDir}/ (skipped, update.skip)`));
-  }
+    for (const c of toDelete) {
+      const targetName = typoMap[c.skillName] ?? c.skillName;
+      const note = c.hasUntrackedFiles
+        ? " (legacy untracked bundled copy; backed up in .trellis/.backup-* before removal)"
+        : ` (superseded by .agents/skills/${targetName}/)`;
+      console.log(chalk.green(`    ✕ ${c.relativeDir}/${note}`));
+    }
 
-  console.log("");
+    for (const c of modified) {
+      console.log(
+        chalk.yellow(
+          `    ? ${c.relativeDir}/ (contains modified or custom files, skipped — merge into .agents/skills/ manually)`,
+        ),
+      );
+    }
+
+    for (const c of updateSkip) {
+      console.log(chalk.gray(`    ○ ${c.relativeDir}/ (skipped, update.skip)`));
+    }
+
+    console.log("");
+  }
 }
 
 /**
- * Remove shadowed legacy `.agent/skills/trellis-*` directories, prune their
- * stale entries from `.template-hashes.json`, and remove `.agent/skills/` only
- * if it becomes completely empty.
+ * Remove shadowed legacy skill directories, prune their stale entries from
+ * `.template-hashes.json`, and remove each touched legacy root only if it
+ * becomes completely empty.
  *
  * @internal Exported for testing only
  */
@@ -261,6 +292,7 @@ export function executeShadowedLegacySkillDeletes(
 
   let deleted = 0;
   const removedPrefixes: string[] = [];
+  const touchedRoots = new Set<string>();
 
   for (const c of toDelete) {
     const fullDir = path.join(cwd, c.relativeDir);
@@ -269,6 +301,7 @@ export function executeShadowedLegacySkillDeletes(
       if (stat.isSymbolicLink() || !stat.isDirectory()) continue;
       fs.rmSync(fullDir, { recursive: true, force: true });
       removedPrefixes.push(`${c.relativeDir}/`);
+      touchedRoots.add(c.legacyRoot);
       deleted++;
     } catch {
       // Directory may have been removed between classify and execute
@@ -289,7 +322,9 @@ export function executeShadowedLegacySkillDeletes(
     if (pruned) {
       saveHashes(cwd, nextHashes);
     }
-    cleanupEmptyDirs(cwd, ".agent/skills");
+    for (const legacyRoot of touchedRoots) {
+      cleanupEmptyDirs(cwd, legacyRoot);
+    }
   }
 
   return deleted;

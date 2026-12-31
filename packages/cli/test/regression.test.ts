@@ -10243,7 +10243,7 @@ describe("regression: pi uses TypeScript extension assets instead of Python hook
     expect(fs.existsSync(path.join(tmpDir, ".pi", "hooks"))).toBe(false);
   });
 
-  it("installs a subagent-capable extension and pull-based agent context", () => {
+  it("installs a subagent-capable extension and marker-based dual-channel agent context", () => {
     const extension = fs.readFileSync(
       path.join(tmpDir, ".pi", "extensions", "trellis", "index.ts"),
       "utf-8",
@@ -10257,8 +10257,10 @@ describe("regression: pi uses TypeScript extension assets instead of Python hook
         path.join(tmpDir, ".pi", "agents", agent),
         "utf-8",
       );
-      expect(content).toContain("Required: Load Trellis Context First");
+      expect(content).toContain("Trellis Context Loading Protocol");
+      expect(content).toContain("<!-- trellis-hook-injected -->");
       expect(content).toContain("task.py current --source");
+      expect(content).not.toContain("Required: Load Trellis Context First");
     }
   });
 });

@@ -1720,6 +1720,40 @@ function buildStartupContext(
     .join("\n\n");
 }
 
+function materializeTaskArtifacts(
+  trellisRoot: string,
+  relTaskDir: string,
+  limits: ContextInjectionLimits,
+  budget: ContextBudget,
+): { prd: string | null; design: string | null; impl: string | null } {
+  return {
+    prd: materializeArtifact(
+      trellisRoot,
+      `${relTaskDir}/prd.md`,
+      `${relTaskDir}/prd.md (Requirements)`,
+      "Requirements document",
+      limits,
+      budget,
+    ),
+    design: materializeArtifact(
+      trellisRoot,
+      `${relTaskDir}/design.md`,
+      `${relTaskDir}/design.md (Technical Design)`,
+      "Technical design document",
+      limits,
+      budget,
+    ),
+    impl: materializeArtifact(
+      trellisRoot,
+      `${relTaskDir}/implement.md`,
+      `${relTaskDir}/implement.md (Execution Plan)`,
+      "Execution plan document",
+      limits,
+      budget,
+    ),
+  };
+}
+
 function buildContext(root: string, agent: string, key: string | null): string {
   const { codeRoot, trellisRoot } = findRoots(root);
   const dir = readTaskDir(root, key);
@@ -1761,27 +1795,9 @@ function buildContext(root: string, agent: string, key: string | null): string {
   const spec = specBlocks.join("\n\n");
 
   // 2-4. Task artifacts, in order: prd.md -> design.md -> implement.md.
-  const prd = materializeArtifact(
+  const { prd, design, impl } = materializeTaskArtifacts(
     trellisRoot,
-    `${relTaskDir}/prd.md`,
-    `${relTaskDir}/prd.md (Requirements)`,
-    "Requirements document",
-    limits,
-    budget,
-  );
-  const design = materializeArtifact(
-    trellisRoot,
-    `${relTaskDir}/design.md`,
-    `${relTaskDir}/design.md (Technical Design)`,
-    "Technical design document",
-    limits,
-    budget,
-  );
-  const impl = materializeArtifact(
-    trellisRoot,
-    `${relTaskDir}/implement.md`,
-    `${relTaskDir}/implement.md (Execution Plan)`,
-    "Execution plan document",
+    relTaskDir,
     limits,
     budget,
   );
@@ -1790,6 +1806,7 @@ function buildContext(root: string, agent: string, key: string | null): string {
   // (from materializeArtifact) — no extra "### x.md" wrapper needed, that
   // would just double the header.
   return [
+    "<!-- trellis-hook-injected -->",
     `## Trellis Task Context`,
     `Task directory: ${dir}`,
     "",
@@ -1797,6 +1814,40 @@ function buildContext(root: string, agent: string, key: string | null): string {
     design ? "\n" + design : "",
     impl ? "\n" + impl : "",
     spec ? "\n### Curated Spec / Research Context\n" + spec : "",
+  ].join("\n");
+}
+
+function buildMainTaskContext(root: string, key: string | null): string {
+  const { trellisRoot } = findRoots(root);
+  const dir = readTaskDir(root, key);
+  if (!dir)
+    return "No active Trellis task found. Read .trellis/ before proceeding.";
+  const relTaskDir = relative(trellisRoot, dir).replace(/\\/g, "/");
+  const limits = readContextInjectionLimits(trellisRoot);
+  const budget = new ContextBudget(limits.max_total_bytes);
+
+  const { prd, design, impl } = materializeTaskArtifacts(
+    trellisRoot,
+    relTaskDir,
+    limits,
+    budget,
+  );
+
+  const specIndexLines = readJsonlEntries(dir, "implement.jsonl")
+    .filter((entry) => entry.type !== "directory")
+    .map((entry) => `- \`${entry.file}\` — ${entry.reason}`);
+
+  return [
+    "## Trellis Task Context",
+    `Task directory: ${dir}`,
+    "",
+    prd ?? `(missing) ${relTaskDir}/prd.md`,
+    design ? "\n" + design : "",
+    impl ? "\n" + impl : "",
+    specIndexLines.length > 0
+      ? "\n### Curated Spec / Research Index (full content auto-injected into `trellis_subagent`)\n" +
+        specIndexLines.join("\n")
+      : "",
   ].join("\n");
 }
 
@@ -2652,9 +2703,9 @@ export default function trellisExtension(pi: {
     label: "Trellis Subagent",
     description: "Run a Trellis project sub-agent with active task context.",
     promptSnippet:
-      'Sub-agent dispatch protocol (Trellis): your dispatch prompt MUST start with one line "Active task: <task path from `task.py current`>" before any other instructions.',
+      'Sub-agent dispatch protocol (Trellis): always use `trellis_subagent` (not generic `Agent` or `subagent` tools) to dispatch `trellis-*` workflow agents, and start your dispatch prompt with one line "Active task: <task path from `task.py current`>" before any other instructions.',
     promptGuidelines: [
-      'Use subagent for task delegation. Your dispatch prompt MUST start with "Active task: <task path from `task.py current`>".',
+      'Use `trellis_subagent` (NOT generic `Agent` or `subagent` tools) to delegate to `trellis-*` agents (`trellis-implement`, `trellis-check`, `trellis-research`). Your dispatch prompt MUST start with "Active task: <task path from `task.py current`>".',
     ],
     parameters: {
       type: "object",
@@ -2854,7 +2905,7 @@ export default function trellisExtension(pi: {
     const startup = getStartupCtx(k, turn, ctx);
     // Task context is snapshotted into systemPrompt once; later on-disk
     // changes are delivered as persisted messages so the prefix stays stable.
-    const freshTaskCtx = buildContext(root, "trellis-implement", k);
+    const freshTaskCtx = buildMainTaskContext(root, k);
     let taskCtx = taskCtxSnapshot.get(key);
     if (taskCtx === undefined) {
       taskCtx = freshTaskCtx;

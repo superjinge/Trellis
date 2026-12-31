@@ -1619,7 +1619,9 @@ describe("configurePlatform", () => {
         "utf-8",
       );
       if (["trellis-implement", "trellis-check"].includes(agent.name)) {
-        expect(content).toContain("Required: Load Trellis Context First");
+        expect(content).toContain("<!-- trellis-hook-injected -->");
+        expect(content).toContain("Trellis Context Loading Protocol");
+        expect(content).not.toContain("Required: Load Trellis Context First");
       } else {
         expect(content).toBe(replacePythonCommandLiterals(agent.content));
       }
@@ -1646,6 +1648,18 @@ describe("configurePlatform", () => {
       ),
     ).toBeDefined();
     expect(templates?.get(".pi/agents/trellis-implement.md")).toContain(
+      "<!-- trellis-hook-injected -->",
+    );
+    expect(templates?.get(".pi/agents/trellis-implement.md")).toContain(
+      "Trellis Context Loading Protocol",
+    );
+    expect(templates?.get(".pi/agents/trellis-implement.md")).not.toContain(
+      "Required: Load Trellis Context First",
+    );
+    expect(templates?.get(".pi/agents/trellis-check.md")).toContain(
+      "<!-- trellis-hook-injected -->",
+    );
+    expect(templates?.get(".pi/agents/trellis-check.md")).not.toContain(
       "Required: Load Trellis Context First",
     );
     expect(templates?.get(".pi/extensions/trellis/index.ts")).toBe(

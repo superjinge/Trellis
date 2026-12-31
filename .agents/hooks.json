@@ -1,0 +1,87 @@
+{
+  "trellis-session-start": {
+    "enabled": true,
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python3 ./hooks/session-start.py",
+        "timeout": 30
+      }
+    ]
+  },
+  "trellis-workflow-state": {
+    "enabled": true,
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python3 ./hooks/inject-workflow-state.py",
+        "timeout": 15
+      }
+    ]
+  },
+  "trellis-subagent-context": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "^invoke_subagent$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./hooks/inject-subagent-context.py",
+            "timeout": 30
+          }
+        ]
+      },
+      {
+        "matcher": "^swarm$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./hooks/inject-subagent-context.py",
+            "timeout": 30
+          }
+        ]
+      }
+    ]
+  },
+  "trellis-shell-session-context": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./hooks/inject-shell-session-context.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  },
+  "trellis-workflow-write-guard": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "write_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./hooks/guard-workflow-write.py",
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "matcher": "edit_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./hooks/guard-workflow-write.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

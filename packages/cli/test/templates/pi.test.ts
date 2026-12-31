@@ -281,8 +281,10 @@ describe("pi templates", () => {
       'enum: ["off", "minimal", "low", "medium", "high", "xhigh", "max"]',
     );
 
-    // Dispatch protocol carries the "Active task: <path>" prefix rule.
+    // Dispatch protocol explicitly names trellis_subagent and carries "Active task: <path>".
     expect(extension).toContain("Active task:");
+    expect(extension).toContain("`trellis_subagent`");
+    expect(extension).not.toContain("Use subagent for task delegation");
   });
 
   it("extension wires the Pi events Trellis needs for context flow", () => {
@@ -1410,10 +1412,97 @@ describe("pi extension: context injection limits (issue #441)", () => {
       writeFileSync(join(taskDir, "prd.md"), "prd body\n", "utf-8");
       const { buildContextForTest } = loadExtensionInternals();
       const out = buildContextForTest(root, "trellis-implement", SESSION_KEY);
+      expect(out.startsWith("<!-- trellis-hook-injected -->\n")).toBe(true);
       expect(out).toContain("=== small.md ===\nsmall spec content");
       expect(out).toContain("prd body");
       expect(out).not.toContain("[Trellis: truncated");
       expect(out).not.toContain("[Trellis: not inlined");
+    });
+
+    it("omits the hook-injected marker when no active task is bound", () => {
+      const root = createRoot();
+      const { buildContextForTest, buildPromptForTest } =
+        loadExtensionInternals();
+      const ctxOut = buildContextForTest(root, "trellis-implement", SESSION_KEY);
+      expect(ctxOut).toBe(
+        "No active Trellis task found. Read .trellis/ before proceeding.",
+      );
+      expect(ctxOut).not.toContain("<!-- trellis-hook-injected -->");
+
+      const promptOut = buildPromptForTest(
+        root,
+        { agent: "trellis-implement", prompt: "Implement feature" },
+        SESSION_KEY,
+      );
+      expect(promptOut).not.toContain("<!-- trellis-hook-injected -->");
+    });
+
+    it("keeps main-session before_agent_start compact with spec index only while sub-agent context inlines bodies", () => {
+      const root = createRoot();
+      try {
+        const taskDir = activateTask(root, "task-main-compact");
+        writeFileSync(
+          join(root, "guide.md"),
+          "UNIQUE_SPEC_BODY_FOR_SUBAGENT_ONLY\n",
+          "utf-8",
+        );
+        writeFileSync(
+          join(taskDir, "implement.jsonl"),
+          JSON.stringify({ file: "guide.md", reason: "coding rules" }) + "\n",
+          "utf-8",
+        );
+        writeFileSync(join(taskDir, "prd.md"), "MAIN_PRD_CONTENT\n", "utf-8");
+        const mainSessionId = "main-compact";
+        writeFileSync(
+          join(root, ".trellis", ".runtime", "sessions", `pi_${mainSessionId}.json`),
+          JSON.stringify({ current_task: "tasks/task-main-compact" }),
+        );
+        const { trellisExtension, buildContextForTest } =
+          loadExtensionInternals(root);
+        const handlers = new Map<
+          string,
+          (event: unknown, ctx?: unknown) => unknown
+        >();
+        trellisExtension({
+          registerTool: vi.fn(),
+          registerShortcut: vi.fn(),
+          on(event, handler) {
+            handlers.set(event, handler);
+          },
+        });
+        const first = handlers.get("before_agent_start")?.(
+          {
+            type: "before_agent_start",
+            prompt: "Continue",
+            systemPrompt: "BASE",
+            systemPromptOptions: {},
+          },
+          {
+            cwd: root,
+            sessionManager: { getSessionId: () => mainSessionId },
+          },
+        ) as { systemPrompt?: string };
+
+        expect(first.systemPrompt).toContain("MAIN_PRD_CONTENT");
+        expect(first.systemPrompt).toContain("guide.md");
+        expect(first.systemPrompt).toContain("coding rules");
+        expect(first.systemPrompt).not.toContain(
+          "UNIQUE_SPEC_BODY_FOR_SUBAGENT_ONLY",
+        );
+        expect(first.systemPrompt).not.toContain(
+          "<!-- trellis-hook-injected -->",
+        );
+
+        const subagentCtx = buildContextForTest(
+          root,
+          "trellis-implement",
+          SESSION_KEY,
+        );
+        expect(subagentCtx).toContain("<!-- trellis-hook-injected -->");
+        expect(subagentCtx).toContain("UNIQUE_SPEC_BODY_FOR_SUBAGENT_ONLY");
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
     });
 
     it("keeps binary jsonl references as notices even when limits are unlimited", () => {

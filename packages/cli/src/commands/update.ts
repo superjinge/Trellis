@@ -85,7 +85,7 @@ import {
 } from "./update-backup.js";
 import { formatUnifiedDiff, printFileDiff } from "./update-diff.js";
 import {
-  collectShadowedLegacyAntigravitySkills,
+  collectShadowedLegacySkills,
   executeShadowedLegacySkillDeletes,
   printShadowedLegacySkillsSummary,
   type ShadowedLegacySkillClassified,
@@ -105,7 +105,7 @@ export {
   loadUpdateMaxBackups,
   pruneOldBackups,
   formatUnifiedDiff,
-  collectShadowedLegacyAntigravitySkills,
+  collectShadowedLegacySkills,
   executeShadowedLegacySkillDeletes,
   type ShadowedLegacySkillClassified,
 };
@@ -2610,8 +2610,8 @@ export async function update(options: UpdateOptions): Promise<void> {
   const hasSafeDeletes =
     safeFileDeletes.filter((c) => c.action === "delete").length > 0;
 
-  // Detect stale `.agent/skills/trellis-*` dirs shadowing `.agents/skills/trellis-*`
-  const shadowedLegacySkills = collectShadowedLegacyAntigravitySkills(
+  // Detect stale legacy skill dirs shadowing `.agents/skills/trellis-*`
+  const shadowedLegacySkills = collectShadowedLegacySkills(
     cwd,
     templates,
     hashes,
@@ -3027,7 +3027,7 @@ export async function update(options: UpdateOptions): Promise<void> {
     }
   }
 
-  // Clean up shadowed legacy `.agent/skills/trellis-*` dirs (after backup)
+  // Clean up shadowed legacy skill dirs (after backup)
   let shadowedSkillsDeleted = 0;
   if (hasShadowedLegacySkills) {
     shadowedSkillsDeleted = executeShadowedLegacySkillDeletes(
@@ -3037,7 +3037,7 @@ export async function update(options: UpdateOptions): Promise<void> {
     if (shadowedSkillsDeleted > 0) {
       console.log(
         chalk.cyan(
-          `\nCleaned up ${shadowedSkillsDeleted} shadowed legacy Antigravity skill dir(s)`,
+          `\nCleaned up ${shadowedSkillsDeleted} shadowed legacy skill dir(s)`,
         ),
       );
     }
@@ -3194,8 +3194,15 @@ export async function update(options: UpdateOptions): Promise<void> {
     console.log(`  Cleaned up: ${safeDeleted} deprecated file(s)`);
   }
   if (shadowedSkillsDeleted > 0) {
+    const cleanedRoots = [
+      ...new Set(
+        shadowedLegacySkills
+          .filter((c) => c.action === "delete")
+          .map((c) => `${c.legacyRoot}/`),
+      ),
+    ];
     console.log(
-      `  Cleaned up: ${shadowedSkillsDeleted} legacy .agent/skills/ dir(s)`,
+      `  Cleaned up: ${shadowedSkillsDeleted} legacy skill dir(s) (${cleanedRoots.join(", ")})`,
     );
   }
   if (configSectionsAppended > 0) {
