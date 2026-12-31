@@ -3,128 +3,85 @@ name: trellis-break-loop
 description: "Deep bug analysis to break the fix-forget-repeat cycle. Analyzes root cause category, why fixes failed, prevention mechanisms, and captures knowledge into specs. Use after fixing a bug to prevent the same class of bugs."
 ---
 
-# Break the Loop - Deep Bug Analysis
+# Break the Loop - Debug Escalation & Structural Prevention
 
-When debug is complete, use this for deep analysis to break the "fix bug -> forget -> repeat" cycle.
+Use this both **mid-debug** (when stuck after repeated failed fixes) and **post-fix** (to break the "patch -> forget -> repeat" cycle).
 
 ---
 
-## Analysis Framework
+## Active-Debug Escalation Guard (`>= 2` Failed Attempts)
 
-Analyze the bug you just fixed from these 5 dimensions:
+If the issue remains unresolved after `>= 2` failed fix attempts, **stop guessing and editing**:
+
+1. **Establish a deterministic red-capable reproduction command** before touching code again.
+2. **Minimize inputs & state** to the smallest failing case that still triggers the bug.
+3. **Test one falsifiable hypothesis/probe at a time** — revert failed probes cleanly before trying the next.
+
+### Discriminating-Evidence Rule (Avoid Blind Trial-and-Error)
+
+List 2–3 competing hypotheses (`H1`, `H2`, `H3`) grounded in observed code/state. Before running the next experiment, ask:
+
+> *"What observation would hold if `H1` is true and fail if `H2` is true?"*
+
+Seek that discriminating evidence directly (repro/test output > logs > user report > hunch). Guard against confirmation bias (actively test against your favorite hypothesis) and anchoring (do not assume today's bug has yesterday's cause).
+
+---
+
+## Post-Fix 5-Dimension Root-Cause Analysis
 
 ### 1. Root Cause Category
-
-Which category does this bug belong to?
 
 | Category | Characteristics | Example |
 |----------|-----------------|---------|
-| **A. Missing Spec** | No documentation on how to do it | New feature without checklist |
-| **B. Cross-Layer Contract** | Interface between layers unclear | API returns different format than expected |
-| **C. Change Propagation Failure** | Changed one place, missed others | Changed function signature, missed call sites |
-| **D. Test Coverage Gap** | Unit test passes, integration fails | Works alone, breaks when combined |
-| **E. Implicit Assumption** | Code relies on undocumented assumption | Timestamp seconds vs milliseconds |
+| **A. Missing Spec** | Undocumented cross-task invariant | New integration without error contract |
+| **B. Cross-Layer Contract** | **Interface** between layers mismatched | Caller expects different payload/error shape |
+| **C. Change Propagation Failure** | Edited one site, missed siblings | Changed contract, missed other callers |
+| **D. Test Coverage Gap** | Unit test mocks out the broken **Seam** | Mocked pass hides real integration failure |
+| **E. Implicit Assumption** | Hidden assumption about state/units/env | Seconds vs milliseconds, CWD vs repo root |
 
 ### 2. Why Fixes Failed (if applicable)
 
-If you tried multiple fixes before succeeding, analyze each failure:
+- **Surface Fix**: Patched symptom at caller instead of fixing the owning **Module** (**Locality**)
+- **Incomplete Scope**: Fixed one branch/caller, missed sibling variants
+- **Tool / Probe Limitation**: `grep` missed dynamic call site or repro masked real error
+- **Mental Model**: Assumed behavior inside one layer instead of verifying across the **Seam**
 
-- **Surface Fix**: Fixed symptom, not root cause
-- **Incomplete Scope**: Found root cause, didn't cover all cases
-- **Tool Limitation**: grep missed it, type check wasn't strict
-- **Mental Model**: Kept looking in same layer, didn't think cross-layer
+### 3. 4-Tier Structural Prevention Funnel (Apply Top-Down)
 
-### 3. Prevention Mechanisms
+Prefer structural guarantees over prose rules. Walk these 4 tiers in order:
 
-What mechanisms would prevent this from happening again?
+1. **Module / Interface Design**: Fix the owning **Module**, narrow or deepen the **Interface**, and make the invalid state unrepresentable.
+2. **Types / Lint / Script**: Enforce the invariant deterministically via type system, linter rule, or check script (`workflow-check` / `spec-check`).
+3. **Seam Regression & Property/Invariant Test**: Lock the fix at the **Interface** (`The interface is the test surface`) so CI catches regressions automatically. For parser, state-machine, lock, serialization, or lifecycle bugs, extract the broken **implicit invariant**, hunt counterexamples, and prefer a **property-based or exhaustive state-transition test** over a single-point regression example.
+4. **`trellis-update-spec` LAST**: Update `.trellis/spec/` **only** for durable cross-task traps that Tiers 1–3 cannot eliminate on their own.
 
-| Type | Description | Example |
-|------|-------------|---------|
-| **Documentation** | Write it down so people know | Update thinking guide |
-| **Architecture** | Make the error impossible structurally | Type-safe wrappers |
-| **Compile-time** | Strict type checking, no escape hatches | Signature change causes compile error |
-| **Runtime** | Monitoring, alerts, scans | Detect orphan entities |
-| **Test Coverage** | E2E tests, integration tests | Verify full flow |
-| **Code Review** | Checklist, PR template | "Did you check X?" |
+### 4. Systematic Expansion (Sibling Sweep)
 
-### 4. Systematic Expansion
+- **Sibling Issues**: Search for every other site sharing the same assumption or pattern.
+- **Design Flaw**: Does a bloated God class or shallow pass-through hide ownership?
+- **Process / Check Gap**: Should `trellis-check` or CI catch this class earlier?
 
-What broader problems does this bug reveal?
-
-- **Similar Issues**: Where else might this problem exist?
-- **Design Flaw**: Is there a fundamental architecture issue?
-- **Process Flaw**: Is there a development process improvement?
-- **Knowledge Gap**: Is the team missing some understanding?
-
-### 5. Knowledge Capture
-
-Solidify insights into the system:
-
-- [ ] Update `.trellis/spec/guides/` thinking guides
-- [ ] Update relevant `.trellis/spec/` docs
-- [ ] Create issue record (if applicable)
-- [ ] Create feature ticket for root fix
-- [ ] Update check guidelines if needed
-
----
-
-## Output Format
-
-Please output analysis in this format:
+### 5. Output Format
 
 ```markdown
 ## Bug Analysis: [Short Description]
-
-### 1. Root Cause Category
-- **Category**: [A/B/C/D/E] - [Category Name]
-- **Specific Cause**: [Detailed description]
-
-### 2. Why Fixes Failed (if applicable)
-1. [First attempt]: [Why it failed]
-2. [Second attempt]: [Why it failed]
-...
-
-### 3. Prevention Mechanisms
-| Priority | Mechanism | Specific Action | Status |
-|----------|-----------|-----------------|--------|
-| P0 | ... | ... | TODO/DONE |
-
-### 4. Systematic Expansion
-- **Similar Issues**: [List places with similar problems]
-- **Design Improvement**: [Architecture-level suggestions]
-- **Process Improvement**: [Development process suggestions]
-
-### 5. Knowledge Capture
-- [ ] [Documents to update / tickets to create]
+- **Root Cause**: [A/B/C/D/E] — [Specific cause + file:line]
+- **Why Prior Fixes Failed**: [Attempt 1..N or N/A]
+- **4-Tier Prevention**:
+  1. Module/Interface: [structural fix or N/A]
+  2. Types/Lint/Script: [automated guard or N/A]
+  3. Seam Regression Test: [test path + assertion]
+  4. Durable Spec Candidate (`update-spec` last): [target spec or "None — covered by Tiers 1–3"]
+- **Sibling Sweep**: [other sites checked/fixed]
 ```
 
 ---
 
-## Core Philosophy
+## After Analysis: Next Action
 
-> **The value of debugging is not in fixing the bug, but in making this class of bugs never happen again.**
+- Implement Tiers 1–3 directly within task scope.
+- Only if Tier 4 identified a **durable cross-task trap** passing the 6-month filter, invoke `trellis-update-spec` to merge/prune in place, then run and inspect stdout of:
 
-Three levels of insight:
-1. **Tactical**: How to fix THIS bug
-2. **Strategic**: How to prevent THIS CLASS of bugs
-3. **Philosophical**: How to expand thinking patterns
-
-30 minutes of analysis saves 30 hours of future debugging.
-
----
-
-## After Analysis: Immediate Actions
-
-**IMPORTANT**: After completing the analysis above, you MUST immediately:
-
-1. **Update spec/guides** - Don't just list TODOs, actually update the relevant files:
-   - If it's a cross-platform issue → update `cross-platform-thinking-guide.md`
-   - If it's a cross-layer issue → update `cross-layer-thinking-guide.md`
-   - If it's a code reuse issue → update `code-reuse-thinking-guide.md`
-   - If it's domain-specific → update `backend/*.md` or `frontend/*.md`
-
-2. **Sync templates** - After updating `.trellis/spec/`, sync to `src/templates/markdown/spec/`
-
-3. **Commit the spec updates** - This is the primary output, not just the analysis text
-
-> **The analysis is worthless if it stays in chat. The value is in the updated specs.**
+```bash
+python3 ./.trellis/scripts/task.py spec-check --drift
+```
