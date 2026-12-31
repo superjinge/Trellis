@@ -192,3 +192,26 @@ Completed Campaign 2 in trellis-hud (commit 91619ac): extracted HUDPresentationM
 ### Next Steps
 
 - Start Campaign 3 (12-31-sm-03-channel-workers-locks) under 12-31-state-machine-elevation (2/4 done).
+
+
+## Session 6: State Machine Elevation Campaign 3: Channel Worker Lifecycle, Supervisor Integrity & Atomic Locks
+<!-- trellis-session: v=2 fp=94520cc9345e1cb0 -->
+
+**Date**: 2026-12-31
+**Task**: State Machine Elevation Campaign 3: Channel Worker Lifecycle, Supervisor Integrity & Atomic Locks
+**Package**: cli
+**Branch**: `feat/personal-agy-pi-cursor`
+
+### Summary
+
+Completed Campaign 3 across Trellis (4bf58c85) and trellis-hud (46c40e4): consolidated all 3 advisory PID locks into core temp+linkSync with .steal mutex and EPERM-safe pidAlive, hardened worker-state.ts and ChannelReader.swift with terminal absorption/respawn reset/interrupted.outcome fidelity/stale turnId guard, added byte-identical contracts/golden/channel-worker-v1.json, removed all TRELLIS_CHANNEL_PROJECT mutations from resolveExistingChannelRef, locked renameThread via appendEventWithGuard, hardened supervisor multi-turn/TurnTracker/inbox readiness timeout and kill/rm/run/guard (incl. Win32 PID check), preserved >2 MiB prefix control events with chunk/EOF boundary tests, updated specs (0 hard/drift/soft), and archived 12-31-sm-03-channel-workers-locks.
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `4bf58c85` | fix(core,cli): consolidate atomic advisory locks and harden channel worker lifecycle |
+
+### Status
+
+[OK] **Completed**
