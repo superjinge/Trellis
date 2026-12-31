@@ -8,7 +8,7 @@
 
 <!-- @@@auto:current-status -->
 - **Active File**: `journal-1.md`
-- **Total Sessions**: 4
+- **Total Sessions**: 5
 - **Last Active**: 2026-12-31
 <!-- @@@/auto:current-status -->
 
@@ -19,7 +19,7 @@
 <!-- @@@auto:active-documents -->
 | File | Lines | Status |
 |------|-------|--------|
-| `journal-1.md` | ~157 | Active |
+| `journal-1.md` | ~194 | Active |
 <!-- @@@/auto:active-documents -->
 
 ---
@@ -29,6 +29,7 @@
 <!-- @@@auto:session-history -->
 | # | Date | Title | Commits | Branch |
 |---|------|-------|---------|--------|
+| 5 | 2026-12-31 | State Machine Elevation — Campaign 2: HUD Presentation, Pointer Gestures & Multi-Store Pipelines | - | `feat/personal-agy-pi-cursor` |
 | 4 | 2026-12-31 | Campaign 4: Workflow, Spec & Hook Burden Reduction | `0a3b6cb3` | `feat/personal-agy-pi-cursor` |
 | 3 | 2026-12-31 | Campaign 3: Shared-Hooks Deduplication & Monolith Deepening | `8241e390` | `feat/personal-agy-pi-cursor` |
 | 2 | 2026-12-31 | Campaign 2: Property Tests, Formal Invariants & Cross-Repo Golden Contracts | `7bdfa257` | `feat/personal-agy-pi-cursor` |

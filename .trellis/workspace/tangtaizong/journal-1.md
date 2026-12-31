@@ -155,3 +155,40 @@ Completed Campaign 4 across Trellis (0a3b6cb3) and marketplace submodule (f6647c
 ### Next Steps
 
 - All 4/4 campaigns in 12-31-trellis-hud-workflow-optimization are archived; decide whether to archive the parent umbrella task.
+
+
+## Session 5: State Machine Elevation — Campaign 2: HUD Presentation, Pointer Gestures & Multi-Store Pipelines
+<!-- trellis-session: v=2 fp=cded69dee85a6ebd -->
+
+**Date**: 2026-12-31
+**Task**: State Machine Elevation — Campaign 2: HUD Presentation, Pointer Gestures & Multi-Store Pipelines
+**Package**: cli
+**Branch**: `feat/personal-agy-pi-cursor`
+
+### Summary
+
+Completed Campaign 2 in trellis-hud (commit 91619ac): extracted HUDPresentationMachine, PointerGestureMachine, and WorkspacePipelinePolicy in TrellisCore; hardened HookInstaller and LaunchAtLoginManager; adapted HUDPanelController, HUDStore, and all 5 sub-stores; fixed 11 Tier-3 views; passed trellis-check Headless code-review-expert audit (3 P1 + 2 P2 fixed); and archived 12-31-sm-02-hud-presentation-pipelines.
+
+### Main Changes
+
+- trellis-hud (91619ac): added pure Foundation-only TrellisCore modules HUDPresentationMachine.swift, PointerGestureMachine.swift, and WorkspacePipelinePolicy.swift (DocumentLoaderState, PendingIncrementalRefresh, RefreshCancellationSet, ProjectScopedMutationState, ToastQueueState).
+- trellis-hud (91619ac): hardened HookInstaller.swift (HookInstallHealth, diagnostics, Codex TOML CRLF/comment handling, DSH new-dir rollback, flat-entry dedup, safe default executable) and LaunchAtLoginManager.swift (dangling executable check, repair-on-sync, lexical normalizePath + pathsEquivalent, stderr logging on launchctl failure).
+- trellis-hud (91619ac): adapted HUDPanelController.swift (presentation effects, pointer gestures, synchronous editable-only Escape routing, isApplyingImmediateFrame guard) and HUDStore + 5 sub-stores (selectProject auto-follow routing, cancellation matrix, merged incremental/sidebar plans, hold-until-exit mutation locks, resettable batchUpdateItems, store-owned showActionOutput, cancelled stale settings refreshes, error-priority toast queue, channel cancellation, focusAcquiredAt tracking).
+- trellis-hud (91619ac): fixed 11 views incl. shared TimelineView StatusPulseIndicator, coordinated HUDCursorStack for DraggableSplitView + FirstMouseHostingView, StepDisplayMode, specDeepLinkGeneration filter/tree reset, HistoryTabView single historyQuery & preview fixes, LiveChannelTabView thread reset & openSettings(), MarkdownRendererView linkContextId equality, and copied reset on .onDisappear.
+
+### Git Commits
+
+(No commits - planning session)
+
+### Testing
+
+- [OK] trellis-check Headless Deep Stack Audit: PASS (27/27 files reviewed; fixed 3 P1 bugs: isApplyingImmediateFrame guard, HUDCursorStack single-frame coordination, projectsCatalogTask cancellation; fixed 2 P2 bugs: editable-only NSTextView Escape check, DocumentLoaderState.setLoadingOverride activeGeneration sync).
+- [OK] trellis-hud: ./scripts/build-and-test.sh (direct swiftc -swift-version 6 across 4 targets, all 9 new Campaign 2 tests registered in TrellisCoreTestRunner.runAll()), ./scripts/bundle-app.sh, and codesign --verify --deep --strict build/TrellisHUD.app all exited 0.
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- Start Campaign 3 (12-31-sm-03-channel-workers-locks) under 12-31-state-machine-elevation (2/4 done).
