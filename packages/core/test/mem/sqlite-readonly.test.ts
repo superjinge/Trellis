@@ -16,7 +16,9 @@ import { execFileSync } from "node:child_process";
 import {
   openSqliteReadOnly,
   SqliteParseError,
+  SqliteSnapshotUnstableError,
 } from "../../src/mem/internal/sqlite-readonly.js";
+import { scanAndDiscard } from "../../src/mem/internal/sqlite-adapter.js";
 
 // ---------- python detection ----------
 
@@ -660,6 +662,359 @@ db.close()
     const db = openSqliteReadOnly(dbPath);
     expect(() => db.scanTable("t")).toThrow(SqliteParseError);
     db.close();
+  });
+
+  it("#1 caches sqlite_master across calls and preserves snapshot stability checks", () => {
+    const cacheDb = nodePath.join(tmpDir, "cache.db");
+    buildSqlite(cacheDb, {
+      schema: ["CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"],
+      rows: { t: [{ id: 1, v: "a" }] },
+    });
+    const readSync = nodeFs.readSync;
+    let reads = 0;
+    const readSpy = vi
+      .spyOn(nodeFsDefault, "readSync")
+      .mockImplementation((fd, buffer, offset, length, position) => {
+        reads += 1;
+        return readSync(fd, buffer, offset, length, position);
+      });
+    syncBuiltinESMExports();
+
+    const db = openSqliteReadOnly(cacheDb);
+    try {
+      reads = 0;
+      const first = db.listTables();
+      expect(reads).toBeGreaterThan(0);
+      // Mutating caller's copy must not corrupt cached catalog.
+      first.push({ name: "injected", rootPgno: 99, sql: "" });
+
+      reads = 0;
+      const second = db.listTables();
+      expect(reads).toBe(0);
+      expect(second.map((t) => t.name)).toEqual(["t"]);
+
+      // Replace main DB file on disk so snapshot stamp changes.
+      const replacement = `${cacheDb}.new`;
+      buildSqlite(replacement, {
+        schema: ["CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"],
+        rows: { t: [{ id: 1, v: "mutated" }] },
+      });
+      nodeFs.renameSync(replacement, cacheDb);
+
+      expect(() => db.listTables()).toThrow(SqliteSnapshotUnstableError);
+      expect(() => db.scanTable("t")).toThrow(SqliteSnapshotUnstableError);
+      expect(() => db.seekRowid("t", 1)).toThrow(SqliteSnapshotUnstableError);
+      expect(() => db.scanIndexPrefix("t", ["id"], [1])).toThrow(
+        SqliteSnapshotUnstableError,
+      );
+    } finally {
+      readSpy.mockRestore();
+      syncBuiltinESMExports();
+      db.close();
+    }
+  });
+
+  it("#2 seeks 10k-row overflow table in <=4 page reads and skips overflow chains on projected scan", () => {
+    const bigDb = nodePath.join(tmpDir, "big10k.db");
+    runPy(`import sqlite3, os
+if os.path.exists(${JSON.stringify(bigDb)}):
+    os.remove(${JSON.stringify(bigDb)})
+db = sqlite3.connect(${JSON.stringify(bigDb)})
+db.execute("PRAGMA page_size = 4096")
+db.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, seq INTEGER NOT NULL, role TEXT NOT NULL, payload TEXT NOT NULL)")
+db.execute("CREATE INDEX idx_messages_session_seq ON messages (session_id, seq)")
+pad = "X" * 6000
+rows = [
+    (i, f"sess-{((i - 1) // 20):04d}", (i - 1) % 20, "user" if ((i - 1) % 2) == 0 else "assistant", f"msg-{i}-{pad}")
+    for i in range(1, 10001)
+]
+db.executemany("INSERT INTO messages (id, session_id, seq, role, payload) VALUES (?, ?, ?, ?, ?)", rows)
+db.commit()
+db.close()
+`);
+
+    const readSync = nodeFs.readSync;
+    let reads = 0;
+    const readSpy = vi
+      .spyOn(nodeFsDefault, "readSync")
+      .mockImplementation((fd, buffer, offset, length, position) => {
+        reads += 1;
+        return readSync(fd, buffer, offset, length, position);
+      });
+    syncBuiltinESMExports();
+
+    const db = openSqliteReadOnly(bigDb);
+    try {
+      // Warm master catalog once.
+      db.listTables();
+
+      // seekRowid must take <= 4 page reads across start/middle/end/missing.
+      for (const targetId of [1, 2500, 5000, 7321, 9999, 10000]) {
+        reads = 0;
+        const row = db.seekRowid("messages", targetId, [
+          "id",
+          "session_id",
+          "seq",
+          "role",
+        ]);
+        expect(reads).toBeLessThanOrEqual(4);
+        expect(row).toEqual({
+          id: targetId,
+          session_id: `sess-${String(Math.floor((targetId - 1) / 20)).padStart(4, "0")}`,
+          seq: (targetId - 1) % 20,
+          role: (targetId - 1) % 2 === 0 ? "user" : "assistant",
+        });
+      }
+
+      reads = 0;
+      expect(db.seekRowid("messages", 99999)).toBeUndefined();
+      expect(reads).toBeLessThanOrEqual(4);
+      expect(db.seekRowid("messages", 1.5)).toBeUndefined();
+      expect(db.seekRowid("messages", Number.NaN)).toBeUndefined();
+      expect(db.seekRowid("missing", 1)).toBeUndefined();
+
+      // Projected scanTable skips all 10,000 overflow pages.
+      reads = 0;
+      const full = db.scanTable("messages", (r) => r.id === 7321);
+      const fullReads = reads;
+      expect(full).toHaveLength(1);
+
+      reads = 0;
+      const proj = db.scanTable("messages", {
+        columns: ["id", "session_id", "seq", "role"],
+        predicate: (r) => r.session_id === "sess-0250",
+      });
+      const projReads = reads;
+      expect(proj).toHaveLength(20);
+      // Unprojected scan touches 10k overflow pages + 5k table pages (~15k reads).
+      // Projected scan must skip all 10k overflow pages.
+      expect(fullReads - projReads).toBeGreaterThanOrEqual(10_000);
+
+      // scanAndDiscard with columns also skips all 10k overflow pages.
+      reads = 0;
+      let discarded = 0;
+      scanAndDiscard(
+        db,
+        "messages",
+        () => {
+          discarded += 1;
+        },
+        ["id", "session_id"],
+      );
+      expect(discarded).toBe(10_000);
+      expect(fullReads - reads).toBeGreaterThanOrEqual(10_000);
+
+      // Early limit stop reads far fewer pages than full scan.
+      reads = 0;
+      const firstTwo = db.scanTable("messages", {
+        columns: ["id", "session_id"],
+        limit: 2,
+      });
+      expect(firstTwo.map((r) => r.id)).toEqual([1, 2]);
+      expect(reads).toBeLessThanOrEqual(10);
+
+      reads = 0;
+      expect(db.scanTable("messages", { limit: 0 })).toEqual([]);
+      expect(db.scanTable("messages", { limit: -5 })).toEqual([]);
+      expect(db.scanTable("messages", { limit: Number.NaN })).toEqual([]);
+      expect(reads).toBe(0);
+
+      // Auxiliary index prefix scan returns exact rows in rowid order without overflow reads.
+      reads = 0;
+      const bySession = db.scanIndexPrefix(
+        "messages",
+        ["session_id", "seq"],
+        ["sess-0250"],
+        ["id", "session_id", "seq", "role"],
+      );
+      const idxReads = reads;
+      expect(bySession).toEqual(proj);
+      expect(idxReads).toBeLessThan(100);
+
+      const bySessionSeq = db.scanIndexPrefix(
+        "messages",
+        ["session_id", "seq"],
+        ["sess-0250", 7],
+        ["id", "session_id", "seq"],
+      );
+      expect(bySessionSeq).toEqual([
+        { id: 5008, session_id: "sess-0250", seq: 7 },
+      ]);
+
+      // Matching index with no matching rows yields [] (not null).
+      expect(
+        db.scanIndexPrefix("messages", ["session_id"], ["no-such-session"]),
+      ).toEqual([]);
+
+      // Unprojected scanIndexPrefix matches full scanTable row including overflow payload.
+      const withPayload = db.scanIndexPrefix(
+        "messages",
+        ["session_id", "seq"],
+        ["sess-0250", 7],
+      );
+      expect(withPayload).toEqual(
+        db.scanTable("messages", (r) => r.id === 5008),
+      );
+    } finally {
+      readSpy.mockRestore();
+      syncBuiltinESMExports();
+      db.close();
+    }
+  });
+
+  it("#3 handles projected overflow tail column, empty projection, case-insensitivity, ALTER defaults, and negative rowids", () => {
+    const edgeDb = nodePath.join(tmpDir, "edges.db");
+    const bigBlob = "z".repeat(20_000);
+    runPy(`import sqlite3, os
+if os.path.exists(${JSON.stringify(edgeDb)}):
+    os.remove(${JSON.stringify(edgeDb)})
+db = sqlite3.connect(${JSON.stringify(edgeDb)})
+db.execute("PRAGMA page_size = 4096")
+db.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, head_tag TEXT, huge TEXT, tail_tag TEXT)")
+db.execute("INSERT INTO items (id, head_tag, huge, tail_tag) VALUES (-100, 'neg100', ?, 'end-neg100')", (${JSON.stringify(bigBlob)},))
+db.execute("INSERT INTO items (id, head_tag, huge, tail_tag) VALUES (-5, 'neg5', ?, 'end-neg5')", (${JSON.stringify(bigBlob)},))
+db.execute("INSERT INTO items (id, head_tag, huge, tail_tag) VALUES (0, 'zero', ?, 'end-zero')", (${JSON.stringify(bigBlob)},))
+db.execute("INSERT INTO items (id, head_tag, huge, tail_tag) VALUES (1, 'one', ?, 'end-one')", (${JSON.stringify(bigBlob)},))
+db.execute("ALTER TABLE items ADD COLUMN added TEXT DEFAULT 'fallback'")
+db.execute("INSERT INTO items (id, head_tag, huge, tail_tag, added) VALUES (50, 'fifty', ?, 'end-50', 'custom')", (${JSON.stringify(bigBlob)},))
+db.execute("CREATE TABLE wor (k TEXT PRIMARY KEY, v TEXT) WITHOUT ROWID")
+db.execute("CREATE INDEX idx_wor_v ON wor (v)")
+db.execute("INSERT INTO wor VALUES ('a', 'val')")
+db.commit()
+db.close()
+`);
+
+    const db = openSqliteReadOnly(edgeDb);
+    try {
+      // Negative rowid binary search
+      expect(db.seekRowid("items", -100, ["id", "head_tag"])).toEqual({
+        id: -100,
+        head_tag: "neg100",
+      });
+      expect(db.seekRowid("items", -5, ["id", "tail_tag"])).toEqual({
+        id: -5,
+        tail_tag: "end-neg5",
+      });
+      expect(db.seekRowid("items", 0, ["id", "added"])).toEqual({
+        id: 0,
+        added: "fallback",
+      });
+      expect(db.seekRowid("items", 50, ["id", "added"])).toEqual({
+        id: 50,
+        added: "custom",
+      });
+
+      // Empty projection and unknown columns
+      expect(db.scanTable("items", { columns: [] })).toEqual([
+        {},
+        {},
+        {},
+        {},
+        {},
+      ]);
+      expect(db.scanTable("items", { columns: ["ID", "nonexistent"] })).toEqual(
+        [{ id: -100 }, { id: -5 }, { id: 0 }, { id: 1 }, { id: 50 }],
+      );
+
+      // WITHOUT ROWID falls back safely
+      expect(db.seekRowid("wor", 1)).toBeUndefined();
+      expect(db.scanIndexPrefix("wor", ["v"], ["val"])).toBeNull();
+    } finally {
+      db.close();
+    }
+  });
+
+  it("#4 handles DESC, NULL, UTF-8 byte order, numeric affinity, and returns null for unsupported indexes", () => {
+    const idxDb = nodePath.join(tmpDir, "idx_edges.db");
+    runPy(`import sqlite3, os
+if os.path.exists(${JSON.stringify(idxDb)}):
+    os.remove(${JSON.stringify(idxDb)})
+db = sqlite3.connect(${JSON.stringify(idxDb)})
+db.execute("PRAGMA page_size = 1024")
+db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, grp TEXT, score REAL, email TEXT COLLATE NOCASE, qcol TEXT COLLATE \\"NOCASE\\", bin TEXT COLLATE BINARY)")
+db.execute("CREATE INDEX idx_grp_desc ON t (grp ASC, score DESC)")
+db.execute("CREATE INDEX idx_partial ON t (grp) WHERE grp IS NOT NULL")
+db.execute("CREATE INDEX idx_expr ON t (lower(grp))")
+db.execute("CREATE INDEX idx_idx_collate ON t (grp COLLATE NOCASE)")
+db.execute("CREATE INDEX idx_col_collate ON t (email)")
+db.execute("CREATE INDEX idx_qcol_collate ON t (qcol)")
+db.execute("CREATE INDEX idx_bin_collate ON t (bin COLLATE BINARY)")
+db.executemany("INSERT INTO t (id, grp, score, email, qcol, bin) VALUES (?, ?, ?, ?, ?, ?)", [
+    (1, None, 1.0, "A@x.com", "q1", "🎉"),
+    (2, None, 2.0, "b@x.com", "q2", "\ufffd"),
+    (3, "alpha", 1.0, "c@x.com", "q3", "héllo"),
+    (4, "alpha", 5.0, "d@x.com", "q4", "abc"),
+    (5, "alpha", 1.0, "e@x.com", "q5", "🎉"),
+    (6, "beta", 3.5, "f@x.com", "q6", "xyz"),
+])
+db.commit()
+db.close()
+`);
+
+    const db = openSqliteReadOnly(idxDb);
+    try {
+      // NULL prefix matches IS NULL
+      expect(
+        db.scanIndexPrefix("t", ["grp"], [null], ["id", "grp"]),
+      ).toEqual([
+        { id: 1, grp: null },
+        { id: 2, grp: null },
+      ]);
+
+      // ASC/DESC composite index + integer matching REAL 1.0
+      expect(
+        db.scanIndexPrefix("t", ["grp", "score"], ["alpha", 1], ["id", "score"]),
+      ).toEqual([
+        { id: 3, score: 1 },
+        { id: 5, score: 1 },
+      ]);
+
+      // UTF-8 byte order (emoji >= U+10000 sorts AFTER U+FFFD in UTF-8, unlike UTF-16)
+      expect(
+        db.scanIndexPrefix("t", ["bin"], ["🎉"], ["id", "bin"]),
+      ).toEqual([
+        { id: 1, bin: "🎉" },
+        { id: 5, bin: "🎉" },
+      ]);
+      expect(
+        db.scanIndexPrefix("t", ["bin"], ["\ufffd"], ["id", "bin"]),
+      ).toEqual([{ id: 2, bin: "\ufffd" }]);
+
+      // Unsupported / missing index cases must return null
+      expect(db.scanIndexPrefix("t", ["email"], ["a@x.com"])).toBeNull();
+      expect(db.scanIndexPrefix("t", ["qcol"], ["q1"])).toBeNull();
+      expect(db.scanIndexPrefix("t", ["score"], [1])).toBeNull();
+      expect(db.scanIndexPrefix("t", [], ["alpha"])).toBeNull();
+      expect(db.scanIndexPrefix("t", ["grp"], [])).toBeNull();
+      expect(db.scanIndexPrefix("t", ["grp"], ["alpha", 1])).toBeNull();
+      expect(db.scanIndexPrefix("t", ["grp", "score"], ["alpha", Number.NaN])).toBeNull();
+      expect(db.scanIndexPrefix("t", ["grp", "score", "email"], ["alpha"])).toBeNull();
+      expect(db.scanIndexPrefix("missing", ["grp"], ["alpha"])).toBeNull();
+
+      // Partial/expression/NOCASE indexes alone must yield null fallback.
+      const onlyUnsupported = nodePath.join(tmpDir, "idx_unsupported.db");
+      runPy(`import sqlite3, os
+if os.path.exists(${JSON.stringify(onlyUnsupported)}):
+    os.remove(${JSON.stringify(onlyUnsupported)})
+db = sqlite3.connect(${JSON.stringify(onlyUnsupported)})
+db.execute("CREATE TABLE u (id INTEGER PRIMARY KEY, a TEXT, b TEXT)")
+db.execute("CREATE INDEX u_partial ON u (a) WHERE a IS NOT NULL")
+db.execute("CREATE INDEX u_expr ON u (lower(b))")
+db.execute("CREATE INDEX u_nocase ON u (b COLLATE NOCASE)")
+db.execute("INSERT INTO u VALUES (1, 'x', 'y')")
+db.commit()
+db.close()
+`);
+      const udb = openSqliteReadOnly(onlyUnsupported);
+      try {
+        expect(udb.scanIndexPrefix("u", ["a"], ["x"])).toBeNull();
+        expect(udb.scanIndexPrefix("u", ["b"], ["y"])).toBeNull();
+      } finally {
+        udb.close();
+      }
+    } finally {
+      db.close();
+    }
   });
 });
 

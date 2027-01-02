@@ -19,8 +19,11 @@ import {
   stripSqlLineComments,
   type SqliteReadOnly,
   type SqliteRow,
+  type SqliteScanOptions,
   type SqliteTableInfo,
 } from "./sqlite-readonly.js";
+
+export type { SqliteScanOptions };
 
 /** Schema mismatch (missing table / column). Distinct from a truncated file. */
 export class SqliteSchemaError extends SqliteParseError {
@@ -126,16 +129,22 @@ export function requireRowColumns(
   }
 }
 
-/** Visit every row and always return false so `scanTable` retains nothing. */
+/** Visit every row and always return false so `scanTable` retains nothing.
+ * Pass `columns` to project only required columns and skip overflow chains. */
 export function scanAndDiscard(
   db: SqliteReadOnly,
   tableName: string,
   visit: (row: SqliteRow) => void,
+  columns?: readonly string[],
 ): void {
-  db.scanTable(tableName, (row) => {
+  const predicate = (row: SqliteRow): boolean => {
     visit(row);
     return false;
-  });
+  };
+  db.scanTable(
+    tableName,
+    columns ? { columns, predicate } : predicate,
+  );
 }
 
 export function withSqliteDb<T>(
