@@ -55,45 +55,123 @@ def configure_encoding() -> None:
         sys.stdin = _configure_stream(sys.stdin)  # type: ignore[assignment]
 
 
-from .paths import (
-    DIR_WORKFLOW,
-    DIR_WORKSPACE,
-    DIR_TASKS,
-    DIR_ARCHIVE,
-    DIR_SPEC,
-    DIR_SCRIPTS,
-    FILE_DEVELOPER,
-    FILE_CURRENT_TASK,
-    FILE_TASK_JSON,
-    FILE_JOURNAL_PREFIX,
-    ENV_DEVELOPER,
-    DEVELOPER_HINT,
-    TrellisRoots,
-    find_trellis_roots,
-    resolve_roots,
-    get_code_root,
-    normalize_code_root,
-    get_repo_root,
-    get_developer,
-    check_developer,
-    get_tasks_dir,
-    get_workspace_dir,
-    get_active_journal_file,
-    count_lines,
-    get_current_task,
-    get_current_task_abs,
-    normalize_task_ref,
-    resolve_task_ref,
-    set_current_task,
-    clear_current_task,
-    has_current_task,
-    generate_task_date_prefix,
+TYPE_CHECKING = False
+
+if TYPE_CHECKING:
+    from .paths import (
+        DIR_WORKFLOW,
+        DIR_WORKSPACE,
+        DIR_TASKS,
+        DIR_ARCHIVE,
+        DIR_SPEC,
+        DIR_SCRIPTS,
+        FILE_DEVELOPER,
+        FILE_CURRENT_TASK,
+        FILE_TASK_JSON,
+        FILE_JOURNAL_PREFIX,
+        ENV_DEVELOPER,
+        DEVELOPER_HINT,
+        TrellisRoots,
+        find_trellis_roots,
+        resolve_roots,
+        get_code_root,
+        normalize_code_root,
+        get_repo_root,
+        get_developer,
+        check_developer,
+        get_tasks_dir,
+        get_workspace_dir,
+        get_active_journal_file,
+        count_lines,
+        get_current_task,
+        get_current_task_abs,
+        normalize_task_ref,
+        resolve_task_ref,
+        set_current_task,
+        clear_current_task,
+        has_current_task,
+        generate_task_date_prefix,
+    )
+    from .active_task import (
+        ActiveTask,
+        clear_active_task,
+        resolve_active_task,
+        resolve_context_key,
+        set_active_task,
+    )
+
+_PATHS_EXPORTS: tuple[str, ...] = (
+    "DIR_WORKFLOW",
+    "DIR_WORKSPACE",
+    "DIR_TASKS",
+    "DIR_ARCHIVE",
+    "DIR_SPEC",
+    "DIR_SCRIPTS",
+    "FILE_DEVELOPER",
+    "FILE_CURRENT_TASK",
+    "FILE_TASK_JSON",
+    "FILE_JOURNAL_PREFIX",
+    "ENV_DEVELOPER",
+    "DEVELOPER_HINT",
+    "TrellisRoots",
+    "find_trellis_roots",
+    "resolve_roots",
+    "get_code_root",
+    "normalize_code_root",
+    "get_repo_root",
+    "get_developer",
+    "check_developer",
+    "get_tasks_dir",
+    "get_workspace_dir",
+    "get_active_journal_file",
+    "count_lines",
+    "get_current_task",
+    "get_current_task_abs",
+    "normalize_task_ref",
+    "resolve_task_ref",
+    "set_current_task",
+    "clear_current_task",
+    "has_current_task",
+    "generate_task_date_prefix",
 )
 
-from .active_task import (
-    ActiveTask,
-    clear_active_task,
-    resolve_active_task,
-    resolve_context_key,
-    set_active_task,
+_ACTIVE_TASK_EXPORTS: tuple[str, ...] = (
+    "ActiveTask",
+    "clear_active_task",
+    "resolve_active_task",
+    "resolve_context_key",
+    "set_active_task",
 )
+
+_PATHS_EXPORT_SET = frozenset(_PATHS_EXPORTS)
+_ACTIVE_TASK_EXPORT_SET = frozenset(_ACTIVE_TASK_EXPORTS)
+
+__all__ = [
+    "configure_encoding",
+    *_PATHS_EXPORTS,
+    *_ACTIVE_TASK_EXPORTS,
+]
+
+
+def __getattr__(name: str) -> object:
+    if name in _PATHS_EXPORT_SET:
+        from importlib import import_module
+
+        mod = import_module(".paths", __name__)
+        export_names = _PATHS_EXPORTS
+    elif name in _ACTIVE_TASK_EXPORT_SET:
+        from importlib import import_module
+
+        mod = import_module(".active_task", __name__)
+        export_names = _ACTIVE_TASK_EXPORTS
+    else:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+    ns = globals()
+    for export_name in export_names:
+        ns[export_name] = getattr(mod, export_name)
+    return ns[name]
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals().keys()) | set(__all__))

@@ -29,83 +29,174 @@ Usage:
 
 from __future__ import annotations
 
-import argparse
-import json
 import sys
-from pathlib import Path
 
 from common.log import Colors, colored
-from common.paths import (
-    DEVELOPER_HINT,
-    DIR_WORKFLOW,
-    DIR_TASKS,
-    FILE_TASK_JSON,
-    get_repo_root,
-    get_developer,
-    get_tasks_dir,
-    get_current_task,
-    resolve_roots,
-)
-from common.active_task import (
-    clear_active_task,
-    resolve_active_task,
-    resolve_context_key,
-    set_active_task,
-)
-from common.git import current_branch_name, current_head_commit, main_worktree_root
-from common.io import (
-    describe_json_read_failure,
-    read_json_checked,
-    write_json,
-)
-from common.task_utils import (
-    active_task_conflict,
-    is_within_tasks_dir,
-    resolve_task_dir,
-    run_task_hooks,
-)
-from common.tasks import (
-    can_start_task_status,
-    iter_active_tasks,
-    children_progress,
-    display_task_status,
-    get_archived_task_names,
-)
-from common.workflow_check import (
-    check_workflow_file,
-    cmd_workflow_check,
-    format_workflow_issues,
-)
-from common.workflow_selection import (
-    DIR_WORKFLOWS,
-    WORKFLOW_ID_RE,
-    get_active_workflow_capabilities,
-    resolve_workflow_selection_detail,
-    workflow_md_for_task,
-    workflow_relative_path,
-)
 
-# Import command handlers from split modules (also re-exports for plan.py compatibility)
-from common.task_store import (
-    cmd_create,
-    cmd_rename,
-    cmd_archive,
-    cmd_set_branch,
-    cmd_set_base_branch,
-    cmd_set_worktree,
-    cmd_set_scope,
-    cmd_set_meta,
-    cmd_add_subtask,
-    cmd_remove_subtask,
-    normalize_worktree_path,
-)
-from common.task_context import (
-    cmd_add_context,
-    cmd_validate,
-    cmd_list_context,
-    curated_entry_count,
-)
-from common.spec_check import cmd_spec_check
+TYPE_CHECKING = False
+
+if TYPE_CHECKING:
+    import argparse
+    import json
+    from pathlib import Path
+
+    from common.paths import (
+        DEVELOPER_HINT,
+        DIR_WORKFLOW,
+        DIR_TASKS,
+        FILE_TASK_JSON,
+        get_repo_root,
+        get_developer,
+        get_tasks_dir,
+        get_current_task,
+        resolve_roots,
+    )
+    from common.active_task import (
+        clear_active_task,
+        resolve_active_task,
+        resolve_context_key,
+        set_active_task,
+    )
+    from common.git import current_branch_name, current_head_commit, main_worktree_root
+    from common.io import (
+        describe_json_read_failure,
+        read_json_checked,
+        write_json,
+    )
+    from common.task_utils import (
+        active_task_conflict,
+        is_within_tasks_dir,
+        resolve_task_dir,
+        run_task_hooks,
+    )
+    from common.tasks import (
+        can_start_task_status,
+        iter_active_tasks,
+        children_progress,
+        display_task_status,
+        get_archived_task_names,
+    )
+    from common.workflow_check import (
+        check_workflow_file,
+        cmd_workflow_check,
+        format_workflow_issues,
+    )
+    from common.workflow_selection import (
+        DIR_WORKFLOWS,
+        WORKFLOW_ID_RE,
+        get_active_workflow_capabilities,
+        resolve_workflow_selection_detail,
+        workflow_md_for_task,
+        workflow_relative_path,
+    )
+    from common.task_store import (
+        cmd_create,
+        cmd_rename,
+        cmd_archive,
+        cmd_set_branch,
+        cmd_set_base_branch,
+        cmd_set_worktree,
+        cmd_set_scope,
+        cmd_set_meta,
+        cmd_add_subtask,
+        cmd_remove_subtask,
+        normalize_worktree_path,
+    )
+    from common.task_context import (
+        cmd_add_context,
+        cmd_validate,
+        cmd_list_context,
+        curated_entry_count,
+    )
+    from common.spec_check import cmd_spec_check
+
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    # common.paths
+    "DEVELOPER_HINT": ("common.paths", "DEVELOPER_HINT"),
+    "DIR_WORKFLOW": ("common.paths", "DIR_WORKFLOW"),
+    "DIR_TASKS": ("common.paths", "DIR_TASKS"),
+    "FILE_TASK_JSON": ("common.paths", "FILE_TASK_JSON"),
+    "get_repo_root": ("common.paths", "get_repo_root"),
+    "get_developer": ("common.paths", "get_developer"),
+    "get_tasks_dir": ("common.paths", "get_tasks_dir"),
+    "get_current_task": ("common.paths", "get_current_task"),
+    "resolve_roots": ("common.paths", "resolve_roots"),
+    # common.active_task
+    "clear_active_task": ("common.active_task", "clear_active_task"),
+    "resolve_active_task": ("common.active_task", "resolve_active_task"),
+    "resolve_context_key": ("common.active_task", "resolve_context_key"),
+    "set_active_task": ("common.active_task", "set_active_task"),
+    # common.git
+    "current_branch_name": ("common.git", "current_branch_name"),
+    "current_head_commit": ("common.git", "current_head_commit"),
+    "main_worktree_root": ("common.git", "main_worktree_root"),
+    # common.io
+    "describe_json_read_failure": ("common.io", "describe_json_read_failure"),
+    "read_json_checked": ("common.io", "read_json_checked"),
+    "write_json": ("common.io", "write_json"),
+    # common.task_utils
+    "active_task_conflict": ("common.task_utils", "active_task_conflict"),
+    "is_within_tasks_dir": ("common.task_utils", "is_within_tasks_dir"),
+    "resolve_task_dir": ("common.task_utils", "resolve_task_dir"),
+    "run_task_hooks": ("common.task_utils", "run_task_hooks"),
+    # common.tasks
+    "can_start_task_status": ("common.tasks", "can_start_task_status"),
+    "iter_active_tasks": ("common.tasks", "iter_active_tasks"),
+    "children_progress": ("common.tasks", "children_progress"),
+    "display_task_status": ("common.tasks", "display_task_status"),
+    "get_archived_task_names": ("common.tasks", "get_archived_task_names"),
+    # common.workflow_check
+    "check_workflow_file": ("common.workflow_check", "check_workflow_file"),
+    "cmd_workflow_check": ("common.workflow_check", "cmd_workflow_check"),
+    "format_workflow_issues": ("common.workflow_check", "format_workflow_issues"),
+    # common.workflow_selection
+    "DIR_WORKFLOWS": ("common.workflow_selection", "DIR_WORKFLOWS"),
+    "WORKFLOW_ID_RE": ("common.workflow_selection", "WORKFLOW_ID_RE"),
+    "get_active_workflow_capabilities": ("common.workflow_selection", "get_active_workflow_capabilities"),
+    "resolve_workflow_selection_detail": ("common.workflow_selection", "resolve_workflow_selection_detail"),
+    "workflow_md_for_task": ("common.workflow_selection", "workflow_md_for_task"),
+    "workflow_relative_path": ("common.workflow_selection", "workflow_relative_path"),
+    # common.task_store (also re-exports for external task_cli callers)
+    "cmd_create": ("common.task_store", "cmd_create"),
+    "cmd_rename": ("common.task_store", "cmd_rename"),
+    "cmd_archive": ("common.task_store", "cmd_archive"),
+    "cmd_set_branch": ("common.task_store", "cmd_set_branch"),
+    "cmd_set_base_branch": ("common.task_store", "cmd_set_base_branch"),
+    "cmd_set_worktree": ("common.task_store", "cmd_set_worktree"),
+    "cmd_set_scope": ("common.task_store", "cmd_set_scope"),
+    "cmd_set_meta": ("common.task_store", "cmd_set_meta"),
+    "cmd_add_subtask": ("common.task_store", "cmd_add_subtask"),
+    "cmd_remove_subtask": ("common.task_store", "cmd_remove_subtask"),
+    "normalize_worktree_path": ("common.task_store", "normalize_worktree_path"),
+    # common.task_context
+    "cmd_add_context": ("common.task_context", "cmd_add_context"),
+    "cmd_validate": ("common.task_context", "cmd_validate"),
+    "cmd_list_context": ("common.task_context", "cmd_list_context"),
+    "curated_entry_count": ("common.task_context", "curated_entry_count"),
+    # common.spec_check
+    "cmd_spec_check": ("common.spec_check", "cmd_spec_check"),
+}
+
+
+def _load_export(name: str) -> object:
+    """Lazily import a re-exported symbol from its owning common submodule."""
+    module_name, attr_name = _LAZY_EXPORTS[name]
+    from importlib import import_module
+
+    module = import_module(module_name)
+    value = getattr(module, attr_name)
+    globals()[name] = value
+    return value
+
+
+def __getattr__(name: str) -> object:
+    if name in _LAZY_EXPORTS:
+        return _load_export(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals().keys()) | set(_LAZY_EXPORTS.keys()))
 
 
 # =============================================================================
@@ -131,6 +222,13 @@ def _record_start_state(
     file it just read, so no failure may be silent: without a message the
     absent status line looks like the task simply was not in planning.
     """
+    from pathlib import Path
+
+    from common.git import current_branch_name, current_head_commit, main_worktree_root
+    from common.io import describe_json_read_failure, read_json_checked, write_json
+    from common.paths import DIR_WORKFLOW
+    from common.task_store import normalize_worktree_path
+
     effective_code_root = code_root if code_root is not None else repo_root
     data, reason = read_json_checked(task_json_path)
     if data is None:
@@ -226,6 +324,24 @@ def _record_start_state(
 
 def cmd_start(args: argparse.Namespace) -> int:
     """Set active task."""
+    from common.active_task import resolve_context_key, set_active_task
+    from common.io import read_json_checked
+    from common.paths import DIR_WORKFLOW, FILE_TASK_JSON, resolve_roots
+    from common.task_utils import (
+        active_task_conflict,
+        is_within_tasks_dir,
+        resolve_task_dir,
+        run_task_hooks,
+    )
+    from common.tasks import can_start_task_status
+    from common.workflow_selection import (
+        DIR_WORKFLOWS,
+        WORKFLOW_ID_RE,
+        get_active_workflow_capabilities,
+        workflow_md_for_task,
+        workflow_relative_path,
+    )
+
     roots = resolve_roots()
     repo_root = roots.trellis_root
     code_root = roots.code_root
@@ -335,6 +451,8 @@ def cmd_start(args: argparse.Namespace) -> int:
             )
             should_validate = not is_minimal_test_stub
         if should_validate:
+            from common.workflow_check import check_workflow_file, format_workflow_issues
+
             wf_report = check_workflow_file(workflow_path, repo_root=repo_root)
             if not wf_report["ok"]:
                 wf_label = workflow_relative_path(repo_root, workflow_path)
@@ -360,6 +478,8 @@ def cmd_start(args: argparse.Namespace) -> int:
     # Workflows declaring `require_context_manifests: false` in frontmatter
     # exempt this gate automatically (e.g. verify-only workflows).
     capabilities = get_active_workflow_capabilities(repo_root, full_path)
+    from common.task_context import curated_entry_count
+
     if (
         not getattr(args, "allow_empty_context", False)
         and capabilities.require_context_manifests
@@ -482,6 +602,10 @@ def cmd_start(args: argparse.Namespace) -> int:
 
 def cmd_finish(args: argparse.Namespace) -> int:
     """Clear active task."""
+    from common.active_task import clear_active_task
+    from common.paths import FILE_TASK_JSON, get_repo_root
+    from common.task_utils import run_task_hooks
+
     repo_root = get_repo_root()
     active = clear_active_task(repo_root)
     current = active.task_path
@@ -503,10 +627,17 @@ def cmd_finish(args: argparse.Namespace) -> int:
 
 def cmd_current(args: argparse.Namespace) -> int:
     """Show active task."""
+    from common.active_task import resolve_active_task
+    from common.paths import FILE_TASK_JSON, get_repo_root
+
     repo_root = get_repo_root()
     active = resolve_active_task(repo_root)
 
     if getattr(args, "json", False):
+        import json
+
+        from common.io import describe_json_read_failure, read_json_checked
+
         task_obj = None
         read_error = None
         if active.task_path:
@@ -563,6 +694,18 @@ def cmd_current(args: argparse.Namespace) -> int:
 
 def cmd_workflow(args: argparse.Namespace) -> int:
     """Show, set, or clear the workflow selection on an active or targeted task."""
+    from common.active_task import resolve_active_task
+    from common.paths import DIR_WORKFLOW, FILE_TASK_JSON, get_repo_root
+    from common.task_utils import resolve_task_dir
+    from common.workflow_selection import (
+        DIR_WORKFLOWS,
+        WORKFLOW_ID_RE,
+        get_active_workflow_capabilities,
+        resolve_workflow_selection_detail,
+        workflow_md_for_task,
+        workflow_relative_path,
+    )
+
     repo_root = get_repo_root()
 
     if args.clear and args.id:
@@ -607,6 +750,8 @@ def cmd_workflow(args: argparse.Namespace) -> int:
         print(colored(f"Error: task.json not found at {task_dir}", Colors.RED))
         return 1
 
+    from common.io import describe_json_read_failure, read_json_checked, write_json
+
     data, reason = read_json_checked(task_json_path)
     if data is None:
         problem, hint = describe_json_read_failure(task_json_path, reason)
@@ -633,6 +778,8 @@ def cmd_workflow(args: argparse.Namespace) -> int:
             return 1
         variant_path = repo_root / DIR_WORKFLOW / DIR_WORKFLOWS / f"{workflow_id}.md"
         if variant_path.is_file():
+            from common.workflow_check import check_workflow_file, format_workflow_issues
+
             wf_report = check_workflow_file(variant_path, repo_root=repo_root)
             if not wf_report["ok"]:
                 wf_label = workflow_relative_path(repo_root, variant_path)
@@ -667,6 +814,8 @@ def cmd_workflow(args: argparse.Namespace) -> int:
     if data.get("status") == "in_progress":
         capabilities = get_active_workflow_capabilities(repo_root, task_dir)
         if capabilities.require_context_manifests:
+            from common.task_context import curated_entry_count
+
             empty_manifests = [
                 name
                 for name in ("implement.jsonl", "check.jsonl")
@@ -700,11 +849,24 @@ def _display_status(
     archived_names: set[str] | frozenset[str] | None = None,
 ) -> str:
     """Return the status label to show for a task in `list` output."""
+    from common.tasks import display_task_status
+
     return display_task_status(t, all_statuses, archived_names=archived_names)
 
 
 def cmd_list(args: argparse.Namespace) -> int:
     """List active tasks."""
+    from common.paths import (
+        DEVELOPER_HINT,
+        DIR_TASKS,
+        DIR_WORKFLOW,
+        get_current_task,
+        get_developer,
+        get_repo_root,
+        get_tasks_dir,
+    )
+    from common.tasks import build_task_snapshot
+
     repo_root = get_repo_root()
     tasks_dir = get_tasks_dir(repo_root)
     current_task = get_current_task(repo_root)
@@ -713,12 +875,9 @@ def cmd_list(args: argparse.Namespace) -> int:
     filter_status = args.status
     as_json = getattr(args, "json", False)
 
-    # Single pass: collect all tasks via shared iterator
-    all_tasks = {t.dir_name: t for t in iter_active_tasks(tasks_dir)}
-    all_statuses = {name: t.status for name, t in all_tasks.items()}
-    archived_names = get_archived_task_names(tasks_dir)
-
     if as_json:
+        import json
+
         if filter_mine and not developer:
             print(
                 json.dumps({"error": "No developer set", "hint": DEVELOPER_HINT}),
@@ -726,6 +885,8 @@ def cmd_list(args: argparse.Namespace) -> int:
             )
             return 1
 
+        snapshot = build_task_snapshot(tasks_dir)
+        all_tasks = snapshot.active_tasks
         items = []
         for dir_name in sorted(all_tasks.keys()):
             t = all_tasks[dir_name]
@@ -738,7 +899,7 @@ def cmd_list(args: argparse.Namespace) -> int:
                 "id": t.raw.get("id") or dir_name,
                 "title": t.title,
                 "status": t.status,
-                "display_status": _display_status(t, all_statuses, archived_names),
+                "display_status": snapshot.display_status(t),
                 "priority": t.priority,
                 "assignee": t.assignee or None,
                 "parent": t.parent,
@@ -757,6 +918,9 @@ def cmd_list(args: argparse.Namespace) -> int:
     else:
         print(colored("All active tasks:", Colors.BLUE))
     print()
+
+    snapshot = build_task_snapshot(tasks_dir)
+    all_tasks = snapshot.active_tasks
 
     # Display tasks hierarchically (cycle-safe: visited prevents recursion loops
     # and the fallback sweep ensures detached cycles never disappear).
@@ -789,10 +953,8 @@ def cmd_list(args: argparse.Namespace) -> int:
             marker = f" {colored('<- current', Colors.GREEN)}"
 
         # Children progress
-        progress = children_progress(
-            t.children, all_statuses, archived_names=archived_names
-        )
-        status_label = _display_status(t, all_statuses, archived_names)
+        progress = snapshot.children_progress(t.children)
+        status_label = snapshot.display_status(t)
 
         # Package tag
         pkg_tag = f" @{t.package}" if t.package else ""
@@ -840,6 +1002,8 @@ def cmd_list(args: argparse.Namespace) -> int:
 
 def cmd_list_archive(args: argparse.Namespace) -> int:
     """List archived tasks."""
+    from common.paths import get_repo_root, get_tasks_dir
+
     repo_root = get_repo_root()
     tasks_dir = get_tasks_dir(repo_root)
     archive_dir = tasks_dir / "archive"
@@ -982,6 +1146,8 @@ def main() -> int:
             file=sys.stderr,
         )
         return 2
+
+    import argparse
 
     parser = argparse.ArgumentParser(
         description="Task Management Script",
@@ -1215,6 +1381,9 @@ def main() -> int:
         return 1
 
     def _run_spec_check(parsed_args: argparse.Namespace) -> int:
+        from common.paths import resolve_roots
+        from common.spec_check import cmd_spec_check
+
         spec_roots = resolve_roots()
         return cmd_spec_check(
             spec_roots.trellis_root,
@@ -1224,35 +1393,25 @@ def main() -> int:
             check_drift=bool(getattr(parsed_args, "drift", False)),
         )
 
-    commands = {
-        "create": cmd_create,
-        "add-context": cmd_add_context,
-        "validate": cmd_validate,
-        "list-context": cmd_list_context,
+    local_commands = {
         "start": cmd_start,
         "current": cmd_current,
         "finish": cmd_finish,
         "workflow": cmd_workflow,
-        "set-branch": cmd_set_branch,
-        "set-base-branch": cmd_set_base_branch,
-        "set-worktree": cmd_set_worktree,
-        "set-scope": cmd_set_scope,
-        "set-meta": cmd_set_meta,
-        "rename": cmd_rename,
-        "archive": cmd_archive,
-        "add-subtask": cmd_add_subtask,
-        "remove-subtask": cmd_remove_subtask,
         "list": cmd_list,
         "list-archive": cmd_list_archive,
         "spec-check": _run_spec_check,
-        "workflow-check": cmd_workflow_check,
     }
+    if args.command in local_commands:
+        return local_commands[args.command](args)
 
-    if args.command in commands:
-        return commands[args.command](args)
-    else:
-        show_usage()
-        return 1
+    export_name = f"cmd_{args.command.replace('-', '_')}"
+    if export_name in _LAZY_EXPORTS:
+        handler = _load_export(export_name)
+        return handler(args)  # type: ignore[operator]
+
+    show_usage()
+    return 1
 
 
 if __name__ == "__main__":
