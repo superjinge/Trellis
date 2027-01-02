@@ -135,9 +135,17 @@ interface SplitFrontmatter {
   bodyStartLine: number;
 }
 
+interface FenceState {
+  inFence: boolean;
+  fenceChar: string;
+  fenceLen: number;
+}
+
 function normalizeNewlines(content: string): string {
   const withoutBom = content.startsWith("\uFEFF") ? content.slice(1) : content;
-  return withoutBom.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  return withoutBom.includes("\r")
+    ? withoutBom.replace(/\r\n/g, "\n").replace(/\r/g, "\n")
+    : withoutBom;
 }
 
 function splitFrontmatter(content: string): SplitFrontmatter {
@@ -204,19 +212,14 @@ export function stripFrontmatter(content: string): string {
   return splitFrontmatter(content).body;
 }
 
-/**
- * Parse optional boolean capability flags from leading YAML frontmatter.
- * All capabilities default to `true` for 100% backwards compatibility.
- */
-export function parseWorkflowCapabilities(
-  content: string,
+function parseCapabilitiesFromLines(
+  frontmatterLines: readonly string[],
 ): WorkflowCapabilities {
-  const { frontmatterLines } = splitFrontmatter(content);
   const caps: WorkflowCapabilities = { ...DEFAULT_WORKFLOW_CAPABILITIES };
 
   for (const rawLine of frontmatterLines) {
     const trimmed = rawLine.trim();
-    if (!trimmed || trimmed.startsWith("#")) continue;
+    if (!trimmed || trimmed.startsWith("#") || !trimmed.includes(":")) continue;
     const match = /^([A-Za-z0-9_]+)\s*:\s*(.*)$/.exec(trimmed);
     if (!match) continue;
     const [, key, rawVal] = match;
@@ -232,6 +235,16 @@ export function parseWorkflowCapabilities(
   }
 
   return caps;
+}
+
+/**
+ * Parse optional boolean capability flags from leading YAML frontmatter.
+ * All capabilities default to `true` for 100% backwards compatibility.
+ */
+export function parseWorkflowCapabilities(
+  content: string,
+): WorkflowCapabilities {
+  return parseCapabilitiesFromLines(splitFrontmatter(content).frontmatterLines);
 }
 
 function isDirectory(p: string): boolean {
@@ -411,36 +424,62 @@ function filterPlatform(content: string, platform: string): string {
   return out.join("\n").trim();
 }
 
-function hasPlatformMarkersOutsideFences(lines: string[]): boolean {
-  const fence = { inFence: false, fenceChar: "", fenceLen: 0 };
-  for (const line of lines) {
-    if (updateFenceState(line, fence) || fence.inFence) continue;
-    if (parsePlatformMarker(line) !== null) return true;
-  }
-  return false;
+function isFenceCandidate(trimmedStart: string): boolean {
+  const ch = trimmedStart[0];
+  return ch === "`" || ch === "~";
 }
 
-function hasUnbalancedPlatformMarkers(lines: string[]): boolean {
-  const fence = { inFence: false, fenceChar: "", fenceLen: 0 };
-  let openSet: Set<string> | null = null;
-  for (const line of lines) {
-    if (updateFenceState(line, fence) || fence.inFence) continue;
-    const marker = parsePlatformMarker(line);
-    if (marker === null) continue;
-    if (!marker.isClosing) {
-      if (openSet !== null) return true;
-      openSet = new Set(marker.names.map(normalizePlatformName));
-    } else {
-      if (openSet === null) return true;
-      const closeSet = new Set(marker.names.map(normalizePlatformName));
-      const sameSize = openSet.size === closeSet.size;
-      const allMatch =
-        sameSize && [...openSet].every((name) => closeSet.has(name));
-      if (!allMatch) return true;
-      openSet = null;
+function markerSetsEqual(a: Set<string>, b: Set<string>): boolean {
+  if (a.size !== b.size) return false;
+  for (const name of a) {
+    if (!b.has(name)) return false;
+  }
+  return true;
+}
+
+function maskHtmlCommentsLine(
+  rawLine: string,
+  fence: FenceState,
+  inComment: boolean,
+  isRawFenceCand: boolean,
+): { line: string; inComment: boolean } {
+  if (!inComment) {
+    if (isRawFenceCand && updateFenceState(rawLine, fence)) {
+      return { line: rawLine, inComment: false };
+    }
+    if (fence.inFence) {
+      return { line: rawLine, inComment: false };
+    }
+    if (!rawLine.includes("<!--")) {
+      return { line: rawLine, inComment: false };
     }
   }
-  return openSet !== null;
+
+  let out = "";
+  let cursor = 0;
+  while (cursor < rawLine.length) {
+    if (inComment) {
+      const endIdx = rawLine.indexOf("-->", cursor);
+      if (endIdx === -1) {
+        cursor = rawLine.length;
+      } else {
+        inComment = false;
+        cursor = endIdx + 3;
+      }
+    } else {
+      const startIdx = rawLine.indexOf("<!--", cursor);
+      if (startIdx === -1) {
+        out += rawLine.slice(cursor);
+        cursor = rawLine.length;
+      } else {
+        out += rawLine.slice(cursor, startIdx);
+        inComment = true;
+        cursor = startIdx + 4;
+      }
+    }
+  }
+
+  return { line: out, inComment };
 }
 
 function extractLibraryWorkflowRelPath(filename: string): string | null {
@@ -459,10 +498,7 @@ function extractLibraryWorkflowRelPath(filename: string): string | null {
   return null;
 }
 
-function updateFenceState(
-  line: string,
-  state: { inFence: boolean; fenceChar: string; fenceLen: number },
-): boolean {
+function updateFenceState(line: string, state: FenceState): boolean {
   const match = FENCE_RE.exec(line);
   if (!match) return false;
   const marker = match[1];
@@ -485,44 +521,147 @@ function updateFenceState(
   return false;
 }
 
-function maskHtmlComments(lines: string[]): string[] {
-  const result: string[] = [];
-  const fence = { inFence: false, fenceChar: "", fenceLen: 0 };
-  let inComment = false;
+interface BodyStepEntry {
+  line: number;
+  bodyLines: string[];
+  hasPlatformMarkers: boolean;
+  hasUnbalancedMarkers: boolean;
+}
 
-  for (const line of lines) {
-    if (!inComment && (updateFenceState(line, fence) || fence.inFence)) {
-      result.push(line);
+interface ActiveStepState {
+  id: string;
+  line: number;
+  bodyLines: string[];
+  hasPlatformMarkers: boolean;
+  hasUnbalancedMarkers: boolean;
+  openMarkerSet: Set<string> | null;
+}
+
+function recordStepPlatformMarker(
+  activeStep: ActiveStepState,
+  marker: { isClosing: boolean; names: string[] },
+): void {
+  activeStep.hasPlatformMarkers = true;
+  if (activeStep.hasUnbalancedMarkers) return;
+  if (!marker.isClosing) {
+    if (activeStep.openMarkerSet !== null) {
+      activeStep.hasUnbalancedMarkers = true;
+    } else {
+      activeStep.openMarkerSet = new Set(
+        marker.names.map(normalizePlatformName),
+      );
+    }
+  } else if (activeStep.openMarkerSet === null) {
+    activeStep.hasUnbalancedMarkers = true;
+  } else {
+    const closeSet = new Set(marker.names.map(normalizePlatformName));
+    if (!markerSetsEqual(activeStep.openMarkerSet, closeSet)) {
+      activeStep.hasUnbalancedMarkers = true;
+    }
+    activeStep.openMarkerSet = null;
+  }
+}
+
+function scanBodyStepsRange(
+  lines: readonly string[],
+  startIdx: number,
+  lineNo: (idx: number) => number,
+  errorsOut: WorkflowIssue[],
+): Map<string, BodyStepEntry> {
+  const bodySteps = new Map<string, BodyStepEntry>();
+  const fence: FenceState = { inFence: false, fenceChar: "", fenceLen: 0 };
+  let activeStep: ActiveStepState | null = null;
+
+  const finalizeStep = (): void => {
+    if (!activeStep) return;
+    const trimmedLines = activeStep.bodyLines;
+    while (trimmedLines.length > 0) {
+      const last = trimmedLines[trimmedLines.length - 1].trim();
+      if (last === "" || last === "---") {
+        trimmedLines.pop();
+      } else {
+        break;
+      }
+    }
+    const stepBody = trimmedLines.join("\n").trim();
+    if (!stepBody) {
+      errorsOut.push({
+        code: "W05",
+        severity: "error",
+        message: `Step "#### ${activeStep.id}" has an empty body.`,
+        line: activeStep.line,
+      });
+    }
+    bodySteps.set(activeStep.id, {
+      line: activeStep.line,
+      bodyLines: trimmedLines,
+      hasPlatformMarkers: activeStep.hasPlatformMarkers,
+      hasUnbalancedMarkers:
+        activeStep.hasUnbalancedMarkers || activeStep.openMarkerSet !== null,
+    });
+    activeStep = null;
+  };
+
+  for (let i = startIdx; i < lines.length; i++) {
+    const line = lines[i];
+    const isFenceCand = isFenceCandidate(line.trimStart());
+    if ((isFenceCand && updateFenceState(line, fence)) || fence.inFence) {
+      if (activeStep) {
+        activeStep.bodyLines.push(line);
+      }
       continue;
     }
 
-    let out = "";
-    let cursor = 0;
-    while (cursor < line.length) {
-      if (inComment) {
-        const endIdx = line.indexOf("-->", cursor);
-        if (endIdx === -1) {
-          cursor = line.length;
+    if (line.startsWith("## ") || line.startsWith("### ")) {
+      finalizeStep();
+      continue;
+    }
+
+    if (line.startsWith("#### ")) {
+      finalizeStep();
+      const stepMatch = STEP_HEADING_RE.exec(line);
+      if (stepMatch) {
+        const id = stepMatch[1];
+        if (bodySteps.has(id)) {
+          errorsOut.push({
+            code: "W05",
+            severity: "error",
+            message: `Duplicate step heading "#### ${id}".`,
+            line: lineNo(i),
+          });
         } else {
-          inComment = false;
-          cursor = endIdx + 3;
+          activeStep = {
+            id,
+            line: lineNo(i),
+            bodyLines: [],
+            hasPlatformMarkers: false,
+            hasUnbalancedMarkers: false,
+            openMarkerSet: null,
+          };
         }
-      } else {
-        const startIdx = line.indexOf("<!--", cursor);
-        if (startIdx === -1) {
-          out += line.slice(cursor);
-          cursor = line.length;
-        } else {
-          out += line.slice(cursor, startIdx);
-          inComment = true;
-          cursor = startIdx + 4;
+      } else if (BAD_STEP_HEADING_RE.test(line)) {
+        errorsOut.push({
+          code: "W05",
+          severity: "error",
+          message: `Invalid step heading "${line.trim()}"; expected "#### X.Y" or "#### X.Ya".`,
+          line: lineNo(i),
+        });
+      }
+      continue;
+    }
+
+    if (activeStep) {
+      activeStep.bodyLines.push(line);
+      if (line.startsWith("[")) {
+        const marker = parsePlatformMarker(line);
+        if (marker !== null) {
+          recordStepPlatformMarker(activeStep, marker);
         }
       }
     }
-    result.push(out);
   }
-
-  return result;
+  finalizeStep();
+  return bodySteps;
 }
 
 /**
@@ -540,9 +679,9 @@ export function validateWorkflowContent(
     else warnings.push(issue);
   };
 
-  const capabilities = parseWorkflowCapabilities(content);
-  const { body, bodyStartLine } = splitFrontmatter(content);
-  const lines = maskHtmlComments(body.split("\n"));
+  const { frontmatterLines, body, bodyStartLine } = splitFrontmatter(content);
+  const capabilities = parseCapabilitiesFromLines(frontmatterLines);
+  const rawLines = body.split("\n");
   const lineNo = (idx: number): number => bodyStartLine + idx;
 
   // W01: Filename check for `.trellis/workflows/` library files
@@ -561,543 +700,608 @@ export function validateWorkflowContent(
     }
   }
 
-  // W02: `## Phase Index` and subsequent `^## ` heading boundary
+  // Single-pass state across comment masking + W02, W03, W04, W05, W06, W08.
+  const commentFence: FenceState = { inFence: false, fenceChar: "", fenceLen: 0 };
+  let inComment = false;
+
+  const w02Fence: FenceState = { inFence: false, fenceChar: "", fenceLen: 0 };
+  let phaseIndexState: 0 | 1 | 2 = 0; // 0=before, 1=inside, 2=after `## `
   let phaseIndexStart: number | null = null;
   let phaseIndexEnd: number | null = null;
-  {
-    const fence = { inFence: false, fenceChar: "", fenceLen: 0 };
-    for (let i = 0; i < lines.length; i++) {
-      if (updateFenceState(lines[i], fence) || fence.inFence) continue;
-      const trimmed = lines[i].trim();
-      if (phaseIndexStart === null) {
-        if (trimmed === PHASE_INDEX_HEADING) {
-          phaseIndexStart = i;
-        }
-      } else if (H2_HEADING_RE.test(trimmed)) {
-        phaseIndexEnd = i;
+
+  const stateFence: FenceState = { inFence: false, fenceChar: "", fenceLen: 0 };
+  const seenStates = new Map<string, { body: string; line: number }>();
+  let currentState: { id: string; line: number; bodyLines: string[] } | null =
+    null;
+  const w03Errors: WorkflowIssue[] = [];
+  const w08Issues: WorkflowIssue[] = [];
+
+  const contFence: FenceState = { inFence: false, fenceChar: "", fenceLen: 0 };
+  let contInBlock = false;
+  let contOpenLine = 0;
+  let contCurrentLines: string[] = [];
+  const contBlocks: { line: number; body: string }[] = [];
+  let contStructuralError = false;
+  const w04Errors: WorkflowIssue[] = [];
+
+  const piFence: FenceState = { inFence: false, fenceChar: "", fenceLen: 0 };
+  let piInStateBlock = false;
+  let piInContBlock = false;
+  let piInPhaseSubsection = false;
+  const indexSteps = new Map<string, number>();
+  const w05PiErrors: WorkflowIssue[] = [];
+  let sawH4InPhaseIndex = false;
+
+  let bodyFence: FenceState = { inFence: false, fenceChar: "", fenceLen: 0 };
+  let bodySteps = new Map<string, BodyStepEntry>();
+  let activeStep: ActiveStepState | null = null;
+  let w05BodyErrors: WorkflowIssue[] = [];
+
+  const w06Fence: FenceState = { inFence: false, fenceChar: "", fenceLen: 0 };
+  let openMarker: { names: string[]; line: number; raw: string } | null = null;
+  const w06Errors: WorkflowIssue[] = [];
+
+  const maskedLinesBuf: string[] = [];
+
+  const finalizeStep = (): void => {
+    if (!activeStep) return;
+    const trimmedLines = activeStep.bodyLines;
+    while (trimmedLines.length > 0) {
+      const last = trimmedLines[trimmedLines.length - 1].trim();
+      if (last === "" || last === "---") {
+        trimmedLines.pop();
+      } else {
         break;
       }
     }
-    if (phaseIndexStart === null) {
-      pushIssue({
-        code: "W02",
+    const stepBody = trimmedLines.join("\n").trim();
+    if (!stepBody) {
+      w05BodyErrors.push({
+        code: "W05",
         severity: "error",
-        message: 'Missing "## Phase Index" section.',
-      });
-    } else if (phaseIndexEnd === null) {
-      pushIssue({
-        code: "W02",
-        severity: "error",
-        message:
-          'Missing a subsequent "## " heading after "## Phase Index" to bound SessionStart extraction.',
-        line: lineNo(phaseIndexStart),
+        message: `Step "#### ${activeStep.id}" has an empty body.`,
+        line: activeStep.line,
       });
     }
-  }
+    bodySteps.set(activeStep.id, {
+      line: activeStep.line,
+      bodyLines: trimmedLines,
+      hasPlatformMarkers: activeStep.hasPlatformMarkers,
+      hasUnbalancedMarkers:
+        activeStep.hasUnbalancedMarkers || activeStep.openMarkerSet !== null,
+    });
+    activeStep = null;
+  };
 
-  // W03 & W08: `[workflow-state:*]` pairing, required statuses, and char budget
-  {
-    const fence = { inFence: false, fenceChar: "", fenceLen: 0 };
-    const seenStates = new Map<string, { body: string; line: number }>();
-    let current: { id: string; line: number; bodyLines: string[] } | null =
-      null;
+  for (let i = 0; i < rawLines.length; i++) {
+    const rawLine = rawLines[i];
+    const rawTrimStart = rawLine.trimStart();
+    const isRawFenceCand = isFenceCandidate(rawTrimStart);
 
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i];
-      if (
-        current === null &&
-        (updateFenceState(line, fence) || fence.inFence)
-      ) {
-        continue;
-      }
+    let line: string;
+    if (
+      inComment ||
+      rawLine.includes("<!--") ||
+      isRawFenceCand ||
+      commentFence.inFence
+    ) {
+      const masked = maskHtmlCommentsLine(
+        rawLine,
+        commentFence,
+        inComment,
+        isRawFenceCand,
+      );
+      line = masked.line;
+      inComment = masked.inComment;
+    } else {
+      line = rawLine;
+    }
+    maskedLinesBuf.push(line);
 
-      const openMatch = STATE_OPEN_RE.exec(line);
-      if (openMatch) {
-        const id = openMatch[1];
-        if (current !== null) {
-          pushIssue({
-            code: "W03",
-            severity: "error",
-            message: `Nested [workflow-state:${id}] inside unclosed [workflow-state:${current.id}].`,
-            line: lineNo(i),
-          });
-        } else {
-          current = { id, line: lineNo(i), bodyLines: [] };
+    const trimStart = line === rawLine ? rawTrimStart : line.trimStart();
+    const firstNonSpace = trimStart[0];
+    const isFenceCand = firstNonSpace === "`" || firstNonSpace === "~";
+    const hasBracketLead = firstNonSpace === "[";
+    const hasStateKw = hasBracketLead && line.includes("workflow-state");
+    const hasContKw = hasBracketLead && line.includes("trellis-continuation");
+    const startsBracket = line[0] === "[";
+    let parsedMarker: { isClosing: boolean; names: string[] } | null = null;
+    let parsedMarkerReady = false;
+    const origLine = lineNo(i);
+
+    // W02: `## Phase Index` and subsequent `^## ` heading boundary
+    let enteredPhaseIndexNow = false;
+    let exitedPhaseIndexNow = false;
+    if (phaseIndexState < 2) {
+      const w02Toggled = isFenceCand && updateFenceState(line, w02Fence);
+      if (!w02Toggled && !w02Fence.inFence) {
+        if (firstNonSpace === "#" && trimStart.startsWith("##")) {
+          const trimmed = trimStart.trimEnd();
+          if (phaseIndexState === 0) {
+            if (trimmed === PHASE_INDEX_HEADING) {
+              phaseIndexStart = i;
+              phaseIndexState = 1;
+              enteredPhaseIndexNow = true;
+              if (activeStep !== null) {
+                sawH4InPhaseIndex = true;
+              }
+            }
+          } else if (H2_HEADING_RE.test(trimmed)) {
+            phaseIndexEnd = i;
+            phaseIndexState = 2;
+            exitedPhaseIndexNow = true;
+            bodySteps.clear();
+            w05BodyErrors = [];
+            activeStep = null;
+            bodyFence = { inFence: false, fenceChar: "", fenceLen: 0 };
+          }
         }
-        continue;
       }
+    }
 
-      const closeMatch = STATE_CLOSE_RE.exec(line);
-      if (closeMatch) {
-        const id = closeMatch[1];
-        if (current === null) {
-          pushIssue({
-            code: "W03",
-            severity: "error",
-            message: `Unexpected closing tag [/workflow-state:${id}] without matching opening tag.`,
-            line: lineNo(i),
-          });
-        } else if (current.id !== id) {
-          pushIssue({
-            code: "W03",
-            severity: "error",
-            message: `Mismatched closing tag [/workflow-state:${id}] for [workflow-state:${current.id}] (opened at line ${current.line}).`,
-            line: lineNo(i),
-          });
-          current = null;
-        } else {
-          const text = current.bodyLines.join("\n").trim();
-          if (!text) {
-            pushIssue({
+    // W03 & W08: `[workflow-state:*]` pairing, required statuses, char budget
+    if (
+      currentState !== null ||
+      !((isFenceCand && updateFenceState(line, stateFence)) || stateFence.inFence)
+    ) {
+      if (hasStateKw) {
+        const openMatch = STATE_OPEN_RE.exec(line);
+        if (openMatch) {
+          const id = openMatch[1];
+          if (currentState !== null) {
+            w03Errors.push({
               code: "W03",
               severity: "error",
-              message: `Empty [workflow-state:${id}] block.`,
-              line: current.line,
+              message: `Nested [workflow-state:${id}] inside unclosed [workflow-state:${currentState.id}].`,
+              line: origLine,
             });
           } else {
-            seenStates.set(id, { body: text, line: current.line });
-            if (text.length > BREADCRUMB_HARD_CHAR_LIMIT) {
-              pushIssue({
-                code: "W08",
+            currentState = { id, line: origLine, bodyLines: [] };
+          }
+        } else {
+          const closeMatch = STATE_CLOSE_RE.exec(line);
+          if (closeMatch) {
+            const id = closeMatch[1];
+            if (currentState === null) {
+              w03Errors.push({
+                code: "W03",
                 severity: "error",
-                message: `[workflow-state:${id}] is ${text.length} chars (exceeds hard limit of ${BREADCRUMB_HARD_CHAR_LIMIT} chars).`,
-                line: current.line,
+                message: `Unexpected closing tag [/workflow-state:${id}] without matching opening tag.`,
+                line: origLine,
               });
-            } else if (text.length > BREADCRUMB_SOFT_CHAR_LIMIT) {
-              pushIssue({
-                code: "W08",
-                severity: "warning",
-                message: `[workflow-state:${id}] is ${text.length} chars (exceeds recommended soft limit of ${BREADCRUMB_SOFT_CHAR_LIMIT} chars).`,
-                line: current.line,
+            } else if (currentState.id !== id) {
+              w03Errors.push({
+                code: "W03",
+                severity: "error",
+                message: `Mismatched closing tag [/workflow-state:${id}] for [workflow-state:${currentState.id}] (opened at line ${currentState.line}).`,
+                line: origLine,
               });
+              currentState = null;
+            } else {
+              const text = currentState.bodyLines.join("\n").trim();
+              if (!text) {
+                w03Errors.push({
+                  code: "W03",
+                  severity: "error",
+                  message: `Empty [workflow-state:${id}] block.`,
+                  line: currentState.line,
+                });
+              } else {
+                seenStates.set(id, { body: text, line: currentState.line });
+                if (text.length > BREADCRUMB_HARD_CHAR_LIMIT) {
+                  w08Issues.push({
+                    code: "W08",
+                    severity: "error",
+                    message: `[workflow-state:${id}] is ${text.length} chars (exceeds hard limit of ${BREADCRUMB_HARD_CHAR_LIMIT} chars).`,
+                    line: currentState.line,
+                  });
+                } else if (text.length > BREADCRUMB_SOFT_CHAR_LIMIT) {
+                  w08Issues.push({
+                    code: "W08",
+                    severity: "warning",
+                    message: `[workflow-state:${id}] is ${text.length} chars (exceeds recommended soft limit of ${BREADCRUMB_SOFT_CHAR_LIMIT} chars).`,
+                    line: currentState.line,
+                  });
+                }
+              }
+              currentState = null;
             }
-          }
-          current = null;
-        }
-        continue;
-      }
-
-      if (STATE_MALFORMED_RE.test(line)) {
-        pushIssue({
-          code: "W03",
-          severity: "error",
-          message: `Malformed workflow-state marker: "${line.trim()}".`,
-          line: lineNo(i),
-        });
-        continue;
-      }
-
-      if (current !== null) {
-        current.bodyLines.push(line);
-      }
-    }
-
-    if (current !== null) {
-      pushIssue({
-        code: "W03",
-        severity: "error",
-        message: `Unclosed [workflow-state:${current.id}] block.`,
-        line: current.line,
-      });
-    }
-
-    const requiredStates = [
-      "no_task",
-      "task_error",
-      "planning",
-      "in_progress",
-      ...(capabilities.subagents
-        ? ["planning-inline", "in_progress-inline"]
-        : []),
-    ];
-    const missingStates = requiredStates.filter((id) => !seenStates.has(id));
-    if (missingStates.length > 0) {
-      pushIssue({
-        code: "W03",
-        severity: "error",
-        message: `Missing required [workflow-state:*] block(s): ${missingStates.join(", ")}.`,
-      });
-    }
-  }
-
-  // W04: `[trellis-continuation]` strict fail-closed contract
-  {
-    const fence = { inFence: false, fenceChar: "", fenceLen: 0 };
-    let inBlock = false;
-    let openLine = 0;
-    let currentLines: string[] = [];
-    const blocks: { line: number; body: string }[] = [];
-    let structuralError = false;
-
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i];
-      if (!inBlock && (updateFenceState(line, fence) || fence.inFence)) {
-        continue;
-      }
-
-      if (CONT_OPEN_RE.test(line)) {
-        if (inBlock) {
-          pushIssue({
-            code: "W04",
-            severity: "error",
-            message: "Nested [trellis-continuation] block.",
-            line: lineNo(i),
-          });
-          structuralError = true;
-        } else {
-          inBlock = true;
-          openLine = lineNo(i);
-          currentLines = [];
-        }
-        continue;
-      }
-
-      if (CONT_CLOSE_RE.test(line)) {
-        if (!inBlock) {
-          pushIssue({
-            code: "W04",
-            severity: "error",
-            message: "Unexpected closing [/trellis-continuation] tag.",
-            line: lineNo(i),
-          });
-          structuralError = true;
-        } else {
-          inBlock = false;
-          blocks.push({
-            line: openLine,
-            body: currentLines.join("\n").trim(),
-          });
-          currentLines = [];
-        }
-        continue;
-      }
-
-      if (CONT_MALFORMED_RE.test(line)) {
-        pushIssue({
-          code: "W04",
-          severity: "error",
-          message: `Malformed continuation marker: "${line.trim()}".`,
-          line: lineNo(i),
-        });
-        structuralError = true;
-        continue;
-      }
-
-      if (inBlock) {
-        currentLines.push(line);
-      }
-    }
-
-    if (inBlock) {
-      pushIssue({
-        code: "W04",
-        severity: "error",
-        message: "Unclosed [trellis-continuation] block.",
-        line: openLine,
-      });
-    } else if (blocks.length === 0 && !structuralError) {
-      pushIssue({
-        code: "W04",
-        severity: "error",
-        message: "Missing required [trellis-continuation] block.",
-      });
-    } else if (blocks.length > 1) {
-      pushIssue({
-        code: "W04",
-        severity: "error",
-        message: `Duplicate [trellis-continuation] blocks (${blocks.length} found; exactly 1 required).`,
-        line: blocks[1].line,
-      });
-    } else if (blocks.length === 1 && !blocks[0].body) {
-      pushIssue({
-        code: "W04",
-        severity: "error",
-        message: "Empty [trellis-continuation] block.",
-        line: blocks[0].line,
-      });
-    }
-  }
-
-  // W05: Bidirectional step reachability (Phase Index `### Phase` bullets <-> body `#### X.Y`)
-  const bodySteps = new Map<
-    string,
-    { line: number; bodyLines: string[]; hasPlatformMarkers: boolean }
-  >();
-  {
-    const indexSteps = new Map<string, number>();
-
-    if (phaseIndexStart !== null) {
-      const piEnd = phaseIndexEnd ?? lines.length;
-      const fence = { inFence: false, fenceChar: "", fenceLen: 0 };
-      let inStateBlock = false;
-      let inContBlock = false;
-      let inPhaseSubsection = false;
-
-      for (let i = phaseIndexStart + 1; i < piEnd; i++) {
-        const line = lines[i];
-        if (!inStateBlock && !inContBlock) {
-          if (updateFenceState(line, fence) || fence.inFence) continue;
-        }
-        if (STATE_OPEN_RE.test(line)) {
-          inStateBlock = true;
-          continue;
-        }
-        if (STATE_CLOSE_RE.test(line)) {
-          inStateBlock = false;
-          continue;
-        }
-        if (inStateBlock) continue;
-
-        if (CONT_OPEN_RE.test(line)) {
-          inContBlock = true;
-          continue;
-        }
-        if (CONT_CLOSE_RE.test(line)) {
-          inContBlock = false;
-          continue;
-        }
-        if (inContBlock) continue;
-
-        const trimmed = line.trim();
-        if (PHASE_SUBHEADING_RE.test(trimmed)) {
-          inPhaseSubsection = true;
-          continue;
-        }
-        if (trimmed.startsWith("### ")) {
-          inPhaseSubsection = false;
-          continue;
-        }
-
-        if (inPhaseSubsection) {
-          const badBullet = BAD_STEP_BULLET_RE.exec(line);
-          if (badBullet) {
-            pushIssue({
-              code: "W05",
+          } else if (STATE_MALFORMED_RE.test(line)) {
+            w03Errors.push({
+              code: "W03",
               severity: "error",
-              message: `Invalid step id "${badBullet[1]}" in Phase Index; expected numeric X.Y or single-letter suffix X.Ya.`,
-              line: lineNo(i),
+              message: `Malformed workflow-state marker: "${line.trim()}".`,
+              line: origLine,
             });
-            continue;
+          } else if (currentState !== null) {
+            currentState.bodyLines.push(line);
           }
-          const bulletMatch = STEP_BULLET_RE.exec(line);
-          if (bulletMatch) {
-            const id = bulletMatch[1];
-            if (!indexSteps.has(id)) {
-              indexSteps.set(id, lineNo(i));
+        }
+      } else if (currentState !== null) {
+        currentState.bodyLines.push(line);
+      }
+    }
+
+    // W04: `[trellis-continuation]` strict fail-closed contract
+    if (
+      contInBlock ||
+      !((isFenceCand && updateFenceState(line, contFence)) || contFence.inFence)
+    ) {
+      if (hasContKw) {
+        if (CONT_OPEN_RE.test(line)) {
+          if (contInBlock) {
+            w04Errors.push({
+              code: "W04",
+              severity: "error",
+              message: "Nested [trellis-continuation] block.",
+              line: origLine,
+            });
+            contStructuralError = true;
+          } else {
+            contInBlock = true;
+            contOpenLine = origLine;
+            contCurrentLines = [];
+          }
+        } else if (CONT_CLOSE_RE.test(line)) {
+          if (!contInBlock) {
+            w04Errors.push({
+              code: "W04",
+              severity: "error",
+              message: "Unexpected closing [/trellis-continuation] tag.",
+              line: origLine,
+            });
+            contStructuralError = true;
+          } else {
+            contInBlock = false;
+            contBlocks.push({
+              line: contOpenLine,
+              body: contCurrentLines.join("\n").trim(),
+            });
+            contCurrentLines = [];
+          }
+        } else if (CONT_MALFORMED_RE.test(line)) {
+          w04Errors.push({
+            code: "W04",
+            severity: "error",
+            message: `Malformed continuation marker: "${line.trim()}".`,
+            line: origLine,
+          });
+          contStructuralError = true;
+        } else if (contInBlock) {
+          contCurrentLines.push(line);
+        }
+      } else if (contInBlock) {
+        contCurrentLines.push(line);
+      }
+    }
+
+    // W05a: Phase Index `### Phase` bullets
+    if (phaseIndexState === 1 && !enteredPhaseIndexNow) {
+      if (line.startsWith("#### ")) {
+        sawH4InPhaseIndex = true;
+      }
+      let piSkip = false;
+      if (!piInStateBlock && !piInContBlock) {
+        if ((isFenceCand && updateFenceState(line, piFence)) || piFence.inFence) {
+          piSkip = true;
+        }
+      }
+      if (!piSkip) {
+        if (hasStateKw && STATE_OPEN_RE.test(line)) {
+          piInStateBlock = true;
+        } else if (hasStateKw && STATE_CLOSE_RE.test(line)) {
+          piInStateBlock = false;
+        } else if (!piInStateBlock) {
+          if (hasContKw && CONT_OPEN_RE.test(line)) {
+            piInContBlock = true;
+          } else if (hasContKw && CONT_CLOSE_RE.test(line)) {
+            piInContBlock = false;
+          } else if (!piInContBlock) {
+            if (firstNonSpace === "#") {
+              const trimmed = trimStart.trimEnd();
+              if (PHASE_SUBHEADING_RE.test(trimmed)) {
+                piInPhaseSubsection = true;
+              } else if (trimmed.startsWith("### ")) {
+                piInPhaseSubsection = false;
+              }
+            } else if (piInPhaseSubsection && firstNonSpace === "-") {
+              const badBullet = BAD_STEP_BULLET_RE.exec(line);
+              if (badBullet) {
+                w05PiErrors.push({
+                  code: "W05",
+                  severity: "error",
+                  message: `Invalid step id "${badBullet[1]}" in Phase Index; expected numeric X.Y or single-letter suffix X.Ya.`,
+                  line: origLine,
+                });
+              } else {
+                const bulletMatch = STEP_BULLET_RE.exec(line);
+                if (bulletMatch) {
+                  const id = bulletMatch[1];
+                  if (!indexSteps.has(id)) {
+                    indexSteps.set(id, origLine);
+                  }
+                }
+              }
             }
           }
         }
       }
     }
 
-    // Collect body `#### X.Y` step headings
-    const bodyScanStart = phaseIndexEnd ?? 0;
-    const fence = { inFence: false, fenceChar: "", fenceLen: 0 };
-    let activeStep: { id: string; line: number; bodyLines: string[] } | null =
-      null;
-
-    const finalizeStep = (): void => {
-      if (!activeStep) return;
-      const trimmedLines = [...activeStep.bodyLines];
-      // Strip trailing blank lines and section-ending horizontal rules (`---`)
-      while (trimmedLines.length > 0) {
-        const last = trimmedLines[trimmedLines.length - 1].trim();
-        if (last === "" || last === "---") {
-          trimmedLines.pop();
-        } else {
-          break;
-        }
-      }
-      const stepBody = trimmedLines.join("\n").trim();
-      if (!stepBody) {
-        pushIssue({
-          code: "W05",
-          severity: "error",
-          message: `Step "#### ${activeStep.id}" has an empty body.`,
-          line: activeStep.line,
-        });
-      }
-      const hasPlatformMarkers = hasPlatformMarkersOutsideFences(trimmedLines);
-      bodySteps.set(activeStep.id, {
-        line: activeStep.line,
-        bodyLines: trimmedLines,
-        hasPlatformMarkers,
-      });
-      activeStep = null;
-    };
-
-    for (let i = bodyScanStart; i < lines.length; i++) {
-      const line = lines[i];
-      if (updateFenceState(line, fence) || fence.inFence) {
+    // W05b: Body `#### X.Y` step headings
+    if (
+      phaseIndexState !== 1 &&
+      !(exitedPhaseIndexNow && !line.startsWith("## "))
+    ) {
+      if (
+        (isFenceCand && updateFenceState(line, bodyFence)) ||
+        bodyFence.inFence
+      ) {
         if (activeStep) activeStep.bodyLines.push(line);
-        continue;
-      }
-
-      if (line.startsWith("## ") || line.startsWith("### ")) {
+      } else if (line.startsWith("## ") || line.startsWith("### ")) {
         finalizeStep();
-        continue;
-      }
-
-      if (line.startsWith("#### ")) {
+      } else if (line.startsWith("#### ")) {
         finalizeStep();
         const stepMatch = STEP_HEADING_RE.exec(line);
         if (stepMatch) {
           const id = stepMatch[1];
           if (bodySteps.has(id)) {
-            pushIssue({
+            w05BodyErrors.push({
               code: "W05",
               severity: "error",
               message: `Duplicate step heading "#### ${id}".`,
-              line: lineNo(i),
+              line: origLine,
             });
           } else {
-            activeStep = { id, line: lineNo(i), bodyLines: [] };
+            activeStep = {
+              id,
+              line: origLine,
+              bodyLines: [],
+              hasPlatformMarkers: false,
+              hasUnbalancedMarkers: false,
+              openMarkerSet: null,
+            };
           }
         } else if (BAD_STEP_HEADING_RE.test(line)) {
-          pushIssue({
+          w05BodyErrors.push({
             code: "W05",
             severity: "error",
             message: `Invalid step heading "${line.trim()}"; expected "#### X.Y" or "#### X.Ya".`,
-            line: lineNo(i),
+            line: origLine,
           });
         }
-        continue;
-      }
-
-      if (activeStep) {
+      } else if (activeStep) {
         activeStep.bodyLines.push(line);
-      }
-    }
-    finalizeStep();
-
-    if (indexSteps.size === 0) {
-      pushIssue({
-        code: "W05",
-        severity: "error",
-        message:
-          'No step list items (`- X.Y ...`) found under "### Phase ..." sections in "## Phase Index".',
-        line: phaseIndexStart !== null ? lineNo(phaseIndexStart) : undefined,
-      });
-    }
-    if (bodySteps.size === 0) {
-      pushIssue({
-        code: "W05",
-        severity: "error",
-        message: 'No "#### X.Y" step sections found in workflow body.',
-      });
-    }
-    if (phaseIndexStart !== null && phaseIndexEnd !== null) {
-      for (const [id, line] of indexSteps) {
-        if (!bodySteps.has(id)) {
-          pushIssue({
-            code: "W05",
-            severity: "error",
-            message: `Step "${id}" listed in Phase Index has no matching "#### ${id}" heading in the workflow body.`,
-            line,
-          });
+        if (startsBracket) {
+          if (!parsedMarkerReady) {
+            parsedMarker = parsePlatformMarker(line);
+            parsedMarkerReady = true;
+          }
+          if (parsedMarker !== null) {
+            recordStepPlatformMarker(activeStep, parsedMarker);
+          }
         }
       }
-      for (const [id, info] of bodySteps) {
-        if (!indexSteps.has(id)) {
-          pushIssue({
-            code: "W05",
-            severity: "error",
-            message: `Step "#### ${id}" is not listed under any "### Phase" section in "## Phase Index".`,
-            line: info.line,
-          });
+    }
+
+    // W06: Platform marker balance
+    if (
+      !((isFenceCand && updateFenceState(line, w06Fence)) || w06Fence.inFence)
+    ) {
+      if (startsBracket) {
+        if (!parsedMarkerReady) {
+          parsedMarker = parsePlatformMarker(line);
+          parsedMarkerReady = true;
+        }
+        if (parsedMarker !== null) {
+          if (!parsedMarker.isClosing) {
+            if (openMarker !== null) {
+              w06Errors.push({
+                code: "W06",
+                severity: "error",
+                message: `Nested platform marker "${line.trim()}" inside unclosed "${openMarker.raw}" (opened at line ${openMarker.line}).`,
+                line: origLine,
+              });
+            } else {
+              openMarker = {
+                names: parsedMarker.names,
+                line: origLine,
+                raw: line.trim(),
+              };
+            }
+          } else if (openMarker === null) {
+            w06Errors.push({
+              code: "W06",
+              severity: "error",
+              message: `Orphan closing platform marker "${line.trim()}" without matching opening marker.`,
+              line: origLine,
+            });
+          } else {
+            const openSet = new Set(openMarker.names.map(normalizePlatformName));
+            const closeSet = new Set(
+              parsedMarker.names.map(normalizePlatformName),
+            );
+            if (!markerSetsEqual(openSet, closeSet)) {
+              w06Errors.push({
+                code: "W06",
+                severity: "error",
+                message: `Mismatched closing platform marker "${line.trim()}" for "${openMarker.raw}" (opened at line ${openMarker.line}).`,
+                line: origLine,
+              });
+            }
+            openMarker = null;
+          }
         }
       }
     }
   }
 
-  // W06: Platform marker balance + installed platform coverage
-  {
-    const fence = { inFence: false, fenceChar: "", fenceLen: 0 };
-    let openMarker: { names: string[]; line: number; raw: string } | null =
-      null;
+  // Finalize W02
+  if (phaseIndexStart === null) {
+    pushIssue({
+      code: "W02",
+      severity: "error",
+      message: 'Missing "## Phase Index" section.',
+    });
+  } else if (phaseIndexEnd === null) {
+    pushIssue({
+      code: "W02",
+      severity: "error",
+      message:
+        'Missing a subsequent "## " heading after "## Phase Index" to bound SessionStart extraction.',
+      line: lineNo(phaseIndexStart),
+    });
+  }
 
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i];
-      if (updateFenceState(line, fence) || fence.inFence) continue;
-      const marker = parsePlatformMarker(line);
-      if (marker === null) continue;
+  // Finalize W03 & W08
+  for (const issue of w03Errors) pushIssue(issue);
+  for (const issue of w08Issues) pushIssue(issue);
+  if (currentState !== null) {
+    pushIssue({
+      code: "W03",
+      severity: "error",
+      message: `Unclosed [workflow-state:${currentState.id}] block.`,
+      line: currentState.line,
+    });
+  }
 
-      if (!marker.isClosing) {
-        if (openMarker !== null) {
-          pushIssue({
-            code: "W06",
-            severity: "error",
-            message: `Nested platform marker "${line.trim()}" inside unclosed "${openMarker.raw}" (opened at line ${openMarker.line}).`,
-            line: lineNo(i),
-          });
-        } else {
-          openMarker = {
-            names: marker.names,
-            line: lineNo(i),
-            raw: line.trim(),
-          };
-        }
-      } else {
-        if (openMarker === null) {
-          pushIssue({
-            code: "W06",
-            severity: "error",
-            message: `Orphan closing platform marker "${line.trim()}" without matching opening marker.`,
-            line: lineNo(i),
-          });
-        } else {
-          const openSet = new Set(openMarker.names.map(normalizePlatformName));
-          const closeSet = new Set(marker.names.map(normalizePlatformName));
-          const sameSize = openSet.size === closeSet.size;
-          const allMatch =
-            sameSize && [...openSet].every((name) => closeSet.has(name));
-          if (!allMatch) {
+  const requiredStates = [
+    "no_task",
+    "task_error",
+    "planning",
+    "in_progress",
+    ...(capabilities.subagents
+      ? ["planning-inline", "in_progress-inline"]
+      : []),
+  ];
+  const missingStates = requiredStates.filter((id) => !seenStates.has(id));
+  if (missingStates.length > 0) {
+    pushIssue({
+      code: "W03",
+      severity: "error",
+      message: `Missing required [workflow-state:*] block(s): ${missingStates.join(", ")}.`,
+    });
+  }
+
+  // Finalize W04
+  for (const issue of w04Errors) pushIssue(issue);
+  if (contInBlock) {
+    pushIssue({
+      code: "W04",
+      severity: "error",
+      message: "Unclosed [trellis-continuation] block.",
+      line: contOpenLine,
+    });
+  } else if (contBlocks.length === 0 && !contStructuralError) {
+    pushIssue({
+      code: "W04",
+      severity: "error",
+      message: "Missing required [trellis-continuation] block.",
+    });
+  } else if (contBlocks.length > 1) {
+    pushIssue({
+      code: "W04",
+      severity: "error",
+      message: `Duplicate [trellis-continuation] blocks (${contBlocks.length} found; exactly 1 required).`,
+      line: contBlocks[1].line,
+    });
+  } else if (contBlocks.length === 1 && !contBlocks[0].body) {
+    pushIssue({
+      code: "W04",
+      severity: "error",
+      message: "Empty [trellis-continuation] block.",
+      line: contBlocks[0].line,
+    });
+  }
+
+  // Finalize W05
+  if (
+    phaseIndexStart !== null &&
+    phaseIndexEnd === null &&
+    sawH4InPhaseIndex
+  ) {
+    w05BodyErrors = [];
+    bodySteps = scanBodyStepsRange(maskedLinesBuf, 0, lineNo, w05BodyErrors);
+  } else {
+    finalizeStep();
+  }
+  for (const issue of w05PiErrors) pushIssue(issue);
+  for (const issue of w05BodyErrors) pushIssue(issue);
+
+  if (indexSteps.size === 0) {
+    pushIssue({
+      code: "W05",
+      severity: "error",
+      message:
+        'No step list items (`- X.Y ...`) found under "### Phase ..." sections in "## Phase Index".',
+      line: phaseIndexStart !== null ? lineNo(phaseIndexStart) : undefined,
+    });
+  }
+  if (bodySteps.size === 0) {
+    pushIssue({
+      code: "W05",
+      severity: "error",
+      message: 'No "#### X.Y" step sections found in workflow body.',
+    });
+  }
+  if (phaseIndexStart !== null && phaseIndexEnd !== null) {
+    for (const [id, line] of indexSteps) {
+      if (!bodySteps.has(id)) {
+        pushIssue({
+          code: "W05",
+          severity: "error",
+          message: `Step "${id}" listed in Phase Index has no matching "#### ${id}" heading in the workflow body.`,
+          line,
+        });
+      }
+    }
+    for (const [id, info] of bodySteps) {
+      if (!indexSteps.has(id)) {
+        pushIssue({
+          code: "W05",
+          severity: "error",
+          message: `Step "#### ${id}" is not listed under any "### Phase" section in "## Phase Index".`,
+          line: info.line,
+        });
+      }
+    }
+  }
+
+  // Finalize W06
+  for (const issue of w06Errors) pushIssue(issue);
+  if (openMarker !== null) {
+    pushIssue({
+      code: "W06",
+      severity: "error",
+      message: `Unclosed platform marker "${openMarker.raw}".`,
+      line: openMarker.line,
+    });
+  }
+
+  if (capabilities.subagents) {
+    const installed =
+      options.installedPlatforms ??
+      (options.repoRoot ? detectInstalledPlatforms(options.repoRoot) : []);
+    if (installed.length > 0) {
+      const hasCodex = installed.some(
+        (p) => p.trim().toLowerCase() === "codex",
+      );
+      const codexMode = hasCodex
+        ? readCodexDispatchMode(options.repoRoot)
+        : "auto";
+      for (const [stepId, info] of bodySteps) {
+        if (!info.hasPlatformMarkers || info.hasUnbalancedMarkers) continue;
+        const stepText = info.bodyLines.join("\n");
+        for (const platform of installed) {
+          const effective = resolveEffectivePlatform(platform, codexMode);
+          const filtered = filterPlatform(stepText, effective);
+          if (!filtered) {
             pushIssue({
               code: "W06",
               severity: "error",
-              message: `Mismatched closing platform marker "${line.trim()}" for "${openMarker.raw}" (opened at line ${openMarker.line}).`,
-              line: lineNo(i),
+              message: `Step "#### ${stepId}" filters to empty content for installed platform "${platform}" (effective marker "${effective}").`,
+              line: info.line,
             });
-          }
-          openMarker = null;
-        }
-      }
-    }
-
-    if (openMarker !== null) {
-      pushIssue({
-        code: "W06",
-        severity: "error",
-        message: `Unclosed platform marker "${openMarker.raw}".`,
-        line: openMarker.line,
-      });
-    }
-
-    // Coverage check: when subagents is true, every step with balanced platform
-    // blocks must yield non-empty instructions for every installed platform.
-    // Steps that already have a marker balance error are skipped to avoid noisy
-    // cascading coverage failures.
-    if (capabilities.subagents) {
-      const installed =
-        options.installedPlatforms ??
-        (options.repoRoot ? detectInstalledPlatforms(options.repoRoot) : []);
-      if (installed.length > 0) {
-        const codexMode = readCodexDispatchMode(options.repoRoot);
-        for (const [stepId, info] of bodySteps) {
-          if (!info.hasPlatformMarkers) continue;
-          if (hasUnbalancedPlatformMarkers(info.bodyLines)) continue;
-          const stepText = info.bodyLines.join("\n");
-          for (const platform of installed) {
-            const effective = resolveEffectivePlatform(platform, codexMode);
-            const filtered = filterPlatform(stepText, effective);
-            if (!filtered) {
-              pushIssue({
-                code: "W06",
-                severity: "error",
-                message: `Step "#### ${stepId}" filters to empty content for installed platform "${platform}" (effective marker "${effective}").`,
-                line: info.line,
-              });
-            }
           }
         }
       }

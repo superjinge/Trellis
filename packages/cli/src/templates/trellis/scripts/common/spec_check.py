@@ -31,7 +31,7 @@ import time
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Literal, overload
 from urllib.parse import unquote
 
@@ -150,7 +150,8 @@ _CODE_REF_EXTENSIONS = frozenset(
     }
 )
 
-_CODE_REF_INVALID_CHARS = frozenset("<>\"'{}*?[]()|;,=\\$")
+_COMMIT_SENTINEL_PREFIX = "__TRELLIS_COMMIT__\x00"
+_CODE_REF_SKIP_CHARS_RE = re.compile(r"[\s<>\"'{}*?\[\]()|;,=\\$]")
 _EXAMPLE_PATH_PREFIXES = (
     "path/to/",
     "example/",
@@ -416,9 +417,17 @@ def _split_inline_yaml_list(inner: str) -> list[str]:
     return parts
 
 
-def extract_frontmatter_paths(markdown: str) -> tuple[str, ...]:
-    """Extract `paths:` glob list from leading YAML frontmatter."""
-    lines = markdown.splitlines()
+def _count_lines_fast(text: str) -> int:
+    if not text:
+        return 0
+    if "\r" not in text:
+        count = text.count("\n")
+        return count if text[-1] == "\n" else count + 1
+    return len(text.splitlines())
+
+
+def _extract_frontmatter_paths_from_lines(lines: list[str]) -> tuple[str, ...]:
+    """Extract `paths:` glob list from pre-split leading YAML frontmatter lines."""
     if not lines or lines[0].strip() != "---":
         return ()
 
@@ -438,14 +447,14 @@ def extract_frontmatter_paths(markdown: str) -> tuple[str, ...]:
 
     for raw in fm_lines:
         stripped = raw.strip()
-        if not stripped or stripped.startswith("#"):
+        if not stripped or stripped[0] == "#":
             continue
         indent = len(raw) - len(raw.lstrip(" \t"))
 
         if in_paths:
-            if indent <= paths_indent and not stripped.startswith("-"):
+            if indent <= paths_indent and stripped[0] != "-":
                 in_paths = False
-            elif stripped.startswith("-"):
+            elif stripped[0] == "-":
                 item = _strip_quotes(_strip_inline_comment(stripped[1:].strip()))
                 if item:
                     paths.append(item)
@@ -456,7 +465,7 @@ def extract_frontmatter_paths(markdown: str) -> tuple[str, ...]:
             if not rest:
                 in_paths = True
                 paths_indent = indent
-            elif rest.startswith("[") and rest.endswith("]"):
+            elif rest[0] == "[" and rest[-1] == "]":
                 inner = rest[1:-1].strip()
                 if inner:
                     for part in _split_inline_yaml_list(inner):
@@ -471,49 +480,83 @@ def extract_frontmatter_paths(markdown: str) -> tuple[str, ...]:
     return tuple(paths)
 
 
-def _iter_body_lines(markdown: str) -> Iterator[tuple[int, str]]:
-    """Yield `(1_based_line_no, line)` outside leading frontmatter and fenced code blocks."""
-    lines = markdown.splitlines()
+def extract_frontmatter_paths(markdown: str) -> tuple[str, ...]:
+    """Extract `paths:` glob list from leading YAML frontmatter."""
+    if not markdown.startswith("---"):
+        return ()
+    return _extract_frontmatter_paths_from_lines(markdown.splitlines())
+
+
+def _extract_body_lines_from_lines(lines: list[str]) -> list[tuple[int, str]]:
+    """Return `(1_based_line_no, line)` outside leading frontmatter and code fences."""
+    total_lines = len(lines)
     idx = 0
     if lines and lines[0].strip() == "---":
         end_idx = 1
-        while end_idx < len(lines) and lines[end_idx].strip() not in ("---", "..."):
+        while end_idx < total_lines and lines[end_idx].strip() not in ("---", "..."):
             end_idx += 1
-        if end_idx < len(lines):
+        if end_idx < total_lines:
             idx = end_idx + 1
 
     in_fence = False
     fence_char = ""
     fence_len = 0
+    body_lines: list[tuple[int, str]] = []
 
-    for line_no in range(idx + 1, len(lines) + 1):
+    for line_no in range(idx + 1, total_lines + 1):
         line = lines[line_no - 1]
-        stripped = line.lstrip()
-        if not in_fence:
-            fence_match = _FENCE_OPEN_RE.match(stripped)
-            if fence_match:
-                in_fence = True
-                fence_char = fence_match.group(1)[0]
-                fence_len = len(fence_match.group(1))
+        first_raw = line[:1]
+        if first_raw in ("`", "~", " ", "\t"):
+            stripped = line.lstrip()
+            first = stripped[:1]
+            if not in_fence:
+                if first in ("`", "~"):
+                    fence_match = _FENCE_OPEN_RE.match(stripped)
+                    if fence_match:
+                        in_fence = True
+                        fence_char = fence_match.group(1)[0]
+                        fence_len = len(fence_match.group(1))
+                        continue
+            else:
+                if (
+                    first == fence_char
+                    and stripped.startswith(fence_char * fence_len)
+                    and stripped.strip(fence_char).strip() == ""
+                ):
+                    in_fence = False
                 continue
-        else:
-            if (
-                stripped.startswith(fence_char * fence_len)
-                and stripped.strip(fence_char).strip() == ""
-            ):
-                in_fence = False
+        elif in_fence:
             continue
-        yield line_no, line
+        body_lines.append((line_no, line))
+    return body_lines
 
 
-def _extract_relative_md_links(markdown: str) -> list[str]:
-    """Extract relative `.md` targets outside frontmatter and code blocks."""
+def _extract_body_lines(markdown: str) -> tuple[list[tuple[int, str]], int]:
+    """Return `(body_lines, total_line_count)` outside leading frontmatter and code fences."""
+    lines = markdown.splitlines()
+    return _extract_body_lines_from_lines(lines), len(lines)
+
+
+def _iter_body_lines(markdown: str) -> Iterator[tuple[int, str]]:
+    """Yield `(1_based_line_no, line)` outside leading frontmatter and fenced code blocks."""
+    body_lines, _ = _extract_body_lines(markdown)
+    yield from body_lines
+
+
+def _extract_relative_md_links_from_body(
+    body_lines: list[tuple[int, str]],
+) -> list[str]:
+    """Extract relative `.md` targets from pre-filtered body lines."""
     targets: list[str] = []
-    for _, line in _iter_body_lines(markdown):
-        cleaned = _INLINE_CODE_RE.sub("", line)
+    for _, line in body_lines:
+        if "](" not in line:
+            continue
+        cleaned = _INLINE_CODE_RE.sub("", line) if "`" in line else line
+        if "](" not in cleaned:
+            continue
         for match in _MD_LINK_RE.finditer(cleaned):
             raw_target = match.group(1).strip()
-            if not raw_target or raw_target.startswith("#") or raw_target.startswith("/"):
+            if not raw_target or raw_target[0] in ("#", "/"):
                 continue
             lower = raw_target.lower()
             if lower.startswith(("http://", "https://", "mailto:", "file://")):
@@ -527,6 +570,58 @@ def _extract_relative_md_links(markdown: str) -> list[str]:
     return targets
 
 
+def _extract_relative_md_links(markdown: str) -> list[str]:
+    """Extract relative `.md` targets outside frontmatter and code blocks."""
+    body_lines, _ = _extract_body_lines(markdown)
+    return _extract_relative_md_links_from_body(body_lines)
+
+
+def _extract_code_path_refs_from_body(
+    body_lines: list[tuple[int, str]],
+    top_dirs: frozenset[str],
+) -> list[str]:
+    """Extract plausible repo-relative code/config file paths from pre-filtered body lines."""
+    if not top_dirs:
+        return []
+
+    refs: list[str] = []
+    for _, line in body_lines:
+        if "`" not in line or "/" not in line:
+            continue
+        for match in _INLINE_CODE_SPAN_RE.finditer(line):
+            raw = match.group(1).strip()
+            if not raw or "/" not in raw or _CODE_REF_SKIP_CHARS_RE.search(raw):
+                continue
+            candidate = _LINE_ANCHOR_SUFFIX_RE.sub("", raw)
+            while candidate.startswith("./"):
+                candidate = candidate[2:]
+            if not candidate or "/" not in candidate:
+                continue
+            first_ch = candidate[0]
+            if first_ch in ("/", "~", "-", "@", ":", "."):
+                # Allow hidden top-level repo dirs like `.github/` or `.trellis/`,
+                # but reject `../` and single `.`
+                if first_ch != "." or candidate.startswith("../"):
+                    continue
+            if "://" in candidate or "..." in candidate:
+                continue
+            parts = candidate.split("/")
+            if "" in parts or "." in parts or ".." in parts:
+                continue
+            if parts[0] not in top_dirs:
+                continue
+            lower = candidate.lower()
+            if lower.startswith(_EXAMPLE_PATH_PREFIXES):
+                continue
+            base = parts[-1]
+            dot_idx = base.rfind(".")
+            suffix = base[dot_idx:].lower() if 0 < dot_idx < len(base) - 1 else ""
+            if suffix not in _CODE_REF_EXTENSIONS:
+                continue
+            refs.append(candidate)
+    return refs
+
+
 def _extract_code_path_refs(
     markdown: str,
     top_dirs: frozenset[str],
@@ -534,71 +629,162 @@ def _extract_code_path_refs(
     """Extract plausible repo-relative code/config file paths from inline backticks."""
     if not top_dirs:
         return []
-
-    refs: list[str] = []
-    for _, line in _iter_body_lines(markdown):
-        for match in _INLINE_CODE_SPAN_RE.finditer(line):
-            raw = match.group(1).strip()
-            if not raw or any(ch.isspace() for ch in raw):
-                continue
-            candidate = _LINE_ANCHOR_SUFFIX_RE.sub("", raw)
-            while candidate.startswith("./"):
-                candidate = candidate[2:]
-            if not candidate or "/" not in candidate:
-                continue
-            if candidate[0] in ("/", "~", "-", "@", ":", "."):
-                # Allow hidden top-level repo dirs like `.github/` or `.trellis/`,
-                # but reject `../` and single `.`
-                if candidate[0] != "." or candidate.startswith("../"):
-                    continue
-            if "://" in candidate or "..." in candidate:
-                continue
-            if any(ch in _CODE_REF_INVALID_CHARS for ch in candidate):
-                continue
-            parts = candidate.split("/")
-            if any(p in ("", ".", "..") for p in parts):
-                continue
-            lower = candidate.lower()
-            if lower.startswith(_EXAMPLE_PATH_PREFIXES):
-                continue
-            if parts[0] not in top_dirs:
-                continue
-            suffix = PurePosixPath(candidate).suffix.lower()
-            if suffix not in _CODE_REF_EXTENSIONS:
-                continue
-            refs.append(candidate)
-    return refs
+    body_lines, _ = _extract_body_lines(markdown)
+    return _extract_code_path_refs_from_body(body_lines, top_dirs)
 
 
-def _extract_placeholders(markdown: str) -> list[tuple[int, str]]:
-    """Extract `(line_no, matched_text)` for residual template placeholders outside code."""
+def _extract_placeholders_from_body(
+    body_lines: list[tuple[int, str]],
+) -> list[tuple[int, str]]:
+    """Extract `(line_no, matched_text)` for residual template placeholders from body lines."""
     hits: list[tuple[int, str]] = []
-    for line_no, line in _iter_body_lines(markdown):
-        cleaned = _INLINE_CODE_RE.sub("", line)
+    for line_no, line in body_lines:
+        low = line.lower()
+        if "fill" not in low and "placeholder" not in low:
+            continue
+        cleaned = _INLINE_CODE_RE.sub("", line) if "`" in line else line
         match = _PLACEHOLDER_RE.search(cleaned)
         if match:
             hits.append((line_no, match.group(0)))
     return hits
 
 
+def _extract_placeholders(markdown: str) -> list[tuple[int, str]]:
+    """Extract `(line_no, matched_text)` for residual template placeholders outside code."""
+    body_lines, _ = _extract_body_lines(markdown)
+    return _extract_placeholders_from_body(body_lines)
+
+
+class _PathContainmentCache:
+    """Per-call lexical containment & symlink-aware resolution cache.
+
+    Avoids redundant `realpath`/`readlink` syscalls on regular paths while still
+    resolving symlinks and rejecting any path that escapes `root_resolved_str`.
+    """
+
+    __slots__ = (
+        "root_resolved_str",
+        "root_prefix",
+        "root_prefix_len",
+        "dir_realpath_cache",
+        "islink_cache",
+        "exists_cache",
+    )
+
+    def __init__(self, root_resolved_str: str) -> None:
+        self.root_resolved_str = root_resolved_str
+        if root_resolved_str.endswith(os.sep):
+            self.root_prefix = root_resolved_str
+        else:
+            self.root_prefix = root_resolved_str + os.sep
+        self.root_prefix_len = len(self.root_prefix)
+        self.dir_realpath_cache: dict[str, str] = {root_resolved_str: root_resolved_str}
+        self.islink_cache: dict[str, bool] = {}
+        self.exists_cache: dict[str, bool] = {}
+
+    def is_within_root(self, candidate: str) -> bool:
+        return candidate == self.root_resolved_str or candidate.startswith(
+            self.root_prefix
+        )
+
+    def realpath_dir(self, dir_path: str) -> str:
+        cached = self.dir_realpath_cache.get(dir_path)
+        if cached is not None:
+            return cached
+        resolved = os.path.realpath(dir_path)
+        self.dir_realpath_cache[dir_path] = resolved
+        return resolved
+
+    def is_symlink(self, path_str: str) -> bool:
+        cached = self.islink_cache.get(path_str)
+        if cached is not None:
+            return cached
+        try:
+            flag = os.path.islink(path_str)
+        except OSError:
+            flag = False
+        self.islink_cache[path_str] = flag
+        return flag
+
+    def exists(self, path_str: str) -> bool:
+        cached = self.exists_cache.get(path_str)
+        if cached is not None:
+            return cached
+        flag = os.path.exists(path_str)
+        self.exists_cache[path_str] = flag
+        return flag
+
+    def resolve_relative(self, source_dir_str: str, target: str) -> str | None:
+        decoded = (
+            unquote(target).replace("\\", "/")
+            if ("%" in target or "\\" in target)
+            else target
+        )
+        if not decoded or decoded[0] == "/":
+            return None
+
+        if decoded.startswith(f"{DIR_WORKFLOW}/"):
+            raw_base = self.root_resolved_str
+        else:
+            raw_base = source_dir_str
+
+        real_base = self.realpath_dir(raw_base)
+        if not self.is_within_root(real_base):
+            return None
+
+        # Fast path for plain sibling filenames (no `/`, `.`, or `..`).
+        if "/" not in decoded and decoded not in (".", ".."):
+            candidate = (
+                real_base + decoded
+                if real_base.endswith(os.sep)
+                else real_base + os.sep + decoded
+            )
+            if self.is_symlink(candidate):
+                resolved = os.path.realpath(candidate)
+                return resolved if self.is_within_root(resolved) else None
+            return candidate if self.is_within_root(candidate) else None
+
+        # Walk segments from canonical `real_base`. Because `real_base` contains
+        # zero symlinks, `dirname(cur)` is POSIX-exact until a symlink segment is
+        # encountered, at which point we fall back to `os.path.realpath`.
+        cur = real_base
+        sep = os.sep
+        for seg in decoded.split("/"):
+            if not seg or seg == ".":
+                continue
+            if seg == "..":
+                cur = os.path.dirname(cur)
+                continue
+            nxt = cur + seg if cur.endswith(sep) else cur + sep + seg
+            if self.is_symlink(nxt):
+                resolved = os.path.realpath(os.path.join(raw_base, decoded))
+                return resolved if self.is_within_root(resolved) else None
+            cur = nxt
+
+        return cur if self.is_within_root(cur) else None
+
+    def rel_posix(self, resolved_abs: str) -> str:
+        if resolved_abs == self.root_resolved_str:
+            return ""
+        rel = resolved_abs[self.root_prefix_len :]
+        return rel.replace("\\", "/") if os.sep == "\\" else rel
+
+
 def _resolve_link_within_root(
     root_resolved: Path,
     source_dir: Path,
     target: str,
+    *,
+    _cache: _PathContainmentCache | None = None,
 ) -> Path | None:
     """Resolve a relative Markdown target inside `root_resolved`; return None if it escapes."""
-    decoded = unquote(target).replace("\\", "/")
-    if not decoded or decoded.startswith("/"):
-        return None
-    if decoded.startswith(f"{DIR_WORKFLOW}/"):
-        candidate = (root_resolved / decoded).resolve()
-    else:
-        candidate = (source_dir / decoded).resolve()
-    try:
-        candidate.relative_to(root_resolved)
-    except ValueError:
-        return None
-    return candidate
+    cache = (
+        _cache
+        if _cache is not None
+        else _PathContainmentCache(os.path.realpath(str(root_resolved)))
+    )
+    resolved = cache.resolve_relative(str(source_dir), target)
+    return Path(resolved) if resolved is not None else None
 
 
 def _normalize_rel_path(raw: str) -> str:
@@ -755,33 +941,85 @@ def _format_utc_date(timestamp: int) -> str:
     return datetime.fromtimestamp(timestamp, tz=timezone.utc).strftime("%Y-%m-%d")
 
 
-def _resolve_spec_baseline_timestamp(
-    repo_root: Path,
-    spec_path: str,
-    tracked_specs: frozenset[str],
-) -> tuple[int, TimestampSource] | None:
-    """Return `(unix_ts, "git" | "mtime")` for a spec file."""
-    if spec_path in tracked_specs:
-        rc, out, _ = run_git(
-            ["-c", "core.quotepath=false", "log", "-1", "--format=%ct", "--", spec_path],
-            cwd=repo_root,
-            timeout=3.0,
-        )
-        if rc == 0 and out.strip():
-            try:
-                ts = int(out.strip().splitlines()[0])
-                if ts > 0:
-                    return ts, "git"
-            except ValueError:
-                pass
-
+def _read_spec_mtime(repo_root: Path, spec_path: str) -> int | None:
     try:
-        mtime = int((repo_root / spec_path).stat().st_mtime)
+        mtime = int(os.stat(os.path.join(str(repo_root), spec_path)).st_mtime)
     except OSError:
         return None
-    if mtime <= 0:
-        return None
-    return mtime, "mtime"
+    return mtime if mtime > 0 else None
+
+
+def _build_drift_pathspecs(
+    code_paths: list[str],
+    *,
+    include_spec_dir: str | None = None,
+) -> list[str]:
+    """Build bounded git pathspecs covering `code_paths` (and optional spec dir)."""
+    prefix = [include_spec_dir] if include_spec_dir else []
+    max_code = max(1, _GIT_PATHSPEC_CHUNK - len(prefix))
+    if len(code_paths) <= max_code:
+        return prefix + code_paths
+
+    parent_dirs = sorted(
+        {p.rsplit("/", 1)[0] for p in code_paths if "/" in p}
+        | {p for p in code_paths if "/" not in p}
+    )
+    if len(parent_dirs) <= max_code:
+        return prefix + parent_dirs
+
+    top_dirs = sorted({p.split("/", 1)[0] for p in code_paths})
+    if len(top_dirs) <= max_code:
+        return prefix + top_dirs
+
+    return []
+
+
+def _collect_spec_git_timestamps(
+    repo_root: Path,
+    tracked_spec_paths: list[str],
+) -> dict[str, int]:
+    """Collect latest git commit timestamp for each tracked spec in a single stream."""
+    timestamps: dict[str, int] = {}
+    if not tracked_spec_paths:
+        return timestamps
+    remaining = set(tracked_spec_paths)
+    pathspecs = _build_drift_pathspecs(
+        tracked_spec_paths, include_spec_dir=f"{DIR_WORKFLOW}/{DIR_SPEC}"
+    )
+    cmd = [
+        "-c",
+        "core.quotepath=false",
+        "log",
+        "--format=__TRELLIS_COMMIT__%x00%ct",
+        "--name-only",
+    ]
+    if pathspecs:
+        cmd.append("--")
+        cmd.extend(pathspecs)
+    rc, out, _ = run_git(cmd, cwd=repo_root, timeout=5.0)
+    if rc != 0 or not out:
+        return timestamps
+
+    current_ct: int | None = None
+    for line in out.splitlines():
+        if not line:
+            continue
+        if line.startswith(_COMMIT_SENTINEL_PREFIX):
+            try:
+                ct = int(line[len(_COMMIT_SENTINEL_PREFIX) :])
+                current_ct = ct if ct > 0 else None
+            except ValueError:
+                current_ct = None
+            continue
+        if current_ct is None:
+            continue
+        norm = _normalize_rel_path(line)
+        if norm in remaining:
+            timestamps[norm] = current_ct
+            remaining.discard(norm)
+            if not remaining:
+                break
+    return timestamps
 
 
 def _collect_stale_specs(
@@ -793,25 +1031,22 @@ def _collect_stale_specs(
     days_threshold: int,
     now_ts: int | None = None,
 ) -> tuple[StaleSpec, ...]:
-    """Detect specs whose matched source files accumulated commits after the spec baseline."""
+    """Detect specs whose matched source files accumulated commits after the spec baseline.
+
+    Streams `git log --format=__TRELLIS_COMMIT__%x00%ct --name-only` once over the
+    relevant pathspecs instead of spawning `git log` per spec and pathspec chunk.
+    """
     if not spec_matched_files:
         return ()
 
     effective_code_root = code_root if code_root is not None else repo_root
-    rc_wt, out_wt, _ = run_git(
-        ["rev-parse", "--is-inside-work-tree"],
-        cwd=effective_code_root,
-        timeout=3.0,
+    same_root = os.path.realpath(str(repo_root)) == os.path.realpath(
+        str(effective_code_root)
     )
-    if rc_wt != 0 or out_wt.strip().lower() != "true":
-        return ()
 
-    rc_head, _, _ = run_git(
-        ["rev-parse", "--verify", "HEAD"],
-        cwd=effective_code_root,
-        timeout=3.0,
-    )
-    if rc_head != 0:
+    spec_paths = sorted(spec_matched_files)
+    valid_spec_paths = [p for p in spec_paths if spec_matched_files[p]]
+    if not valid_spec_paths:
         return ()
 
     rc_ls, out_ls, _ = run_git(
@@ -831,70 +1066,158 @@ def _collect_stale_specs(
         else frozenset()
     )
 
+    spec_count = len(valid_spec_paths)
+    spec_ts: list[int | None] = [None] * spec_count
+    ts_sources: list[TimestampSource | None] = [None] * spec_count
+    commits_behind: list[int] = [0] * spec_count
+    latest_code_ts: list[int] = [0] * spec_count
+    pending_cts: list[list[int]] = [[] for _ in range(spec_count)]
+    tracked_spec_ids: dict[str, int] = {}
+    is_tracked_spec: list[bool] = [False] * spec_count
+    code_file_to_specs: dict[str, list[int]] = {}
+    unique_code_paths: set[str] = set()
+
+    for sid, spec_path in enumerate(valid_spec_paths):
+        if spec_path in tracked_specs:
+            tracked_spec_ids[spec_path] = sid
+            is_tracked_spec[sid] = True
+        else:
+            mtime = _read_spec_mtime(repo_root, spec_path)
+            if mtime is not None:
+                spec_ts[sid] = mtime
+                ts_sources[sid] = "mtime"
+        for repo_file in spec_matched_files[spec_path]:
+            unique_code_paths.add(repo_file)
+            code_file_to_specs.setdefault(repo_file, []).append(sid)
+
+    if not same_root and tracked_spec_ids:
+        git_timestamps = _collect_spec_git_timestamps(
+            repo_root, sorted(tracked_spec_ids)
+        )
+        for spec_path, sid in tracked_spec_ids.items():
+            ts = git_timestamps.get(spec_path)
+            if ts is not None and ts > 0:
+                spec_ts[sid] = ts
+                ts_sources[sid] = "git"
+            else:
+                mtime = _read_spec_mtime(repo_root, spec_path)
+                if mtime is not None:
+                    spec_ts[sid] = mtime
+                    ts_sources[sid] = "mtime"
+            is_tracked_spec[sid] = False
+        tracked_spec_ids.clear()
+
+    # Single `git log` stream for commit timestamps & changed files.
+    # Also serves as the worktree + valid HEAD check (exits non-zero otherwise).
+    include_spec_dir = (
+        f"{DIR_WORKFLOW}/{DIR_SPEC}" if (same_root and tracked_spec_ids) else None
+    )
+    pathspecs = _build_drift_pathspecs(
+        sorted(unique_code_paths), include_spec_dir=include_spec_dir
+    )
+    log_cmd = [
+        "-c",
+        "core.quotepath=false",
+        "log",
+        "--format=__TRELLIS_COMMIT__%x00%ct",
+        "--name-only",
+    ]
+    if not tracked_spec_ids:
+        known_ts = [t for t in spec_ts if t is not None and t > 0]
+        if known_ts:
+            log_cmd.append(f"--since=@{min(known_ts) + 1}")
+    if pathspecs:
+        log_cmd.append("--")
+        log_cmd.extend(pathspecs)
+
+    rc_log, out_log, _ = run_git(log_cmd, cwd=effective_code_root, timeout=5.0)
+    if rc_log != 0:
+        return ()
+
+    current_ct: int | None = None
+    seen_specs_in_commit: set[int] = set()
+
+    for line in out_log.splitlines():
+        if not line:
+            continue
+        if line.startswith(_COMMIT_SENTINEL_PREFIX):
+            seen_specs_in_commit.clear()
+            try:
+                current_ct = int(line[len(_COMMIT_SENTINEL_PREFIX) :])
+            except ValueError:
+                current_ct = None
+            continue
+        if current_ct is None:
+            continue
+        norm_file = _normalize_rel_path(line)
+
+        tracked_sid = tracked_spec_ids.get(norm_file)
+        if tracked_sid is not None and spec_ts[tracked_sid] is None and current_ct > 0:
+            spec_ts[tracked_sid] = current_ct
+            ts_sources[tracked_sid] = "git"
+            buffered = pending_cts[tracked_sid]
+            if buffered:
+                for pct in buffered:
+                    if pct > current_ct:
+                        commits_behind[tracked_sid] += 1
+                        if pct > latest_code_ts[tracked_sid]:
+                            latest_code_ts[tracked_sid] = pct
+                buffered.clear()
+
+        sids = code_file_to_specs.get(norm_file)
+        if sids is None:
+            continue
+        for sid in sids:
+            if sid in seen_specs_in_commit:
+                continue
+            seen_specs_in_commit.add(sid)
+            base_ts = spec_ts[sid]
+            if base_ts is None:
+                if is_tracked_spec[sid]:
+                    pending_cts[sid].append(current_ct)
+            elif current_ct > base_ts:
+                commits_behind[sid] += 1
+                if current_ct > latest_code_ts[sid]:
+                    latest_code_ts[sid] = current_ct
+
+    # Fallback to mtime for any tracked spec absent from the git log stream.
+    for spec_path, sid in tracked_spec_ids.items():
+        if spec_ts[sid] is None:
+            mtime = _read_spec_mtime(repo_root, spec_path)
+            if mtime is not None:
+                spec_ts[sid] = mtime
+                ts_sources[sid] = "mtime"
+                for pct in pending_cts[sid]:
+                    if pct > mtime:
+                        commits_behind[sid] += 1
+                        if pct > latest_code_ts[sid]:
+                            latest_code_ts[sid] = pct
+            pending_cts[sid].clear()
+
     effective_now = int(time.time()) if now_ts is None else now_ts
     stale: list[StaleSpec] = []
 
-    for spec_path in sorted(spec_matched_files):
-        matched_files = spec_matched_files[spec_path]
-        if not matched_files:
+    for sid, spec_path in enumerate(valid_spec_paths):
+        base_ts = spec_ts[sid]
+        source = ts_sources[sid]
+        if base_ts is None or source is None:
             continue
-
-        baseline = _resolve_spec_baseline_timestamp(repo_root, spec_path, tracked_specs)
-        if baseline is None:
+        behind = commits_behind[sid]
+        code_ts = latest_code_ts[sid]
+        if behind < commits_threshold or code_ts <= base_ts:
             continue
-        spec_ts, ts_source = baseline
-
-        commit_hashes: set[str] = set()
-        latest_code_ts = 0
-
-        for start in range(0, len(matched_files), _GIT_PATHSPEC_CHUNK):
-            chunk = matched_files[start : start + _GIT_PATHSPEC_CHUNK]
-            rc_log, out_log, _ = run_git(
-                [
-                    "-c",
-                    "core.quotepath=false",
-                    "log",
-                    f"--since=@{spec_ts + 1}",
-                    "--format=%H %ct",
-                    "--",
-                    *chunk,
-                ],
-                cwd=effective_code_root,
-                timeout=5.0,
-            )
-            if rc_log != 0 or not out_log.strip():
-                continue
-            for line in out_log.splitlines():
-                parts = line.strip().split()
-                if len(parts) < 2:
-                    continue
-                commit_hash = parts[0]
-                try:
-                    ct = int(parts[1])
-                except ValueError:
-                    continue
-                if ct > spec_ts:
-                    commit_hashes.add(commit_hash)
-                    if ct > latest_code_ts:
-                        latest_code_ts = ct
-
-        commits_behind = len(commit_hashes)
-        if commits_behind < commits_threshold or latest_code_ts <= spec_ts:
-            continue
-
-        days_stale = max(0, (max(effective_now, latest_code_ts) - spec_ts) // 86400)
+        days_stale = max(0, (max(effective_now, code_ts) - base_ts) // 86400)
         if days_stale < days_threshold:
             continue
-
         stale.append(
             StaleSpec(
                 path=spec_path,
-                commits_behind=commits_behind,
+                commits_behind=behind,
                 days_stale=days_stale,
-                spec_updated_at=_format_utc_date(spec_ts),
-                latest_code_commit_at=_format_utc_date(latest_code_ts),
-                timestamp_source=ts_source,
-                matched_file_count=len(matched_files),
+                spec_updated_at=_format_utc_date(base_ts),
+                latest_code_commit_at=_format_utc_date(code_ts),
+                timestamp_source=source,
+                matched_file_count=len(spec_matched_files[spec_path]),
             )
         )
 
@@ -903,27 +1226,26 @@ def _collect_stale_specs(
 
 
 def _collect_dead_code_refs(
-    root_resolved: Path,
-    spec_texts: list[tuple[str, str]],
+    code_cache: _PathContainmentCache,
+    spec_body_lines: list[tuple[str, list[tuple[int, str]]]],
     top_dirs: frozenset[str],
 ) -> tuple[DeadCodeRef, ...]:
     """Find backtick-quoted repo-relative source/config paths that do not exist on disk."""
-    if not top_dirs or not spec_texts:
+    if not top_dirs or not spec_body_lines:
         return ()
 
     dead: list[DeadCodeRef] = []
     seen: set[tuple[str, str]] = set()
-    for spec_path, text in spec_texts:
-        for ref in _extract_code_path_refs(text, top_dirs):
+    root_dir = code_cache.root_resolved_str
+    for spec_path, body_lines in spec_body_lines:
+        for ref in _extract_code_path_refs_from_body(body_lines, top_dirs):
             key = (spec_path, ref)
             if key in seen:
                 continue
-            candidate = (root_resolved / ref).resolve()
-            try:
-                candidate.relative_to(root_resolved)
-            except ValueError:
+            resolved = code_cache.resolve_relative(root_dir, ref)
+            if resolved is None:
                 continue
-            if not candidate.exists():
+            if not code_cache.exists(resolved):
                 seen.add(key)
                 dead.append(DeadCodeRef(source=spec_path, target=ref))
     return tuple(dead)
@@ -969,12 +1291,12 @@ def _collect_overlapping_globs(
 
 
 def _collect_placeholders(
-    spec_texts: list[tuple[str, str]],
+    spec_body_lines: list[tuple[str, list[tuple[int, str]]]],
 ) -> tuple[PlaceholderHit, ...]:
     """Find residual template placeholders across spec bodies (outside code blocks)."""
     hits: list[PlaceholderHit] = []
-    for spec_path, text in spec_texts:
-        for line_no, matched in _extract_placeholders(text):
+    for spec_path, body_lines in spec_body_lines:
+        for line_no, matched in _extract_placeholders_from_body(body_lines):
             hits.append(PlaceholderHit(source=spec_path, line=line_no, match=matched))
     return tuple(hits)
 
@@ -1044,9 +1366,13 @@ def analyze_spec_health(
             drift_checked=check_drift,
         )
 
-    root_resolved = root.resolve()
+    root_resolved_str = os.path.realpath(str(root))
+    path_cache = _PathContainmentCache(root_resolved_str)
+    root_str = str(root)
+    root_str_prefix = root_str if root_str.endswith(os.sep) else root_str + os.sep
+    root_str_prefix_len = len(root_str_prefix)
     file_reports: list[SpecFileReport] = []
-    spec_texts: list[tuple[str, str]] = []
+    spec_body_lines: list[tuple[str, list[tuple[int, str]]]] = []
     index_paths: set[str] = set()
     has_any_index = False
     indexed_targets: set[str] = set()
@@ -1054,29 +1380,100 @@ def analyze_spec_health(
     seen_broken: set[tuple[str, str]] = set()
     globs_to_check: list[tuple[str, str]] = []
 
-    for walk_root, dirs, filenames in os.walk(spec_root):
-        dirs[:] = sorted(d for d in dirs if not d.startswith("."))
-        walk_path = Path(walk_root)
-        for name in sorted(filenames):
-            full_path = walk_path / name
-            rel_posix = _normalize_rel_path(str(full_path.relative_to(root)))
+    # Pre-seed the canonical spec tree via `os.scandir` (uses `d_type`, zero extra
+    # `lstat`/`stat` syscalls on APFS) so sibling link checks avoid syscalls.
+    spec_root_str = str(spec_root)
+    spec_root_resolved = os.path.join(root_resolved_str, DIR_WORKFLOW, DIR_SPEC)
+    dir_entries_to_process: list[tuple[str, str, list[tuple[str, str, bool]]]] = []
+    scan_stack: list[tuple[str, str]] = [(spec_root_str, spec_root_resolved)]
+    # Check ancestor symlink status once so canonical dir cache stays exact.
+    spec_tree_is_canonical = path_cache.realpath_dir(spec_root_str) == spec_root_resolved
+
+    while scan_stack:
+        cur_walk, cur_real = scan_stack.pop()
+        if spec_tree_is_canonical:
+            path_cache.dir_realpath_cache[cur_walk] = cur_real
+            path_cache.dir_realpath_cache[cur_real] = cur_real
+        subdirs: list[tuple[str, str]] = []
+        files_in_dir: list[tuple[str, str, bool]] = []
+        try:
+            with os.scandir(cur_walk) as it:
+                for entry in it:
+                    name = entry.name
+                    if name.startswith(".") and name != ".DS_Store":
+                        continue
+                    is_sym = entry.is_symlink()
+                    full_entry = cur_walk + os.sep + name
+                    real_entry = cur_real + os.sep + name
+                    if spec_tree_is_canonical:
+                        path_cache.islink_cache[real_entry] = is_sym
+                        if not is_sym:
+                            path_cache.exists_cache[real_entry] = True
+                    path_cache.islink_cache[full_entry] = is_sym
+                    if not is_sym and entry.is_dir(follow_symlinks=False):
+                        subdirs.append((full_entry, real_entry))
+                    elif is_sym or entry.is_file(follow_symlinks=False):
+                        files_in_dir.append((name, full_entry, is_sym))
+        except OSError:
+            continue
+        subdirs.sort(key=lambda item: item[0])
+        files_in_dir.sort(key=lambda item: item[0])
+        dir_entries_to_process.append((cur_walk, cur_real, files_in_dir))
+        for item in reversed(subdirs):
+            scan_stack.append(item)
+
+    for walk_root, _walk_real, files_in_dir in dir_entries_to_process:
+        for name, full_str, is_sym in files_in_dir:
+            if full_str.startswith(root_str_prefix):
+                rel_posix = full_str[root_str_prefix_len:]
+                if os.sep != "/":
+                    rel_posix = rel_posix.replace(os.sep, "/")
+            else:
+                rel_posix = _normalize_rel_path(os.path.relpath(full_str, root_str))
             if name == ".DS_Store":
                 ds_store_files.append(rel_posix)
                 continue
-            if not name.endswith(".md") or full_path.is_symlink():
+            if not name.endswith(".md") or is_sym:
                 continue
 
             try:
-                raw_bytes = full_path.read_bytes()
+                fd = os.open(full_str, os.O_RDONLY)
+                try:
+                    chunks: list[bytes] = []
+                    while True:
+                        chunk = os.read(fd, 65536)
+                        if not chunk:
+                            break
+                        chunks.append(chunk)
+                    raw_bytes = chunks[0] if len(chunks) == 1 else b"".join(chunks)
+                finally:
+                    os.close(fd)
             except OSError:
                 continue
 
             text = raw_bytes.decode("utf-8", errors="replace")
             byte_len = len(raw_bytes)
             char_len = len(text)
-            line_count = len(text.splitlines())
             is_index = name == "index.md"
-            globs = extract_frontmatter_paths(text)
+            has_frontmatter = text.startswith("---")
+            need_body_lines = check_drift or ("](" in text)
+            if need_body_lines:
+                split_lines = text.splitlines()
+                line_count = len(split_lines)
+                globs = (
+                    _extract_frontmatter_paths_from_lines(split_lines)
+                    if has_frontmatter
+                    else ()
+                )
+                body_lines = _extract_body_lines_from_lines(split_lines)
+            else:
+                line_count = _count_lines_fast(text)
+                globs = (
+                    extract_frontmatter_paths(text)
+                    if has_frontmatter
+                    else ()
+                )
+                body_lines = []
 
             status: SpecSizeStatus = "ok"
             if hard_max_bytes > 0 and byte_len > hard_max_bytes:
@@ -1096,35 +1493,29 @@ def analyze_spec_health(
                 )
             )
             if check_drift:
-                spec_texts.append((rel_posix, text))
+                spec_body_lines.append((rel_posix, body_lines))
 
-            extracted_links = _extract_relative_md_links(text)
+            extracted_links = (
+                _extract_relative_md_links_from_body(body_lines)
+                if body_lines
+                else []
+            )
 
             if is_index:
                 has_any_index = True
                 index_paths.add(rel_posix)
-                for target in extracted_links:
-                    resolved = _resolve_link_within_root(
-                        root_resolved, full_path.parent, target
-                    )
-                    if resolved is not None:
-                        indexed_targets.add(
-                            _normalize_rel_path(str(resolved.relative_to(root_resolved)))
-                        )
                 for ref_match in _INDEX_MD_REF_RE.finditer(text):
-                    resolved = _resolve_link_within_root(
-                        root_resolved, full_path.parent, ref_match.group(1)
+                    resolved_ref = path_cache.resolve_relative(
+                        walk_root, ref_match.group(1)
                     )
-                    if resolved is not None:
-                        indexed_targets.add(
-                            _normalize_rel_path(str(resolved.relative_to(root_resolved)))
-                        )
+                    if resolved_ref is not None:
+                        indexed_targets.add(path_cache.rel_posix(resolved_ref))
 
             for target in extracted_links:
-                candidate = _resolve_link_within_root(
-                    root_resolved, full_path.parent, target
-                )
-                if candidate is None or not candidate.exists():
+                candidate = path_cache.resolve_relative(walk_root, target)
+                if is_index and candidate is not None:
+                    indexed_targets.add(path_cache.rel_posix(candidate))
+                if candidate is None or not path_cache.exists(candidate):
                     key = (rel_posix, target)
                     if key not in seen_broken:
                         seen_broken.add(key)
@@ -1173,7 +1564,12 @@ def analyze_spec_health(
         spec_matched_files = {
             spec_path: sorted(files) for spec_path, files in spec_matched_sets.items()
         }
-        code_root_resolved = effective_code_root.resolve()
+        code_root_resolved_str = os.path.realpath(str(effective_code_root))
+        code_cache = (
+            path_cache
+            if code_root_resolved_str == root_resolved_str
+            else _PathContainmentCache(code_root_resolved_str)
+        )
         top_dirs = _list_top_level_dirs(effective_code_root)
         stale_specs = _collect_stale_specs(
             root,
@@ -1183,10 +1579,10 @@ def analyze_spec_health(
             days_threshold=stale_days_threshold,
         )
         dead_code_refs = _collect_dead_code_refs(
-            code_root_resolved, spec_texts, top_dirs
+            code_cache, spec_body_lines, top_dirs
         )
         overlapping_globs = _collect_overlapping_globs(spec_matched_files, index_paths)
-        placeholders = _collect_placeholders(spec_texts)
+        placeholders = _collect_placeholders(spec_body_lines)
 
     return SpecHealthReport(
         hard_max_bytes=hard_max_bytes,
