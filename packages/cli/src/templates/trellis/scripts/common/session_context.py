@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -26,9 +27,8 @@ from . import workflow_selection
 from .workflow_check import get_cached_workflow_health
 from .active_task import resolve_active_task, resolve_context_key
 from .config import get_git_packages
-from .git import run_git
+from .git import _run_pair, collect_git_status_and_branch, run_git
 from .packages_context import get_packages_section
-from .spec_check import get_spec_health_summary
 from .tasks import (
     iter_active_tasks,
     load_task,
@@ -79,16 +79,7 @@ _POLYREPO_IGNORED_DIRS = {
 _POLYREPO_SCAN_MAX_DEPTH = 2
 _POLYREPO_SCAN_MAX_REPOS = 8
 _GIT_PROBE_TIMEOUT_SECONDS = 2.0
-
-
-def _is_git_worktree(path: Path) -> bool:
-    """Return True when path is inside a Git worktree."""
-    rc, out, _ = run_git(
-        ["rev-parse", "--is-inside-work-tree"],
-        cwd=path,
-        timeout=_GIT_PROBE_TIMEOUT_SECONDS,
-    )
-    return rc == 0 and out.strip().lower() == "true"
+_MAX_PACKAGE_JSON_PARENT_DEPTH = 4
 
 
 def _parse_recent_commits(log_output: str) -> list[dict]:
@@ -110,32 +101,25 @@ def _collect_git_repo_info(name: str, rel_path: str, repo_dir: Path) -> dict | N
     if not (repo_dir / ".git").exists():
         return None
 
-    status_rc, status_out, _ = run_git(
-        ["status", "--porcelain"],
-        cwd=repo_dir,
-        timeout=_GIT_PROBE_TIMEOUT_SECONDS,
+    (_, log_out, _), (is_repo, branch, status_lines) = _run_pair(
+        lambda: run_git(
+            ["log", "--oneline", "-5"],
+            cwd=repo_dir,
+            timeout=_GIT_PROBE_TIMEOUT_SECONDS,
+        ),
+        lambda: collect_git_status_and_branch(
+            repo_dir,
+            timeout=_GIT_PROBE_TIMEOUT_SECONDS,
+        ),
     )
-    if status_rc != 0:
+    if not is_repo:
         return None
-    changes = len([line for line in status_out.splitlines() if line.strip()])
 
-    _, branch_out, _ = run_git(
-        ["branch", "--show-current"],
-        cwd=repo_dir,
-        timeout=_GIT_PROBE_TIMEOUT_SECONDS,
-    )
-    branch = branch_out.strip() or "unknown"
-
-    _, log_out, _ = run_git(
-        ["log", "--oneline", "-5"],
-        cwd=repo_dir,
-        timeout=_GIT_PROBE_TIMEOUT_SECONDS,
-    )
-
+    changes = len(status_lines)
     return {
         "name": name,
         "path": rel_path,
-        "branch": branch,
+        "branch": branch or "unknown",
         "isClean": changes == 0,
         "uncommittedChanges": changes,
         "recentCommits": _parse_recent_commits(log_out),
@@ -144,7 +128,18 @@ def _collect_git_repo_info(name: str, rel_path: str, repo_dir: Path) -> dict | N
 
 def _collect_root_git_info(repo_root: Path) -> dict:
     """Collect root Git info without pretending a non-Git root is clean."""
-    if not _is_git_worktree(repo_root):
+    (_, log_out, _), (is_repo, branch, status_lines) = _run_pair(
+        lambda: run_git(
+            ["log", "--oneline", "-5"],
+            cwd=repo_root,
+            timeout=_GIT_PROBE_TIMEOUT_SECONDS,
+        ),
+        lambda: collect_git_status_and_branch(
+            repo_root,
+            timeout=_GIT_PROBE_TIMEOUT_SECONDS,
+        ),
+    )
+    if not is_repo:
         return {
             "isRepo": False,
             "branch": "",
@@ -153,38 +148,12 @@ def _collect_root_git_info(repo_root: Path) -> dict:
             "recentCommits": [],
         }
 
-    _, branch_out, _ = run_git(
-        ["branch", "--show-current"],
-        cwd=repo_root,
-        timeout=_GIT_PROBE_TIMEOUT_SECONDS,
-    )
-    branch = branch_out.strip() or "unknown"
-
-    status_rc, status_out, _ = run_git(
-        ["status", "--porcelain"],
-        cwd=repo_root,
-        timeout=_GIT_PROBE_TIMEOUT_SECONDS,
-    )
-    status_lines = [line for line in status_out.splitlines() if line.strip()]
-
-    _, short_out, _ = run_git(
-        ["status", "--short"],
-        cwd=repo_root,
-        timeout=_GIT_PROBE_TIMEOUT_SECONDS,
-    )
-
-    _, log_out, _ = run_git(
-        ["log", "--oneline", "-5"],
-        cwd=repo_root,
-        timeout=_GIT_PROBE_TIMEOUT_SECONDS,
-    )
-
     return {
         "isRepo": True,
-        "branch": branch,
-        "isClean": status_rc == 0 and len(status_lines) == 0,
+        "branch": branch or "unknown",
+        "isClean": len(status_lines) == 0,
         "uncommittedChanges": len(status_lines),
-        "statusShort": short_out.splitlines(),
+        "statusShort": status_lines,
         "recentCommits": _parse_recent_commits(log_out),
     }
 
@@ -240,6 +209,28 @@ def _discover_child_git_repos(repo_root: Path) -> list[tuple[str, str]]:
     return [(path.replace("/", "_"), path) for path in sorted(found)]
 
 
+def _collect_repos_info(entries: list[tuple[str, str, Path]]) -> list[dict]:
+    """Collect Git info for one or more repositories, fanning out when K > 1."""
+    if not entries:
+        return []
+    if len(entries) == 1:
+        name, rel_path, repo_dir = entries[0]
+        info = _collect_git_repo_info(name, rel_path, repo_dir)
+        return [info] if info is not None else []
+
+    from concurrent.futures import ThreadPoolExecutor
+
+    max_workers = min(len(entries), _POLYREPO_SCAN_MAX_REPOS)
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        results = list(
+            executor.map(
+                lambda entry: _collect_git_repo_info(entry[0], entry[1], entry[2]),
+                entries,
+            )
+        )
+    return [info for info in results if info is not None]
+
+
 def _collect_package_git_info(
     repo_root: Path,
     discover_unconfigured: bool = False,
@@ -259,24 +250,19 @@ def _collect_package_git_info(
     """
     effective_code_root = code_root if code_root is not None else repo_root
     git_pkgs = get_git_packages(repo_root)
-    result = []
-    for pkg_name, pkg_path in git_pkgs.items():
-        pkg_dir = effective_code_root / pkg_path
-        info = _collect_git_repo_info(pkg_name, pkg_path, pkg_dir)
-        if info is not None:
-            result.append(info)
-
+    configured_entries = [
+        (pkg_name, pkg_path, effective_code_root / pkg_path)
+        for pkg_name, pkg_path in git_pkgs.items()
+    ]
+    result = _collect_repos_info(configured_entries)
     if result or not discover_unconfigured:
         return result
 
-    discovered = []
-    for pkg_name, pkg_path in _discover_child_git_repos(effective_code_root):
-        info = _collect_git_repo_info(
-            pkg_name, pkg_path, effective_code_root / pkg_path
-        )
-        if info is not None:
-            discovered.append(info)
-    return discovered
+    discovered_entries = [
+        (pkg_name, pkg_path, effective_code_root / pkg_path)
+        for pkg_name, pkg_path in _discover_child_git_repos(effective_code_root)
+    ]
+    return _collect_repos_info(discovered_entries)
 
 
 def _append_root_git_context(lines: list[str], root_git_info: dict) -> None:
@@ -344,7 +330,40 @@ def _read_project_version(repo_root: Path) -> str | None:
     return version or None
 
 
+def _read_installed_trellis_version() -> str | None:
+    """Read `@mindfoldhq/trellis` version from sibling `package.json` without Node."""
+    exe = shutil.which("trellis")
+    if not exe:
+        return None
+    try:
+        resolved = Path(exe).resolve()
+    except (OSError, ValueError):
+        return None
+
+    parent = resolved.parent
+    for _ in range(_MAX_PACKAGE_JSON_PARENT_DEPTH):
+        candidate = parent / "package.json"
+        if candidate.is_file():
+            try:
+                data = json.loads(candidate.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                data = None
+            if isinstance(data, dict) and data.get("name") == _PACKAGE_NAME:
+                version = data.get("version")
+                if isinstance(version, str) and version.strip():
+                    return version.strip()
+        next_parent = parent.parent
+        if next_parent == parent:
+            break
+        parent = next_parent
+    return None
+
+
 def _fetch_trellis_version_output() -> str | None:
+    direct_version = _read_installed_trellis_version()
+    if direct_version:
+        return direct_version
+
     try:
         result = subprocess.run(
             ["trellis", "--version"],
@@ -925,6 +944,8 @@ def get_context_text(
         lines.append(wf_config_err)
     if wf_contract_err:
         lines.append(wf_contract_err)
+    from .spec_check import get_spec_health_summary
+
     spec_health = get_spec_health_summary(repo_root)
     if spec_health:
         lines.append(f"[!] {spec_health}")
@@ -1145,6 +1166,8 @@ def get_context_text_record(
     else:
         lines.append("(none)")
     lines.append("")
+
+    from .spec_check import get_spec_health_summary
 
     spec_health = get_spec_health_summary(repo_root)
     if spec_health:

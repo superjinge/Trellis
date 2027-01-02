@@ -9,10 +9,18 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import threading
 import time
 from pathlib import Path
+from typing import Callable, TypeVar
 
 _HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+_STATUS_BRANCH_PREFIXES = (
+    "No commits yet on ",
+    "Initial commit on ",
+)
+_T = TypeVar("_T")
+_U = TypeVar("_U")
 
 
 # Bounded retry for transient `.git/index.lock` contention. Another process
@@ -190,9 +198,84 @@ def main_worktree_root(repo_root: Path) -> Path | None:
     return result
 
 
+def _run_pair(fn_a: Callable[[], _T], fn_b: Callable[[], _U]) -> tuple[_T, _U]:
+    """Run two zero-arg callables concurrently using one helper thread.
+
+    Runs `fn_b` on the calling thread and `fn_a` on a daemon thread so a
+    two-way subprocess probe incurs only one thread creation and avoids the
+    import cost of `concurrent.futures` on single-repo hot paths.
+    """
+    result_a: list[_T] = []
+    error_a: list[BaseException] = []
+
+    def _target() -> None:
+        try:
+            result_a.append(fn_a())
+        except BaseException as exc:
+            error_a.append(exc)
+
+    thread = threading.Thread(target=_target, daemon=True)
+    thread.start()
+    try:
+        res_b = fn_b()
+    finally:
+        thread.join()
+    if error_a:
+        raise error_a[0]
+    return result_a[0], res_b
+
+
+def _parse_status_branch(header: str) -> str:
+    """Extract the branch name from a `git status --porcelain=v1 -b` header line."""
+    branch = header[3:] if header.startswith("## ") else header
+    branch = branch.strip()
+    if not branch or branch.startswith("HEAD (no branch)"):
+        return ""
+    for prefix in _STATUS_BRANCH_PREFIXES:
+        if branch.startswith(prefix):
+            branch = branch[len(prefix) :]
+            break
+    if "..." in branch:
+        branch = branch.split("...", 1)[0]
+    return branch.strip()
+
+
+def collect_git_status_and_branch(
+    cwd: Path,
+    *,
+    timeout: float = 2.0,
+) -> tuple[bool, str, list[str]]:
+    """Collect ``(is_repo, branch, status_lines)`` in one ``git status`` call.
+
+    Returns ``(False, "", [])`` when ``cwd`` is not inside a Git worktree or
+    the command fails/times out. Returns ``""`` for ``branch`` on detached HEAD
+    (matching ``git branch --show-current``); callers normalize empty strings
+    if they want a placeholder like ``"unknown"``. Preserves leading porcelain
+    columns on status lines (for example ``" M path.py"``).
+    """
+    rc, out, _ = run_git(
+        ["status", "--porcelain=v1", "-b"],
+        cwd=cwd,
+        timeout=timeout,
+    )
+    if rc != 0:
+        return False, "", []
+
+    lines = out.splitlines()
+    if lines and lines[0].startswith("## "):
+        branch = _parse_status_branch(lines[0])
+        status_lines = [line for line in lines[1:] if line.strip()]
+    else:
+        branch = ""
+        status_lines = [line for line in lines if line.strip()]
+    return True, branch, status_lines
+
+
 def _probe_main_worktree_root(repo_root: Path) -> Path | None:
-    rc_list, listing, _ = run_git(["worktree", "list", "--porcelain"], cwd=repo_root)
-    rc_top, toplevel, _ = run_git(["rev-parse", "--show-toplevel"], cwd=repo_root)
+    (rc_top, toplevel, _), (rc_list, listing, _) = _run_pair(
+        lambda: run_git(["rev-parse", "--show-toplevel"], cwd=repo_root),
+        lambda: run_git(["worktree", "list", "--porcelain"], cwd=repo_root),
+    )
     if rc_list != 0 or rc_top != 0:
         return None
 
