@@ -24,13 +24,12 @@ integration via env wiring and storage layout).
 event schemas, reducers, durable mutation APIs, idempotency, worker registry,
 inbox policy, and public SDK contracts.
 
-`packages/cli/src/commands/channel/store/*` still exists and is current code,
-not dead code. Some files are thin re-export / compatibility modules over core
-(`schema.ts`, `filter.ts`, `thread-state.ts`, and `events.ts` `appendEvent` /
-`readLastSeq`). Others remain CLI-local runtime primitives for supervisor /
-spawn / kill / wait paths during the supervisor migration (`paths.ts`,
-`lock.ts`, `watch.ts`, plus the full-file `readChannelEvents` in `events.ts`).
-Do not delete these wrappers until their callers have moved to core APIs.
+`packages/cli/src/commands/channel/store/` now keeps only `paths.ts`,
+`schema.ts`, and `thread-state.ts` (thin compatibility/re-export modules and
+CLI-local bucket path/migration helpers). The duplicate/pass-through wrappers
+`store/watch.ts`, `store/events.ts`, `store/filter.ts`, and `store/lock.ts`
+have been deleted — all callers import directly from
+`@mindfoldhq/trellis-core/channel`.
 
 Sequence allocation belongs to core. A torn JSONL tail (no trailing newline)
 is truncated to the last complete line before the next append; `seq` continues

@@ -12146,7 +12146,8 @@ describe("regression: task.py rename rewrites every reference in one pass", () =
   it("[task-rename] refuses a slug carrying a date prefix, normalizing only its own", () => {
     const target = create("target");
 
-    const wrongDate = runTask("rename", target, "01-02-renamed");
+    const wrongPrefix = datePrefix === "01-02" ? "01-03" : "01-02";
+    const wrongDate = runTask("rename", target, `${wrongPrefix}-renamed`);
     expect(wrongDate.status).not.toBe(0);
     expect(wrongDate.stderr).toContain("keeps the task's own creation date");
 

@@ -285,24 +285,40 @@ describe("atomic advisory lock", () => {
     expect(token.acquired).toBe(true);
     if (!token.acquired) return;
 
+    let fakeNow = 1_000_000;
+    let failedAttempts = 0;
+    const origLinkSync = fs.linkSync.bind(fs);
     const killSpy = vi.spyOn(process, "kill");
-    const releaseTimer = setTimeout(() => {
-      releaseLock(lockFile, token.token);
-    }, 18);
+    vi.spyOn(Date, "now").mockImplementation(() => fakeNow);
+    vi.spyOn(fs, "linkSync").mockImplementation((existingPath, newPath) => {
+      try {
+        return origLinkSync(existingPath, newPath);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "EEXIST") {
+          failedAttempts += 1;
+          fakeNow += 2;
+          if (failedAttempts >= 5) {
+            setImmediate(() => releaseLock(lockFile, token.token));
+          }
+        }
+        throw err;
+      }
+    });
 
     try {
       const nextToken = await acquireLock(lockFile, {
-        retryIntervalMs: 2,
+        retryIntervalMs: 1,
         maxWaitMs: 1000,
       });
       releaseLock(lockFile, nextToken);
-    } finally {
-      clearTimeout(releaseTimer);
-    }
 
-    // Multiple 2ms retries ran against the same live holder within 25ms, so
-    // kill(pid, 0) should only have been invoked once for that holder.
-    expect(killSpy).toHaveBeenCalledTimes(1);
+      // >=5 retries ran against the same live holder within 10ms (< 25ms TTL),
+      // so kill(pid, 0) must only be invoked once for that holder.
+      expect(failedAttempts).toBeGreaterThanOrEqual(5);
+      expect(killSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.restoreAllMocks();
+    }
   });
 
   it("acquires promptly via sub-ms backoff once a live holder releases (no 25ms wait)", async () => {
