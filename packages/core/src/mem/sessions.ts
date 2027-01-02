@@ -4,6 +4,9 @@
  * `searchMemSessions`, and `extractMemDialogue` entry points.
  */
 
+import * as path from "node:path";
+
+import { fileMayContainAllTokens } from "./internal/jsonl.js";
 import {
   createPreparedStoreScope,
   type MemPreparedStoreScope,
@@ -157,14 +160,81 @@ function buildChildIndex(
   return out;
 }
 
+const JSONL_PLATFORMS: ReadonlySet<MemSourceKind> = new Set([
+  "antigravity",
+  "claude",
+  "codex",
+  "grok",
+  "pi",
+]);
+
+const EMPTY_SESSIONS: readonly MemSessionInfo[] = [];
+
+function antigravityFullTranscriptPath(compactPath: string): string {
+  return path.join(path.dirname(compactPath), "transcript_full.jsonl");
+}
+
+function sessionMayContainAllTokens(
+  s: MemSessionInfo,
+  tokens: readonly string[],
+): boolean {
+  if (!JSONL_PLATFORMS.has(s.platform)) return true;
+  if (fileMayContainAllTokens(s.filePath, tokens)) return true;
+  if (s.platform === "antigravity") {
+    return fileMayContainAllTokens(
+      antigravityFullTranscriptPath(s.filePath),
+      tokens,
+    );
+  }
+  return false;
+}
+
+/**
+ * Conservative token-union prefilter across `[parent, ...children]`.
+ *
+ * Returns `true` immediately when any member is SQLite-backed or contains all
+ * tokens on its own; otherwise keeps only tokens not yet matched in any JSONL
+ * file of the family so a query split across parent+child is never dropped.
+ */
+function familyMayContainAllTokens(
+  members: readonly MemSessionInfo[],
+  tokens: readonly string[],
+): boolean {
+  if (members.length === 1) {
+    const only = members[0];
+    return only ? sessionMayContainAllTokens(only, tokens) : false;
+  }
+  const jsonlFiles: string[] = [];
+  for (const m of members) {
+    if (!JSONL_PLATFORMS.has(m.platform)) return true;
+    if (fileMayContainAllTokens(m.filePath, tokens)) return true;
+    jsonlFiles.push(m.filePath);
+    if (m.platform === "antigravity") {
+      const fullPath = antigravityFullTranscriptPath(m.filePath);
+      if (fileMayContainAllTokens(fullPath, tokens)) return true;
+      jsonlFiles.push(fullPath);
+    }
+  }
+  if (tokens.length <= 1) return false;
+  let remaining: readonly string[] = tokens;
+  for (const file of jsonlFiles) {
+    const next: string[] = [];
+    for (const tok of remaining) {
+      if (!fileMayContainAllTokens(file, [tok])) next.push(tok);
+    }
+    if (next.length === 0) return true;
+    remaining = next;
+  }
+  return false;
+}
+
 function searchSessionWithChildren(
   s: MemSessionInfo,
   kw: string,
-  childIndex: Map<string, MemSessionInfo[]>,
+  children: readonly MemSessionInfo[],
   warnings: MemWarning[],
   scope: MemPreparedStoreScope,
 ): SearchHit {
-  const children = childIndex.get(s.id) ?? [];
   if (children.length === 0) return searchSession(s, kw, warnings, scope);
   const merged: DialogueTurn[] = [...extractDialogue(s, warnings, scope)];
   for (const c of children) merged.push(...extractDialogue(c, warnings, scope));
@@ -304,21 +374,33 @@ export function searchMemSessions(
     s.parent_id !== undefined &&
     candidateIds.has(s.parent_id);
 
+  const tokens = kw.toLowerCase().split(/\s+/).filter(Boolean);
   const matches: MemSearchMatch[] = [];
   const scope = createPreparedStoreScope();
   const releases = prepareSqliteStores(candidates, warnings, scope);
   try {
     for (const s of candidates) {
       if (isAbsorbedChild(s)) continue;
-      const hit = includeChildren
-        ? searchSessionWithChildren(s, kw, childIndex, warnings, scope)
-        : searchSession(s, kw, warnings, scope);
+      const children = includeChildren
+        ? (childIndex.get(s.id) ?? EMPTY_SESSIONS)
+        : EMPTY_SESSIONS;
+      if (tokens.length > 0) {
+        const mayMatch =
+          children.length === 0
+            ? sessionMayContainAllTokens(s, tokens)
+            : familyMayContainAllTokens([s, ...children], tokens);
+        if (!mayMatch) continue;
+      }
+      const hit =
+        children.length === 0
+          ? searchSession(s, kw, warnings, scope)
+          : searchSessionWithChildren(s, kw, children, warnings, scope);
       if (hit.count === 0) continue;
       matches.push({
         session: s,
         hit,
         score: relevanceScore(hit),
-        descendantsMerged: childIndex.get(s.id)?.length ?? 0,
+        descendantsMerged: children.length,
       });
     }
   } finally {

@@ -132,6 +132,17 @@ function emptySessionStore(): ZcodeSessionStore {
   return { messagesBySession: new Map(), partsByMsg: new Map() };
 }
 
+const SESSION_COLUMNS = [
+  "id",
+  "task_type",
+  "directory",
+  "title",
+  "time_created",
+  "time_updated",
+] as const;
+const MESSAGE_COLUMNS = ["id", "session_id", "time_created", "data"] as const;
+const PART_COLUMNS = ["message_id", "time_created", "data"] as const;
+
 function scanMessagesAndParts(
   db: Parameters<typeof findTable>[0],
   sessionId: string | undefined,
@@ -143,24 +154,55 @@ function scanMessagesAndParts(
 
   const messages =
     sessionId === undefined
-      ? db.scanTable("message")
-      : db.scanTable("message", (row) => row.session_id === sessionId);
+      ? db.scanTable("message", { columns: MESSAGE_COLUMNS })
+      : (db.scanIndexPrefix(
+          "message",
+          ["session_id"],
+          [sessionId],
+          MESSAGE_COLUMNS,
+        ) ??
+        db.scanTable("message", {
+          columns: MESSAGE_COLUMNS,
+          predicate: (row) => row.session_id === sessionId,
+        }));
   requireRowColumns(messages, "message", ["id", "session_id", "data"]);
 
   let parts: SqliteRow[];
   if (sessionId === undefined) {
-    parts = db.scanTable("part");
+    parts = db.scanTable("part", { columns: PART_COLUMNS });
   } else {
     const messageIds = new Set(
       messages
         .map((row) => row.id)
         .filter((id): id is string => typeof id === "string"),
     );
-    parts = db.scanTable(
-      "part",
-      (row) =>
-        typeof row.message_id === "string" && messageIds.has(row.message_id),
-    );
+    if (messageIds.size === 0) {
+      parts = [];
+    } else {
+      const indexed: SqliteRow[] = [];
+      let indexUsable = true;
+      for (const msgId of messageIds) {
+        const hit = db.scanIndexPrefix(
+          "part",
+          ["message_id"],
+          [msgId],
+          PART_COLUMNS,
+        );
+        if (hit === null) {
+          indexUsable = false;
+          break;
+        }
+        for (const row of hit) indexed.push(row);
+      }
+      parts = indexUsable
+        ? indexed
+        : db.scanTable("part", {
+            columns: PART_COLUMNS,
+            predicate: (row) =>
+              typeof row.message_id === "string" &&
+              messageIds.has(row.message_id),
+          });
+    }
   }
   requireRowColumns(parts, "part", ["message_id", "data"]);
   return buildSessionStore(messages, parts);
@@ -360,7 +402,7 @@ export function zcodeListSessions(
         "time_created",
         "time_updated",
       ]);
-      const scanned = db.scanTable("session");
+      const scanned = db.scanTable("session", { columns: SESSION_COLUMNS });
       requireRowColumns(scanned, "session", [
         "id",
         "directory",

@@ -201,6 +201,15 @@ function buildSessionStore(
   return { messagesBySession, partsByMsg };
 }
 
+const MESSAGE_COLUMNS = ["id", "session_id", "time_created", "data"] as const;
+const PART_COLUMNS = ["message_id", "time_created", "data"] as const;
+const PART_WITH_SESSION_COLUMNS = [
+  "message_id",
+  "session_id",
+  "time_created",
+  "data",
+] as const;
+
 /** Validate `message` / `part` and return the rows selected by `sessionId`, or
  * every row when `sessionId` is undefined (the search store). */
 function scanMessagesAndParts(
@@ -214,28 +223,69 @@ function scanMessagesAndParts(
 
   const messages =
     sessionId === undefined
-      ? db.scanTable(MESSAGE_TABLE)
-      : db.scanTable(MESSAGE_TABLE, (row) => row.session_id === sessionId);
+      ? db.scanTable(MESSAGE_TABLE, { columns: MESSAGE_COLUMNS })
+      : (db.scanIndexPrefix(
+          MESSAGE_TABLE,
+          ["session_id"],
+          [sessionId],
+          MESSAGE_COLUMNS,
+        ) ??
+        db.scanTable(MESSAGE_TABLE, {
+          columns: MESSAGE_COLUMNS,
+          predicate: (row) => row.session_id === sessionId,
+        }));
   requireRowColumns(messages, MESSAGE_TABLE, ["id", "session_id", "data"]);
 
   let parts: SqliteRow[];
   if (sessionId === undefined) {
-    parts = db.scanTable(PART_TABLE);
+    parts = db.scanTable(PART_TABLE, { columns: PART_COLUMNS });
   } else if (declaresColumn(partTable, "session_id")) {
     // Current OpenCode denormalizes `session_id` onto `part`, so one session's
     // parts can be selected without first materializing its message ids.
-    parts = db.scanTable(PART_TABLE, (row) => row.session_id === sessionId);
+    parts =
+      db.scanIndexPrefix(
+        PART_TABLE,
+        ["session_id"],
+        [sessionId],
+        PART_WITH_SESSION_COLUMNS,
+      ) ??
+      db.scanTable(PART_TABLE, {
+        columns: PART_WITH_SESSION_COLUMNS,
+        predicate: (row) => row.session_id === sessionId,
+      });
   } else {
     const messageIds = new Set(
       messages
         .map((row) => row.id)
         .filter((id): id is string => typeof id === "string"),
     );
-    parts = db.scanTable(
-      PART_TABLE,
-      (row) =>
-        typeof row.message_id === "string" && messageIds.has(row.message_id),
-    );
+    if (messageIds.size === 0) {
+      parts = [];
+    } else {
+      const indexed: SqliteRow[] = [];
+      let indexUsable = true;
+      for (const msgId of messageIds) {
+        const hit = db.scanIndexPrefix(
+          PART_TABLE,
+          ["message_id"],
+          [msgId],
+          PART_COLUMNS,
+        );
+        if (hit === null) {
+          indexUsable = false;
+          break;
+        }
+        for (const row of hit) indexed.push(row);
+      }
+      parts = indexUsable
+        ? indexed
+        : db.scanTable(PART_TABLE, {
+            columns: PART_COLUMNS,
+            predicate: (row) =>
+              typeof row.message_id === "string" &&
+              messageIds.has(row.message_id),
+          });
+    }
   }
   requireRowColumns(parts, PART_TABLE, ["message_id", "data"]);
 
@@ -421,7 +471,16 @@ export function opencodeListSessions(
       const table = findTable(db, SESSION_TABLE);
       requireColumns(table, ["id", "time_created", "time_updated"]);
       const cwdColumn = requireOneOfColumns(table, SESSION_CWD_COLUMNS);
-      const rows = db.scanTable(SESSION_TABLE);
+      const rows = db.scanTable(SESSION_TABLE, {
+        columns: [
+          "id",
+          cwdColumn,
+          "time_created",
+          "time_updated",
+          "title",
+          "parent_id",
+        ],
+      });
       requireRowColumns(rows, SESSION_TABLE, [
         "id",
         cwdColumn,

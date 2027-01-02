@@ -40,6 +40,7 @@ const {
   MemSessionNotFoundError,
 } = await import("../../src/mem/index.js");
 const { MEM_PLATFORMS } = await import("../../src/mem/platforms.js");
+const { searchInDialogue } = await import("../../src/mem/search.js");
 
 const CLAUDE_PROJECTS = nodePath.join(fakeHome, ".claude", "projects");
 const PI_SESSIONS = nodePath.join(fakeHome, ".pi", "agent", "sessions");
@@ -392,6 +393,60 @@ describe.skipIf(!SQLITE_PY)("OpenCode sub-agent merging", () => {
       "parent mentions orchards",
     ]);
   });
+
+  it("extracts cleanly with session_id indexes and legacy message_id-indexed part table", () => {
+    if (!SQLITE_PY) throw new Error("python unavailable");
+    const { execFileSync } =
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      require("node:child_process") as typeof import("node:child_process");
+    const pyDir = nodeFs.mkdtempSync(nodePath.join(fakeHome, "py-idx-"));
+    const pyFile = nodePath.join(pyDir, "idx.py");
+    try {
+      // Case 1: denormalized part.session_id with indexes
+      nodeFs.writeFileSync(
+        pyFile,
+        `import sqlite3
+db = sqlite3.connect(${JSON.stringify(OPENCODE_DB)})
+db.execute("CREATE INDEX idx_msg_sid ON message(session_id)")
+db.execute("CREATE INDEX idx_part_sid ON part(session_id)")
+db.execute("ALTER TABLE part ADD COLUMN extra_blob TEXT DEFAULT ''")
+db.execute("UPDATE part SET extra_blob = ?", ("Y" * 16000,))
+db.commit()
+db.close()
+`,
+      );
+      execFileSync(SQLITE_PY, [pyFile], { stdio: "ignore" });
+      expect(
+        extractMemDialogue({
+          sessionId: "ses_parent",
+          filter: { platform: "opencode", cwd: projectCwd },
+        }).turns.map((t) => t.text),
+      ).toEqual(["parent mentions orchards"]);
+
+      // Case 2: part table without session_id column, indexed on message_id
+      nodeFs.writeFileSync(
+        pyFile,
+        `import sqlite3, json
+db = sqlite3.connect(${JSON.stringify(OPENCODE_DB)})
+db.execute("DROP TABLE part")
+db.execute("CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, time_created INTEGER, data TEXT)")
+db.execute("CREATE INDEX idx_part_mid ON part(message_id)")
+db.execute("INSERT INTO part VALUES ('p1', 'm_parent', 1000, ?)", (json.dumps({"type": "text", "text": "legacy indexed part"}),))
+db.commit()
+db.close()
+`,
+      );
+      execFileSync(SQLITE_PY, [pyFile], { stdio: "ignore" });
+      expect(
+        extractMemDialogue({
+          sessionId: "ses_parent",
+          filter: { platform: "opencode", cwd: projectCwd },
+        }).turns.map((t) => t.text),
+      ).toEqual(["legacy indexed part"]);
+    } finally {
+      nodeFs.rmSync(pyDir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("listMemSessions", () => {
@@ -477,6 +532,156 @@ describe("searchMemSessions", () => {
     });
     expect(result.matches).toEqual([]);
     expect(result.totalMatches).toBe(0);
+  });
+
+  it("skips extraction for JSONL sessions rejected by the byte prefilter", () => {
+    const claudeSearchSpy = vi.spyOn(MEM_PLATFORMS.claude, "search");
+    try {
+      const result = searchMemSessions({
+        keyword: "kombucha",
+        filter: { platform: "claude", cwd: projectCwd },
+      });
+      expect(result.matches).toEqual([]);
+      expect(claudeSearchSpy).not.toHaveBeenCalled();
+    } finally {
+      claudeSearchSpy.mockRestore();
+    }
+  });
+
+  it("matches JSON-escaped quotes and backslashes through the prefilter", () => {
+    const escapedId = "esc-session-1";
+    writeJsonl(nodePath.join(projectDir, `${escapedId}.jsonl`), [
+      {
+        type: "user",
+        cwd: projectCwd,
+        timestamp: "2026-04-15T12:00:00Z",
+        message: { role: "user", content: 'He said "trellis\\channel" works' },
+      },
+    ]);
+    const result = searchMemSessions({
+      keyword: '"trellis\\channel"',
+      filter: { platform: "claude", cwd: projectCwd },
+    });
+    expect(result.matches.map((m) => m.session.id)).toEqual([escapedId]);
+  });
+
+  it("does not drop antigravity matches whose token only exists in transcript_full.jsonl", () => {
+    const agDir = nodePath.join(
+      fakeHome,
+      ".gemini",
+      "antigravity-cli",
+      "brain",
+      "ag-hydrated-1",
+      ".system_generated",
+      "logs",
+    );
+    const savedBrainDir = process.env.ANTIGRAVITY_BRAIN_DIR;
+    process.env.ANTIGRAVITY_BRAIN_DIR = nodePath.join(
+      fakeHome,
+      ".gemini",
+      "antigravity-cli",
+      "brain",
+    );
+    try {
+      writeJsonl(nodePath.join(agDir, "transcript.jsonl"), [
+        {
+          step_index: 1,
+          type: "USER_INPUT",
+          created_at: "2026-04-16T10:00:00Z",
+          cwd: projectCwd,
+          truncated_fields: ["content"],
+          content: "short preview <truncated 100 bytes>",
+        },
+      ]);
+      writeJsonl(nodePath.join(agDir, "transcript_full.jsonl"), [
+        {
+          step_index: 1,
+          type: "USER_INPUT",
+          created_at: "2026-04-16T10:00:00Z",
+          content: "hydrated zephyrmango secret token inside full transcript",
+        },
+      ]);
+      const result = searchMemSessions({
+        keyword: "zephyrmango",
+        filter: { platform: "antigravity", cwd: projectCwd },
+      });
+      expect(result.matches.map((m) => m.session.id)).toEqual([
+        "ag-hydrated-1",
+      ]);
+    } finally {
+      if (savedBrainDir === undefined) delete process.env.ANTIGRAVITY_BRAIN_DIR;
+      else process.env.ANTIGRAVITY_BRAIN_DIR = savedBrainDir;
+      nodeFs.rmSync(nodePath.join(fakeHome, ".gemini"), {
+        recursive: true,
+        force: true,
+      });
+    }
+  });
+});
+
+describe("searchInDialogue coverage parity", () => {
+  it("excludes markers from totalTurns even for empty queries", () => {
+    const hit = searchInDialogue(
+      [
+        { role: "user", text: "one" },
+        { role: "assistant", text: "summary", kind: "marker" },
+        { role: "assistant", text: "two" },
+      ],
+      "   ",
+    );
+    expect(hit).toEqual({
+      count: 0,
+      userCount: 0,
+      asstCount: 0,
+      totalTurns: 2,
+      excerpts: [],
+    });
+  });
+
+  it("handles overlapping boundary tokens, duplicates, >31 tokens, and non-monotonic starts", () => {
+    // Overlapping token straddling centered window boundary
+    const overlapText = `${"x".repeat(20)}aaab${"y".repeat(60)}`;
+    const overlapHit = searchInDialogue(
+      [{ role: "user", text: overlapText }],
+      "aa ab",
+      3,
+      40,
+    );
+    expect(overlapHit.count).toBe(2);
+    expect(overlapHit.excerpts[0]?.snippet).toContain("aaab");
+
+    // Duplicate tokens behave identically to tokens.filter(...)
+    const dupHit = searchInDialogue(
+      [{ role: "user", text: "alpha only here" }],
+      "alpha alpha",
+    );
+    expect(dupHit.count).toBe(2);
+    expect(dupHit.excerpts).toHaveLength(1);
+
+    // Non-monotonic chunkAround start: short paragraph then huge paragraph
+    const nonMono = `p1 tokA\n\n${"z".repeat(10)}tokB${"w".repeat(600)}tokA`;
+    const nonMonoHit = searchInDialogue(
+      [{ role: "user", text: nonMono }],
+      "tokA tokB",
+      3,
+      400,
+    );
+    expect(nonMonoHit.count).toBe(3);
+    expect(nonMonoHit.excerpts.length).toBeGreaterThan(0);
+
+    // >31 tokens fallback path
+    const manyTokens = Array.from(
+      { length: 35 },
+      (_, i) => `tk${String(i).padStart(2, "0")}`,
+    );
+    const manyHit = searchInDialogue(
+      [{ role: "user", text: manyTokens.join(" ") }],
+      manyTokens.join(" "),
+      1,
+      400,
+    );
+    expect(manyHit.count).toBe(35);
+    expect(manyHit.excerpts).toHaveLength(1);
   });
 });
 
