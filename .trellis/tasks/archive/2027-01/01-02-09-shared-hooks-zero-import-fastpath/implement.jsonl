@@ -1,0 +1,7 @@
+{"file": ".trellis/spec/cli/backend/index.md", "reason": "CLI backend quality checks"}
+{"file": ".trellis/spec/cli/backend/script-conventions.md", "reason": "Python 3.9+ script standards"}
+{"file": ".trellis/spec/cli/backend/directory-structure.md", "reason": "Dogfood twin sync contract"}
+{"file": ".trellis/spec/cli/backend/quality-guidelines.md", "reason": "Quality standards"}
+{"file": ".trellis/spec/cli/backend/platform-integration/hooks-and-extensions.md", "reason": "Multi-platform hook contracts"}
+{"file": ".trellis/spec/cli/backend/workflow-state-contract.md", "reason": "Workflow state breadcrumb parser contract"}
+{"file": ".trellis/tasks/01-02-physics-perf-elevation/research/perf-100x-audit.md", "reason": "Hardware baseline and hook/validator audit evidence"}

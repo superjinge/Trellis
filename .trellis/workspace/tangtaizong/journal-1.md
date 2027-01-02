@@ -277,3 +277,27 @@ Integrated 9 linux.do/3454118 craft prompts and verbatim High-Conviction gate ac
 ### Status
 
 [OK] **Completed**
+
+
+## Session 9: Physics-Limit Trellis Performance & Root-Cause Elevation (14 child tasks)
+<!-- trellis-session: v=2 fp=476a8fc863067c6c -->
+
+**Date**: 2027-01-02
+**Task**: Physics-Limit Trellis Performance & Root-Cause Elevation (14 child tasks)
+**Package**: cli
+**Branch**: `feat/personal-agy-pi-cursor`
+
+### Summary
+
+Completed 14 root-cause performance optimization child tasks coordinated via trellis channel, verified on Apple M1 Pro with 0 parity drift, full trellis-check audit, and 100% green core (27/27) + cli (110/110, 2285/2285) test suites.
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `bf88bb52` | fix(perf): resolve final audit P1/P2 findings and wire async full backup |
+| `627f5b4b` | docs(spec): update commands-channel boundary and stabilize date/timer tests |
+
+### Status
+
+[OK] **Completed**

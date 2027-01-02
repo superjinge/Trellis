@@ -1,0 +1,6 @@
+{"file": ".trellis/spec/core/backend/index.md", "reason": "Core package conventions and checks"}
+{"file": ".trellis/spec/cli/backend/trellis-core-sdk.md", "reason": "Core public boundary"}
+{"file": ".trellis/spec/cli/backend/commands-mem.md", "reason": "Mem stateless retrieval contract"}
+{"file": ".trellis/spec/cli/backend/commands-mem/platform-indexing.md", "reason": "Per-platform session parsing invariants"}
+{"file": ".trellis/spec/cli/unit-test/conventions.md", "reason": "Unit test conventions"}
+{"file": ".trellis/tasks/01-02-physics-perf-elevation/research/perf-100x-audit.md", "reason": "Hardware baseline and mem search bottlenecks"}

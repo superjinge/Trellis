@@ -1,0 +1,6 @@
+{"file": ".trellis/spec/core/backend/index.md", "reason": "Core package conventions and checks"}
+{"file": ".trellis/spec/cli/backend/trellis-core-sdk.md", "reason": "Channel runtime substrate boundary"}
+{"file": ".trellis/spec/cli/backend/commands-channel.md", "reason": "Channel event-sourced contract"}
+{"file": ".trellis/spec/cli/backend/commands-channel/contracts-events-and-oom.md", "reason": "Events, seq, idempotency, and OOM guard invariants"}
+{"file": ".trellis/spec/cli/unit-test/conventions.md", "reason": "Unit test conventions"}
+{"file": ".trellis/tasks/01-02-physics-perf-elevation/research/perf-100x-audit.md", "reason": "Hardware baseline and channel audit evidence"}

@@ -1,0 +1,6 @@
+{"file": ".trellis/spec/cli/backend/index.md", "reason": "CLI backend quality checks"}
+{"file": ".trellis/spec/cli/backend/script-conventions.md", "reason": "Python 3.9+ script standards and safety"}
+{"file": ".trellis/spec/cli/backend/directory-structure.md", "reason": "Dogfood twin sync contract"}
+{"file": ".trellis/spec/cli/backend/quality-guidelines.md", "reason": "Quality standards and forbidden patterns"}
+{"file": ".trellis/spec/cli/unit-test/conventions.md", "reason": "Unit test conventions"}
+{"file": ".trellis/tasks/01-02-physics-perf-elevation/research/perf-100x-audit.md", "reason": "Hardware baseline and Python import audit evidence"}
