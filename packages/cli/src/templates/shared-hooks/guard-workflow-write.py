@@ -112,7 +112,6 @@ if __name__ == "__main__" and os.name != "nt":
         sys.stdin = _io.StringIO(_pre_raw)
 
 import json
-import re
 from pathlib import Path
 from typing import Any
 
@@ -124,10 +123,6 @@ _rt.configure_windows_utf8()
 
 
 DIR_WORKFLOW = ".trellis"
-WORKFLOW_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
-WORKFLOW_FILENAME_RE = re.compile(r"^[A-Za-z0-9_-]+\.md$")
-DEFAULT_WORKFLOW_LINE_RE = re.compile(r"^default_workflow\s*:\s*(.*)$", re.MULTILINE)
-DEVELOPER_WORKFLOW_LINE_RE = re.compile(r"^workflow\s*=\s*(.*)$", re.MULTILINE)
 
 
 def _emit_noop(is_antigravity: bool) -> int:
@@ -551,7 +546,11 @@ def _unquote_yaml(value: str) -> str:
 
 def _extract_default_workflow_from_yaml(text: str) -> tuple[bool, str]:
     """Return (present, raw_value) for the LAST top-level `default_workflow:` in config.yaml."""
-    matches = list(DEFAULT_WORKFLOW_LINE_RE.finditer(text))
+    if "default_workflow" not in text:
+        return False, ""
+    import re
+
+    matches = list(re.finditer(r"^default_workflow\s*:\s*(.*)$", text, re.MULTILINE))
     if not matches:
         return False, ""
     raw_val = _unquote_yaml(_strip_inline_yaml_comment(matches[-1].group(1)).strip()).strip()
@@ -560,7 +559,11 @@ def _extract_default_workflow_from_yaml(text: str) -> tuple[bool, str]:
 
 def _extract_developer_workflow(text: str) -> tuple[bool, str]:
     """Return (present, raw_value) for the LAST `workflow=` in .developer."""
-    matches = list(DEVELOPER_WORKFLOW_LINE_RE.finditer(text))
+    if "workflow" not in text:
+        return False, ""
+    import re
+
+    matches = list(re.finditer(r"^workflow\s*=\s*(.*)$", text, re.MULTILINE))
     if not matches:
         return False, ""
     return True, matches[-1].group(1).strip()
@@ -671,7 +674,9 @@ def _guard_default_workflow_switch(
             "Confirm to apply.",
         )
 
-    if not WORKFLOW_ID_RE.match(new_val):
+    import re
+
+    if not re.match(r"^[A-Za-z0-9_-]+$", new_val):
         return (
             "deny",
             f"Invalid workflow id '{new_val}' in {source_label}: must match [A-Za-z0-9_-]+.",
@@ -889,8 +894,10 @@ def evaluate_guard(
 
     # 4. `.trellis/workflows/*`
     if rel_posix.startswith(".trellis/workflows/"):
+        import re
+
         rest = rel_posix[len(".trellis/workflows/") :]
-        if "/" in rest or not WORKFLOW_FILENAME_RE.match(rest):
+        if "/" in rest or not re.match(r"^[A-Za-z0-9_-]+\.md$", rest):
             return (
                 "deny",
                 f"[W01] Blocked write to '{rel_posix}': workflow library files must live directly "

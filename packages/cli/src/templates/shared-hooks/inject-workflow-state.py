@@ -36,13 +36,39 @@ misreporting the session as having no active task.
 """
 from __future__ import annotations
 
-import hashlib
-import json
 import os
-import re
-import stat
 import sys
-import time
+
+if (
+    __name__ == "__main__"
+    and (
+        os.environ.get("TRELLIS_HOOKS") == "0"
+        or os.environ.get("TRELLIS_DISABLE_HOOKS") == "1"
+    )
+):
+    _argv0_off = sys.argv[0].replace("\\", "/")
+    _is_agy_off = (
+        "/.agents/" in _argv0_off
+        or _argv0_off.startswith(".agents/")
+        or "/.agent/" in _argv0_off
+        or _argv0_off.startswith(".agent/")
+        or "/.gemini/config/" in _argv0_off
+    )
+    if not _is_agy_off:
+        try:
+            _real_off = os.path.realpath(sys.argv[0]).replace("\\", "/")
+            _is_agy_off = (
+                "/.agents/" in _real_off
+                or "/.agent/" in _real_off
+                or "/.gemini/config/" in _real_off
+            )
+        except OSError:
+            _is_agy_off = False  # Unresolvable argv0; rely on lexical path check.
+    if _is_agy_off:
+        sys.stdout.write("{}\n")
+    sys.exit(0)
+
+import json
 from pathlib import Path
 
 _HOOK_DIR = str(Path(__file__).resolve().parent)
@@ -50,7 +76,6 @@ if _HOOK_DIR not in sys.path:
     sys.path.insert(0, _HOOK_DIR)
 import _hook_runtime as _rt  # type: ignore[import-not-found]
 _rt.configure_windows_utf8()
-from typing import Optional
 
 
 # Bootstrap notice for Codex while the session has no active task. Codex does not
@@ -67,7 +92,10 @@ If you have not already loaded Trellis context this session, read the `trellis-s
 
 
 def get_active_task(
-    root: Path, input_data: dict
+    root: Path,
+    input_data: dict,
+    *,
+    active: object | None = None,
 ) -> tuple[str, str, str] | None:
     """Return active task data, a task-record error, or no task pointer.
 
@@ -76,31 +104,37 @@ def get_active_task(
     that state needs a diagnostic breadcrumb rather than the normal ``no_task``
     prompt.
     """
-    active = _rt.resolve_active_task(root, input_data, fail_open=True, warn_prefix="inject-workflow-state")
-    if not active.task_path:
+    resolved_active = (
+        active
+        if active is not None
+        else _rt.resolve_active_task(
+            root, input_data, fail_open=True, warn_prefix="inject-workflow-state"
+        )
+    )
+    if not resolved_active.task_path:
         return None
 
-    task_dir = Path(active.task_path)
+    task_dir = Path(resolved_active.task_path)
     if not task_dir.is_absolute():
         task_dir = root / task_dir
-    if active.stale:
-        return task_dir.name, f"stale_{active.source_type}", active.source
+    if resolved_active.stale:
+        return task_dir.name, f"stale_{resolved_active.source_type}", resolved_active.source
 
     task_json = task_dir / "task.json"
     if not task_json.is_file():
-        return task_dir.name, "task_error", active.source
+        return task_dir.name, "task_error", resolved_active.source
     try:
         data = json.loads(task_json.read_text(encoding="utf-8"))
     except (json.JSONDecodeError, OSError):
-        return task_dir.name, "task_error", active.source
+        return task_dir.name, "task_error", resolved_active.source
     if not isinstance(data, dict):
-        return task_dir.name, "task_error", active.source
+        return task_dir.name, "task_error", resolved_active.source
 
     task_id = data.get("id") or task_dir.name
     status = data.get("status", "")
     if not isinstance(status, str) or not status:
-        return task_dir.name, "task_error", active.source
-    return task_id, status, active.source
+        return task_dir.name, "task_error", resolved_active.source
+    return task_id, status, resolved_active.source
 
 
 # ---------------------------------------------------------------------------
@@ -109,19 +143,91 @@ def get_active_task(
 
 # Supports STATUS values with letters, digits, underscores, hyphens
 # (so "in-review" / "blocked-by-team" work alongside "in_progress").
-_TAG_RE = re.compile(
-    r"\[workflow-state:([A-Za-z0-9_-]+)\]\s*\n(.*?)\n\s*\[/workflow-state:\1\]",
-    re.DOTALL,
+_OPEN_TAG_PREFIX = "[workflow-state:"
+_TAG_ID_CHARS = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"
 )
+
+
+def _extract_workflow_state_blocks(content: str) -> dict[str, str]:
+    """Linear-time parser equivalent to matching non-overlapping
+    ``[workflow-state:ID]\\s*\\n(.*?)\\n\\s*[/workflow-state:ID]`` blocks.
+
+    Avoids DOTALL regex backtracking on large or malformed workflow files and
+    skips tags with no closing marker in O(N) total work.
+    """
+    result: dict[str, str] = {}
+    missing_close: set[str] = set()
+    prefix_len = len(_OPEN_TAG_PREFIX)
+    content_len = len(content)
+    pos = 0
+
+    while pos < content_len:
+        start = content.find(_OPEN_TAG_PREFIX, pos)
+        if start == -1:
+            break
+        id_start = start + prefix_len
+        id_end = content.find("]", id_start)
+        if id_end == -1:
+            break
+        status = content[id_start:id_end]
+        if not status or not all(ch in _TAG_ID_CHARS for ch in status):
+            pos = id_start
+            continue
+        if status in missing_close:
+            pos = id_end + 1
+            continue
+
+        cur = id_end + 1
+        first_nl = -1
+        while cur < content_len and content[cur].isspace():
+            if content[cur] == "\n":
+                first_nl = cur
+                break
+            cur += 1
+        if first_nl == -1:
+            pos = id_end + 1
+            continue
+
+        close_tag = f"[/workflow-state:{status}]"
+        search_from = first_nl + 1
+        matched_end = -1
+        matched_body = ""
+        found_any_close = False
+        while True:
+            close_idx = content.find(close_tag, search_from)
+            if close_idx == -1:
+                break
+            found_any_close = True
+            last_nl = content.rfind("\n", first_nl + 1, close_idx)
+            if last_nl != -1:
+                gap = content[last_nl + 1 : close_idx]
+                if not gap or gap.isspace():
+                    matched_body = content[first_nl + 1 : last_nl].strip()
+                    matched_end = close_idx + len(close_tag)
+                    break
+            search_from = close_idx + len(close_tag)
+
+        if matched_end == -1:
+            if not found_any_close:
+                missing_close.add(status)
+            pos = id_end + 1
+            continue
+
+        if matched_body:
+            result[status] = matched_body
+        pos = matched_end
+
+    return result
 
 
 def _workflow_rel_path(root: Path, workflow_path: Path) -> str:
     try:
-        return workflow_path.resolve().relative_to(root.resolve()).as_posix()
-    except (OSError, ValueError):
+        return workflow_path.relative_to(root).as_posix()
+    except ValueError:
         try:
-            return workflow_path.relative_to(root).as_posix()
-        except ValueError:
+            return workflow_path.resolve().relative_to(root.resolve()).as_posix()
+        except (OSError, ValueError):
             return ".trellis/workflow.md"
 
 
@@ -148,13 +254,7 @@ def load_breadcrumbs(
     except OSError:
         return {}
 
-    result: dict[str, str] = {}
-    for match in _TAG_RE.finditer(content):
-        status = match.group(1)
-        body = match.group(2).strip()
-        if body:
-            result[status] = body
-    return result
+    return _extract_workflow_state_blocks(content)
 
 
 def _read_trellis_config(root: Path) -> dict:
@@ -204,6 +304,10 @@ def prompt_has_skip_keyword(prompt: str, keyword: str) -> bool:
     """
     if not keyword or not isinstance(prompt, str):
         return False
+    if keyword.lower() not in prompt.lower():
+        return False
+    import re
+
     pattern = r"(?<![\w-])" + re.escape(keyword) + r"(?![\w-])"
     return re.search(pattern, prompt, re.IGNORECASE) is not None
 
@@ -282,7 +386,7 @@ def resolve_breadcrumb_key(
 
 
 def build_breadcrumb(
-    task_id: Optional[str],
+    task_id: str | None,
     status: str,
     templates: dict[str, str],
     source: str | None = None,
@@ -353,26 +457,23 @@ def _latest_antigravity_user_step(transcript_path: object) -> int | None:
         with path.open("rb") as fh:
             fh.seek(0, os.SEEK_END)
             pos = fh.tell()
-            buf = b""
+            carry = b""
             bytes_scanned = 0
             while pos > 0 and bytes_scanned < max_scan_bytes:
                 read_len = min(chunk_size, pos, max_scan_bytes - bytes_scanned)
                 pos -= read_len
                 bytes_scanned += read_len
                 fh.seek(pos)
-                buf = fh.read(read_len) + buf
-                parts = buf.split(b"\n")
+                chunk = fh.read(read_len)
+                window = chunk + carry if carry else chunk
+                parts = window.split(b"\n")
                 at_scan_start = pos == 0 or bytes_scanned >= max_scan_bytes
-                line_offsets: list[tuple[int, bytes]] = []
-                cursor = pos
-                for idx, part in enumerate(parts):
-                    if not at_scan_start and idx == 0:
-                        cursor += len(part) + 1
-                        continue
-                    line_offsets.append((cursor, part))
-                    cursor += len(part) + 1
-                buf = b"" if at_scan_start else parts[0]
-                for line_offset, raw_line in reversed(line_offsets):
+                start_idx = 0 if at_scan_start else 1
+                line_end = pos + len(window)
+                for idx in range(len(parts) - 1, start_idx - 1, -1):
+                    raw_line = parts[idx]
+                    line_offset = line_end - len(raw_line)
+                    line_end = line_offset - 1
                     if b"USER_INPUT" not in raw_line:
                         continue
                     try:
@@ -386,6 +487,7 @@ def _latest_antigravity_user_step(transcript_path: object) -> int | None:
                         if isinstance(step_idx, int) and not isinstance(step_idx, bool):
                             return step_idx
                         return line_offset
+                carry = b"" if at_scan_start else parts[0]
     except OSError:
         return None
     return None
@@ -439,6 +541,9 @@ def _compute_antigravity_state_fingerprint(
     code_root: Path | None = None,
 ) -> str:
     """Hash sorted (rel_path, st_mtime_ns, st_size) tuples for Trellis workflow state."""
+    import hashlib
+    import stat
+
     trellis_dir = root / ".trellis"
     entries: dict[str, tuple[int, int]] = {}
 
@@ -533,15 +638,19 @@ def _antigravity_turn_identity(
     last_input_str = (
         last_input if isinstance(last_input, str) and last_input.strip() else None
     )
-    last_user_input_hash = (
-        hashlib.sha256(last_input_str.encode("utf-8")).hexdigest()[:16]
-        if last_input_str is not None
-        else None
-    )
+    last_user_input_hash: str | None = None
+    if last_input_str is not None:
+        import hashlib
+
+        last_user_input_hash = hashlib.sha256(
+            last_input_str.encode("utf-8")
+        ).hexdigest()[:16]
     return conv_id.strip(), user_turn_step, last_user_input_hash
 
 
 def _antigravity_marker_path(root: Path, conv_id: str) -> Path:
+    import hashlib
+
     safe_conv = hashlib.sha256(conv_id.encode("utf-8")).hexdigest()[:16]
     return root / ".trellis" / ".runtime" / f"agy-preinvocation-{safe_conv}.json"
 
@@ -599,6 +708,8 @@ def _should_skip_antigravity_repeat(
     if resolved_turn is None:
         return False
 
+    import hashlib
+
     conv_id, user_turn_step, last_user_input_hash = resolved_turn
     resolved_fp = (
         state_fingerprint
@@ -644,6 +755,8 @@ def _prune_stale_antigravity_markers(
     exclude: str | None = None,
     ttl_seconds: int = _AGY_MARKER_TTL_SECONDS,
 ) -> None:
+    import time
+
     try:
         cutoff = time.time() - ttl_seconds
         checked = 0
@@ -779,7 +892,7 @@ def main() -> int:
             f"Run: {check_cmd}"
         )
 
-    task = get_active_task(root, data)
+    task = get_active_task(root, data, active=active_resolved)
     if task is None:
         # No active task — still emit a breadcrumb nudging AI toward
         # trellis-brainstorm + task.py create when user describes real work.

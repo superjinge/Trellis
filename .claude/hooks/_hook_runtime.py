@@ -16,10 +16,8 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any, Callable
 
 DIR_WORKFLOW = ".trellis"
@@ -295,25 +293,29 @@ def is_usable_trellis_dir(cur: Path) -> bool:
 def probe_linked_main_worktree(cur: Path) -> Path | None:
     """Return the main repository root when `cur` is a linked Git worktree."""
     import subprocess
+    import threading
 
-    try:
-        res_list = subprocess.run(
-            [
-                "git",
-                "-c",
-                "i18n.logOutputEncoding=UTF-8",
-                "worktree",
-                "list",
-                "--porcelain",
-            ],
-            cwd=str(cur),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=2,
-        )
-        res_top = subprocess.run(
+    results: list[subprocess.CompletedProcess[str] | None] = [None, None]
+    failed: list[bool] = [False]
+
+    def _run_one(slot: int, args: list[str]) -> None:
+        try:
+            results[slot] = subprocess.run(
+                args,
+                cwd=str(cur),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=2,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            failed[0] = True
+
+    worker = threading.Thread(
+        target=_run_one,
+        args=(
+            1,
             [
                 "git",
                 "-c",
@@ -321,14 +323,24 @@ def probe_linked_main_worktree(cur: Path) -> Path | None:
                 "rev-parse",
                 "--show-toplevel",
             ],
-            cwd=str(cur),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=2,
-        )
-    except (OSError, subprocess.TimeoutExpired):
+        ),
+        daemon=True,
+    )
+    worker.start()
+    _run_one(
+        0,
+        [
+            "git",
+            "-c",
+            "i18n.logOutputEncoding=UTF-8",
+            "worktree",
+            "list",
+            "--porcelain",
+        ],
+    )
+    worker.join(timeout=2.5)
+    res_list, res_top = results[0], results[1]
+    if failed[0] or res_list is None or res_top is None:
         return None
     if res_list.returncode != 0 or res_top.returncode != 0:
         return None
@@ -356,6 +368,7 @@ def decode_file_uri_or_local_path(raw: str, base_dir: Path) -> Path | None:
     if not val:
         return None
     if val.startswith("file://"):
+        import re
         from urllib.parse import unquote, urlparse
 
         parsed = urlparse(val)
@@ -363,8 +376,13 @@ def decode_file_uri_or_local_path(raw: str, base_dir: Path) -> Path | None:
         if sys.platform.startswith("win") and re.match(r"^/[A-Za-z]:/", decoded):
             decoded = decoded[1:]
         return Path(decoded) if decoded else None
-    if "://" in val or re.match(r"^[^/\\]+@[^/\\]+:", val):
+    if "://" in val:
         return None
+    if "@" in val and ":" in val:
+        import re
+
+        if re.match(r"^[^/\\]+@[^/\\]+:", val):
+            return None
     p = Path(val)
     return p if p.is_absolute() else (base_dir / p)
 
@@ -823,6 +841,8 @@ def resolve_active_task(
         try:
             from common.active_task import resolve_active_task as _resolve  # type: ignore[import-not-found]
         except ImportError as exc:
+            from types import SimpleNamespace
+
             if warn_prefix and exc.name not in ("common", "common.active_task"):
                 print(
                     f"[{warn_prefix}] Warning: failed to import common.active_task ({exc}).",

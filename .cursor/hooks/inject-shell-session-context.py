@@ -108,7 +108,6 @@ if __name__ == "__main__" and os.name != "nt":
         sys.stdin = _io.StringIO(_pre_raw)
 
 import json
-import re
 from pathlib import Path
 from typing import Any
 
@@ -165,7 +164,9 @@ def _resolve_trellis_roots(
     # Extract simple leading `cd <dir>` base so `cd /repoB && python3 .trellis/scripts/task.py`
     # resolves repoB instead of falling back to workspacePaths[0].
     cd_base: Path | None = None
-    if command:
+    if command and command.lstrip().startswith("cd"):
+        import re
+
         cd_match = re.match(
             r"""^\s*cd\s+(?:"([^"]+)"|'([^']+)'|([^\s;&|]+))\s*(?:&&|;|\n)""",
             command,
