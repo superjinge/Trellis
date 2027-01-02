@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -6,7 +7,11 @@ import {
   readChannelEvents,
   sendMessage,
 } from "../../src/channel/index.js";
-import { appendEvent } from "../../src/channel/internal/store/events.js";
+import {
+  appendEvent,
+  appendEventFast,
+} from "../../src/channel/internal/store/events.js";
+import { eventsPath, projectKey } from "../../src/channel/internal/store/paths.js";
 import { setupChannelTmp, type TmpEnv } from "./setup.js";
 
 describe("durable idempotency", () => {
@@ -275,6 +280,88 @@ describe("durable idempotency", () => {
         idempotencyKey: "p-1",
       });
       expect(second.seq).toBe(first.seq);
+    });
+
+    it("delegates appendEventFast to idempotency-safe path when key is provided", async () => {
+      await createChannel({ channel: "c", by: "main" });
+      const first = await appendEventFast("c", {
+        kind: "message",
+        by: "w",
+        text: "first",
+        idempotencyKey: "fast-k1",
+      });
+      const replay = await appendEventFast("c", {
+        kind: "message",
+        by: "w",
+        text: "first",
+        idempotencyKey: "fast-k1",
+      });
+      expect(replay.seq).toBe(first.seq);
+      await expect(
+        appendEventFast("c", {
+          kind: "progress",
+          by: "w",
+          idempotencyKey: "fast-k1",
+        }),
+      ).rejects.toThrow(/already used for message/);
+    });
+
+    it("matches escaped JSON keys (\\uXXXX, \\/, quotes, backslashes, non-ASCII) without false negatives", async () => {
+      await createChannel({ channel: "esc", by: "main" });
+      const file = eventsPath("esc", projectKey(env.projectDir));
+      // Pad past 64KB chunk boundary so chunked byte pre-filter is exercised.
+      const pad = "p".repeat(70 * 1024);
+      fs.appendFileSync(
+        file,
+        `{"seq":2,"ts":"2027-01-02T00:00:00.000Z","kind":"message","by":"w","text":"${pad}"}\n`,
+      );
+      fs.appendFileSync(
+        file,
+        '{"seq":3,"ts":"2027-01-02T00:00:00.000Z","kind":"message","by":"w","idempotencyKey":"\\u0066oo"}\n',
+      );
+      fs.appendFileSync(
+        file,
+        '{"seq":4,"ts":"2027-01-02T00:00:00.000Z","kind":"message","by":"w","idempotencyKey":"a\\/b"}\n',
+      );
+      const complexKey = 'k-"中"-\\1';
+      const complex = await appendEvent("esc", {
+        kind: "message",
+        by: "w",
+        idempotencyKey: complexKey,
+      });
+
+      const unicodeHit = await appendEvent("esc", {
+        kind: "message",
+        by: "w",
+        idempotencyKey: "foo",
+      });
+      expect(unicodeHit.seq).toBe(3);
+
+      const slashHit = await appendEvent("esc", {
+        kind: "message",
+        by: "w",
+        idempotencyKey: "a/b",
+      });
+      expect(slashHit.seq).toBe(4);
+
+      const complexHit = await appendEvent("esc", {
+        kind: "message",
+        by: "w",
+        idempotencyKey: complexKey,
+      });
+      expect(complexHit.seq).toBe(complex.seq);
+
+      // Torn tail containing a key must be truncated before idempotency lookup.
+      fs.appendFileSync(
+        file,
+        '{"seq":99,"kind":"message","by":"w","idempotencyKey":"torn-key"',
+      );
+      const afterTorn = await appendEvent("esc", {
+        kind: "message",
+        by: "w",
+        idempotencyKey: "torn-key",
+      });
+      expect(afterTorn.seq).toBe(complex.seq + 1);
     });
   });
 });

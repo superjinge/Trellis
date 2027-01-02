@@ -265,4 +265,57 @@ describe("atomic advisory lock", () => {
       expect(fs.existsSync(`${lockFile}.steal`)).toBe(false);
     }
   });
+
+  it("skips redundant mkdirSync when lock directory already exists and creates missing dirs on ENOENT", () => {
+    const mkdirSpy = vi.spyOn(fs, "mkdirSync");
+    const first = tryAcquireLockSync(lockFile);
+    expect(first.acquired).toBe(true);
+    expect(mkdirSpy).not.toHaveBeenCalled();
+    if (first.acquired) releaseLock(lockFile, first.token);
+
+    const nestedLock = path.join(tmpDir, "nested", "deep", "channel.lock");
+    const second = tryAcquireLockSync(nestedLock);
+    expect(second.acquired).toBe(true);
+    expect(mkdirSpy).toHaveBeenCalledTimes(1);
+    if (second.acquired) releaseLock(nestedLock, second.token);
+  });
+
+  it("caches live-holder liveness briefly instead of calling kill(pid, 0) every retry tick", async () => {
+    const token = tryAcquireLockSync(lockFile);
+    expect(token.acquired).toBe(true);
+    if (!token.acquired) return;
+
+    const killSpy = vi.spyOn(process, "kill");
+    const releaseTimer = setTimeout(() => {
+      releaseLock(lockFile, token.token);
+    }, 18);
+
+    try {
+      const nextToken = await acquireLock(lockFile, {
+        retryIntervalMs: 2,
+        maxWaitMs: 1000,
+      });
+      releaseLock(lockFile, nextToken);
+    } finally {
+      clearTimeout(releaseTimer);
+    }
+
+    // Multiple 2ms retries ran against the same live holder within 25ms, so
+    // kill(pid, 0) should only have been invoked once for that holder.
+    expect(killSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("acquires promptly via sub-ms backoff once a live holder releases (no 25ms wait)", async () => {
+    const holder = tryAcquireLockSync(lockFile);
+    expect(holder.acquired).toBe(true);
+    if (!holder.acquired) return;
+
+    setTimeout(() => releaseLock(lockFile, holder.token), 2);
+    const t0 = performance.now();
+    const nextToken = await acquireLock(lockFile, { maxWaitMs: 1000 });
+    const elapsedMs = performance.now() - t0;
+    releaseLock(lockFile, nextToken);
+
+    expect(elapsedMs).toBeLessThan(20);
+  });
 });

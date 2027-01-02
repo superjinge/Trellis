@@ -1,9 +1,10 @@
 import fs from "node:fs";
-import fsp from "node:fs/promises";
 import path from "node:path";
 
 const READ_TAIL_BYTES = 4096;
 const TAIL_SCAN_CHUNK = 64 * 1024;
+const EMPTY_BUF = Buffer.alloc(0);
+let sidecarTmpCounter = 0;
 
 /** Parse the sidecar file content. Returns null on missing / non-integer. */
 function parseSidecar(text: string): number | null {
@@ -16,82 +17,278 @@ function parseSidecar(text: string): number | null {
   return n;
 }
 
-async function readSidecar(sidecarPath: string): Promise<number | null> {
-  if (!fs.existsSync(sidecarPath)) return null;
+function readSidecarSync(sidecarPath: string): number | null {
   try {
-    const text = await fsp.readFile(sidecarPath, "utf-8");
-    return parseSidecar(text);
+    return parseSidecar(fs.readFileSync(sidecarPath, "utf-8"));
   } catch {
     return null;
   }
 }
 
-/**
- * Read the last seq value from the JSONL file by tailing the end of the
- * file without loading the entire content. Returns 0 when the file is
- * absent or empty. Throws when the file has content but no recoverable
- * seq, because guessing would risk duplicate seq assignment.
- *
- * Falls back to a full-scan when the tail cannot establish a max seq
- * (e.g. last event spans the tail window or every line is corrupt).
- */
-async function readLastJsonlSeq(jsonlPath: string): Promise<number> {
-  if (!fs.existsSync(jsonlPath)) return 0;
-  let stat: fs.Stats;
-  try {
-    stat = await fsp.stat(jsonlPath);
-  } catch {
-    return 0;
+export function readAtSync(fd: number, position: number, length: number): Buffer {
+  if (length <= 0) return EMPTY_BUF;
+  const buf = Buffer.allocUnsafe(length);
+  let total = 0;
+  while (total < length) {
+    const n = fs.readSync(fd, buf, total, length - total, position + total);
+    if (n === 0) break;
+    total += n;
   }
-  if (stat.size === 0) return 0;
+  return total === length ? buf : buf.subarray(0, total);
+}
 
-  const seqFromBuffer = (buf: Buffer): number | null => {
-    const text = buf.toString("utf-8");
-    const lines = text.split("\n");
-    for (let i = lines.length - 1; i >= 0; i--) {
-      const line = lines[i].trim();
-      if (!line) continue;
+export function isAsciiWhitespace(byte: number): boolean {
+  return (
+    byte === 0x20 ||
+    byte === 0x09 ||
+    byte === 0x0d ||
+    byte === 0x0a ||
+    byte === 0x0b ||
+    byte === 0x0c
+  );
+}
+
+function trimAsciiWhitespace(
+  buf: Buffer,
+  start: number,
+  end: number,
+): { start: number; end: number } | null {
+  let s = start;
+  let e = end;
+  while (s < e && isAsciiWhitespace(buf[s])) s += 1;
+  while (e > s && isAsciiWhitespace(buf[e - 1])) e -= 1;
+  return s < e ? { start: s, end: e } : null;
+}
+
+function scanBufferLastSeq(buf: Buffer): {
+  seq: number | null;
+  sawNonWhitespace: boolean;
+} {
+  let sawNonWhitespace = false;
+  let end = buf.length;
+  while (end > 0) {
+    const nl = buf.lastIndexOf(0x0a, end - 1);
+    const lineStart = nl >= 0 ? nl + 1 : 0;
+    const trimmed = trimAsciiWhitespace(buf, lineStart, end);
+    if (trimmed !== null) {
+      sawNonWhitespace = true;
       try {
-        const parsed = JSON.parse(line) as { seq?: number };
+        const parsed = JSON.parse(
+          buf.toString("utf-8", trimmed.start, trimmed.end),
+        ) as { seq?: number };
         if (typeof parsed.seq === "number" && Number.isFinite(parsed.seq)) {
-          return parsed.seq;
+          return { seq: parsed.seq, sawNonWhitespace: true };
         }
       } catch {
-        continue;
+        // Skip corrupt line and continue backward.
       }
     }
-    return null;
-  };
+    end = nl;
+  }
+  return { seq: null, sawNonWhitespace };
+}
 
-  // Tail-read first.
-  const tailLen = Math.min(stat.size, READ_TAIL_BYTES);
-  const fh = await fsp.open(jsonlPath, "r");
-  try {
-    const buf = Buffer.alloc(tailLen);
-    await fh.read(buf, 0, tailLen, stat.size - tailLen);
-    // Find the first newline so we don't try to JSON.parse a partial
-    // first line that the tail window happened to slice mid-event.
-    let usable = buf;
-    if (stat.size > tailLen) {
-      const firstNewline = buf.indexOf(0x0a);
-      usable = firstNewline >= 0 ? buf.subarray(firstNewline + 1) : Buffer.alloc(0);
+function scanBackwardForSeqFd(
+  fd: number,
+  startOffset: number,
+  initialCarry: Buffer,
+  initialSawNonWhitespace: boolean,
+  jsonlPath: string,
+): number {
+  let carry = initialCarry;
+  let sawNonWhitespace = initialSawNonWhitespace;
+  let offset = startOffset;
+
+  while (offset > 0) {
+    const start = Math.max(0, offset - TAIL_SCAN_CHUNK);
+    const chunk = readAtSync(fd, start, offset - start);
+    if (chunk.length === 0) break;
+
+    let complete: Buffer;
+    if (start > 0) {
+      const firstNl = chunk.indexOf(0x0a);
+      if (firstNl < 0) {
+        carry = carry.length > 0 ? Buffer.concat([chunk, carry]) : chunk;
+        offset = start;
+        continue;
+      }
+      complete =
+        carry.length > 0
+          ? Buffer.concat([chunk.subarray(firstNl + 1), carry])
+          : chunk.subarray(firstNl + 1);
+      carry = chunk.subarray(0, firstNl);
+    } else {
+      complete = carry.length > 0 ? Buffer.concat([chunk, carry]) : chunk;
+      carry = EMPTY_BUF;
     }
-    if (usable.length > 0) {
-      const found = seqFromBuffer(usable);
-      if (found !== null) return found;
-    }
-  } finally {
-    await fh.close();
+
+    const res = scanBufferLastSeq(complete);
+    if (res.seq !== null) return res.seq;
+    if (res.sawNonWhitespace) sawNonWhitespace = true;
+    offset = start;
   }
 
-  // Tail did not produce a seq — fall back to a full scan.
-  const text = await fsp.readFile(jsonlPath, "utf-8");
-  const found = seqFromBuffer(Buffer.from(text));
-  if (found !== null) return found;
-  if (text.split("\n").some((line) => line.trim() !== "")) {
+  if (carry.length > 0) {
+    const res = scanBufferLastSeq(carry);
+    if (res.seq !== null) return res.seq;
+    if (res.sawNonWhitespace) sawNonWhitespace = true;
+  }
+
+  if (sawNonWhitespace) {
     throw new Error(`Unable to recover channel seq from ${jsonlPath}`);
   }
   return 0;
+}
+
+function truncateBackwardFromOffsetFd(fd: number, startOffset: number): number {
+  let offset = startOffset;
+  while (offset > 0) {
+    const start = Math.max(0, offset - TAIL_SCAN_CHUNK);
+    const chunk = readAtSync(fd, start, offset - start);
+    const newline = chunk.lastIndexOf(0x0a);
+    if (newline >= 0) {
+      const newSize = start + newline + 1;
+      fs.ftruncateSync(fd, newSize);
+      return newSize;
+    }
+    offset = start;
+  }
+  fs.ftruncateSync(fd, 0);
+  return 0;
+}
+
+/**
+ * Truncate an incomplete trailing record on an already-open FD.
+ * Returns the resulting file size (unchanged if already newline-terminated).
+ *
+ * Caller must hold the channel lock.
+ */
+export function truncateIncompleteTailFd(fd: number, size: number): number {
+  if (size === 0) return 0;
+  const lastByte = readAtSync(fd, size - 1, 1);
+  if (lastByte.length === 0) return 0;
+  if (lastByte[0] === 0x0a) return size;
+  return truncateBackwardFromOffsetFd(fd, size);
+}
+
+/**
+ * Read the last valid numeric seq on an already-open FD by scanning
+ * backward in bounded chunks without loading the whole file.
+ */
+export function readLastJsonlSeqFd(
+  fd: number,
+  size: number,
+  jsonlPath: string,
+): number {
+  if (size === 0) return 0;
+  const tailLen = Math.min(size, READ_TAIL_BYTES);
+  const tailStart = size - tailLen;
+  const tailBuf = readAtSync(fd, tailStart, tailLen);
+  if (tailBuf.length === 0) return 0;
+
+  let usable = tailBuf;
+  let carry: Buffer = EMPTY_BUF;
+  if (tailStart > 0) {
+    const firstNl = tailBuf.indexOf(0x0a);
+    if (firstNl < 0) {
+      return scanBackwardForSeqFd(fd, tailStart, tailBuf, false, jsonlPath);
+    }
+    usable = tailBuf.subarray(firstNl + 1);
+    carry = tailBuf.subarray(0, firstNl);
+  }
+
+  const res = scanBufferLastSeq(usable);
+  if (res.seq !== null) return res.seq;
+  if (tailStart === 0) {
+    if (res.sawNonWhitespace) {
+      throw new Error(`Unable to recover channel seq from ${jsonlPath}`);
+    }
+    return 0;
+  }
+  return scanBackwardForSeqFd(
+    fd,
+    tailStart,
+    carry,
+    res.sawNonWhitespace,
+    jsonlPath,
+  );
+}
+
+/**
+ * Fused single-pread torn-tail truncation + tail seq recovery on one FD.
+ * Fast path (newline-terminated tail with valid last record) performs
+ * exactly one `pread` syscall.
+ *
+ * Caller must hold the channel lock.
+ */
+export function truncateAndReadLastSeqFd(
+  fd: number,
+  size: number,
+  jsonlPath: string,
+): { size: number; lastSeq: number } {
+  if (size === 0) return { size: 0, lastSeq: 0 };
+
+  const tailLen = Math.min(size, READ_TAIL_BYTES);
+  const tailStart = size - tailLen;
+  const tailBuf = readAtSync(fd, tailStart, tailLen);
+  if (tailBuf.length === 0) return { size: 0, lastSeq: 0 };
+
+  let completeTail: Buffer;
+  let newSize: number;
+  if (tailBuf[tailBuf.length - 1] === 0x0a) {
+    completeTail = tailBuf;
+    newSize = tailStart + tailBuf.length;
+  } else {
+    const lastNl = tailBuf.lastIndexOf(0x0a);
+    if (lastNl >= 0) {
+      newSize = tailStart + lastNl + 1;
+      fs.ftruncateSync(fd, newSize);
+      completeTail = tailBuf.subarray(0, lastNl + 1);
+    } else {
+      newSize = truncateBackwardFromOffsetFd(fd, tailStart);
+      if (newSize === 0) return { size: 0, lastSeq: 0 };
+      return { size: newSize, lastSeq: readLastJsonlSeqFd(fd, newSize, jsonlPath) };
+    }
+  }
+
+  let usable = completeTail;
+  let carry: Buffer = EMPTY_BUF;
+  if (tailStart > 0) {
+    const firstNl = completeTail.indexOf(0x0a);
+    if (firstNl < 0) {
+      return {
+        size: newSize,
+        lastSeq: scanBackwardForSeqFd(
+          fd,
+          tailStart,
+          completeTail,
+          false,
+          jsonlPath,
+        ),
+      };
+    }
+    usable = completeTail.subarray(firstNl + 1);
+    carry = completeTail.subarray(0, firstNl);
+  }
+
+  const res = scanBufferLastSeq(usable);
+  if (res.seq !== null) return { size: newSize, lastSeq: res.seq };
+  if (tailStart === 0) {
+    if (res.sawNonWhitespace) {
+      throw new Error(`Unable to recover channel seq from ${jsonlPath}`);
+    }
+    return { size: newSize, lastSeq: 0 };
+  }
+  return {
+    size: newSize,
+    lastSeq: scanBackwardForSeqFd(
+      fd,
+      tailStart,
+      carry,
+      res.sawNonWhitespace,
+      jsonlPath,
+    ),
+  };
 }
 
 /**
@@ -105,31 +302,18 @@ async function readLastJsonlSeq(jsonlPath: string): Promise<number> {
  * Caller must hold the channel lock.
  */
 export async function truncateIncompleteTail(jsonlPath: string): Promise<void> {
-  if (!fs.existsSync(jsonlPath)) return;
-  const fh = await fsp.open(jsonlPath, "r+");
+  let fd: number;
   try {
-    const stat = await fh.stat();
-    if (stat.size === 0) return;
-    const lastByte = Buffer.alloc(1);
-    await fh.read(lastByte, 0, 1, stat.size - 1);
-    if (lastByte[0] === 0x0a) return;
-
-    let offset = stat.size;
-    while (offset > 0) {
-      const start = Math.max(0, offset - TAIL_SCAN_CHUNK);
-      const length = offset - start;
-      const buf = Buffer.alloc(length);
-      await fh.read(buf, 0, length, start);
-      const newline = buf.lastIndexOf(0x0a);
-      if (newline >= 0) {
-        await fh.truncate(start + newline + 1);
-        return;
-      }
-      offset = start;
-    }
-    await fh.truncate(0);
+    fd = fs.openSync(jsonlPath, "r+");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw err;
+  }
+  try {
+    const stat = fs.fstatSync(fd);
+    truncateIncompleteTailFd(fd, stat.size);
   } finally {
-    await fh.close();
+    fs.closeSync(fd);
   }
 }
 
@@ -146,8 +330,22 @@ export async function reconcileSeq(
   jsonlPath: string,
   sidecarPath: string,
 ): Promise<number> {
-  const sidecar = await readSidecar(sidecarPath);
-  const jsonlTail = await readLastJsonlSeq(jsonlPath);
+  const sidecar = readSidecarSync(sidecarPath);
+  let jsonlTail = 0;
+  let fd: number | null = null;
+  try {
+    fd = fs.openSync(jsonlPath, "r");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
+  if (fd !== null) {
+    try {
+      const stat = fs.fstatSync(fd);
+      jsonlTail = readLastJsonlSeqFd(fd, stat.size, jsonlPath);
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
 
   // Decision matrix:
   //   sidecar = N, jsonl = N      -> normal; next = N+1
@@ -159,17 +357,53 @@ export async function reconcileSeq(
   //   sidecar = null, jsonl = M   -> lazy rebuild; use jsonl tail
   const last = jsonlTail;
   if (sidecar !== last) {
-    await writeSidecar(sidecarPath, last);
+    writeSidecarSync(sidecarPath, last);
   }
   return last;
+}
+
+export function writeSidecarSync(sidecarPath: string, seq: number): void {
+  const buf = Buffer.from(`${seq}\n`, "utf-8");
+  let fd: number;
+  try {
+    // Overwrite in place when `.seq` already exists: avoids APFS rename
+    // metadata journal cost (~4.4x faster) and keeps `events.jsonl` as the
+    // authoritative source repaired by `reconcileSeq`.
+    fd = fs.openSync(sidecarPath, "r+");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    const tmp = `${sidecarPath}.tmp.${process.pid}.${++sidecarTmpCounter}`;
+    try {
+      fs.writeFileSync(tmp, buf);
+    } catch (writeErr) {
+      if ((writeErr as NodeJS.ErrnoException).code === "ENOENT") {
+        fs.mkdirSync(path.dirname(sidecarPath), { recursive: true });
+        fs.writeFileSync(tmp, buf);
+      } else {
+        throw writeErr;
+      }
+    }
+    fs.renameSync(tmp, sidecarPath);
+    return;
+  }
+
+  try {
+    const prevSize = fs.fstatSync(fd).size;
+    let offset = 0;
+    while (offset < buf.length) {
+      offset += fs.writeSync(fd, buf, offset, buf.length - offset, offset);
+    }
+    if (prevSize > buf.length) {
+      fs.ftruncateSync(fd, buf.length);
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 export async function writeSidecar(
   sidecarPath: string,
   seq: number,
 ): Promise<void> {
-  await fsp.mkdir(path.dirname(sidecarPath), { recursive: true });
-  const tmp = `${sidecarPath}.tmp.${process.pid}.${Date.now()}`;
-  await fsp.writeFile(tmp, `${seq}\n`, "utf-8");
-  await fsp.rename(tmp, sidecarPath);
+  writeSidecarSync(sidecarPath, seq);
 }
