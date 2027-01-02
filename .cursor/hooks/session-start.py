@@ -11,9 +11,6 @@ warnings.filterwarnings("ignore")
 
 import json
 import os
-import re
-import shlex
-import subprocess
 import sys
 from io import StringIO
 from pathlib import Path
@@ -36,6 +33,8 @@ def _normalize_windows_shell_path(path_str: str) -> str:
     # Only relevant on Windows; keep other platforms untouched.
     if not sys.platform.startswith("win"):
         return path_str
+
+    import re
 
     p = path_str.strip()
 
@@ -172,6 +171,8 @@ def _repo_relative(repo_root: Path, path: Path) -> str:
 
 
 def _run_git(repo_root: Path, args: list[str]) -> str:
+    import subprocess
+
     try:
         result = subprocess.run(
             ["git", *args],
@@ -190,7 +191,9 @@ def _run_git(repo_root: Path, args: list[str]) -> str:
 
 
 def _format_git_state(repo_root: Path) -> str:
-    status_out = _run_git(repo_root, ["status", "--porcelain=v1", "-b"])
+    status_out = _run_git(
+        repo_root, ["--no-optional-locks", "status", "--porcelain=v1", "-b"]
+    )
     branch = "(detached)"
     dirty_count = 0
     if status_out:
@@ -212,13 +215,19 @@ def _format_git_state(repo_root: Path) -> str:
     return f"Git: branch {branch}; {dirty_text}."
 
 
-def _resolve_context_key(trellis_dir: Path, input_data: dict) -> str | None:
+def _resolve_context_key(
+    trellis_dir: Path,
+    input_data: dict,
+    *,
+    platform: str | None = None,
+) -> str | None:
     scripts_dir = trellis_dir / "scripts"
     if str(scripts_dir) not in sys.path:
         sys.path.insert(0, str(scripts_dir))
     from common.active_task import resolve_context_key  # type: ignore[import-not-found]
 
-    return resolve_context_key(input_data, platform=_rt.detect_platform(input_data))
+    resolved_platform = platform if platform is not None else _rt.detect_platform(input_data)
+    return resolve_context_key(input_data, platform=resolved_platform)
 
 
 def _persist_context_key_for_bash(context_key: str | None) -> None:
@@ -242,6 +251,8 @@ def _persist_context_key_for_bash(context_key: str | None) -> None:
     env_file = os.environ.get("CLAUDE_ENV_FILE")
     if not env_file:
         return
+    import shlex
+
     export_line = f"export TRELLIS_CONTEXT_ID={shlex.quote(context_key)}"
     try:
         if _last_context_key_export(env_file) == export_line:
@@ -293,36 +304,6 @@ def _resolve_update_hint(trellis_dir: Path, context_key: str | None) -> str | No
         return get_update_hint(trellis_dir.parent, context_key)
     except Exception:
         return None  # Optional reminder; keep session-start non-fatal.
-
-
-def run_script(script_path: Path, context_key: str | None = None) -> str:
-    try:
-        if script_path.suffix == ".py":
-            # Add PYTHONIOENCODING to force UTF-8 in subprocess
-            env = os.environ.copy()
-            env["PYTHONIOENCODING"] = "utf-8"
-            if context_key:
-                env["TRELLIS_CONTEXT_ID"] = context_key
-            cmd = [sys.executable, "-W", "ignore", str(script_path)]
-        else:
-            env = os.environ.copy()
-            if context_key:
-                env["TRELLIS_CONTEXT_ID"] = context_key
-            cmd = [str(script_path)]
-
-        result = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=5,
-            cwd=script_path.parent.parent.parent,
-            env=env,
-        )
-        return result.stdout if result.returncode == 0 else "No context available"
-    except (subprocess.TimeoutExpired, FileNotFoundError, PermissionError):
-        return "No context available"
 
 
 def _normalize_task_ref(task_ref: str) -> str:
@@ -453,7 +434,16 @@ def _find_worktree_matching_task(
 
     tasks_dirs: list[Path] = [trellis_dir / "tasks"]
     if (code_root / ".git").is_file():
-        main_root = _rt.probe_linked_main_worktree(code_root)
+        main_root: Path | None = None
+        scripts_dir = trellis_dir / "scripts"
+        if str(scripts_dir) not in sys.path:
+            sys.path.insert(0, str(scripts_dir))
+        try:
+            from common.git import main_worktree_root  # type: ignore[import-not-found]
+
+            main_root = main_worktree_root(code_root)
+        except Exception:
+            main_root = _rt.probe_linked_main_worktree(code_root)
         if main_root is not None:
             main_tasks = main_root / ".trellis" / "tasks"
             if main_tasks not in tasks_dirs:
@@ -498,12 +488,15 @@ def _get_task_status(
     capabilities: tuple[bool, bool, bool] = (True, True, True),
     *,
     code_root: Path | None = None,
+    active: object | None = None,
 ) -> str:
     """Return compact active-task status, artifact presence, and next action."""
     require_context_manifests, require_branch_on_archive, subagents = capabilities
-    active = _rt.resolve_active_task(trellis_dir.parent, input_data)
+    resolved_active = (
+        active if active is not None else _rt.resolve_active_task(trellis_dir.parent, input_data)
+    )
 
-    if not active.task_path:
+    if not resolved_active.task_path:
         base_msg = (
             "Status: NO ACTIVE TASK\n"
             "Next-Action: Classify the current turn before creating any Trellis task. "
@@ -520,9 +513,9 @@ def _get_task_status(
                 )
         return base_msg
 
-    task_ref = active.task_path
+    task_ref = resolved_active.task_path
     task_dir = _resolve_task_dir(trellis_dir, task_ref)
-    if active.stale or not task_dir.is_dir():
+    if resolved_active.stale or not task_dir.is_dir():
         return (
             f"Status: STALE POINTER\nTask: {task_ref}\n"
             f"Next-Action: Run `python3 ./.trellis/scripts/task.py finish` to clear the stale pointer, "
@@ -568,7 +561,13 @@ def _get_task_status(
     )
 
 
-def _load_trellis_config(trellis_dir: Path, input_data: dict) -> tuple:
+def _load_trellis_config(
+    trellis_dir: Path,
+    input_data: dict,
+    *,
+    active: object | None = None,
+    platform: str | None = None,
+) -> tuple:
     """Load Trellis config for session-start decisions.
 
     Returns:
@@ -580,7 +579,6 @@ def _load_trellis_config(trellis_dir: Path, input_data: dict) -> tuple:
 
     try:
         from common.config import get_default_package, get_packages, get_spec_scope, is_monorepo  # type: ignore[import-not-found]
-        from common.paths import get_current_task  # type: ignore[import-not-found]
 
         repo_root = trellis_dir.parent
         is_mono = is_monorepo(repo_root)
@@ -589,11 +587,19 @@ def _load_trellis_config(trellis_dir: Path, input_data: dict) -> tuple:
 
         # Get active task's package
         task_pkg = None
-        current = get_current_task(
-            repo_root,
-            input_data,
-            platform=_rt.detect_platform(input_data),
-        )
+        if active is not None:
+            current = getattr(active, "task_path", None)
+        else:
+            from common.paths import get_current_task  # type: ignore[import-not-found]
+
+            resolved_platform = (
+                platform if platform is not None else _rt.detect_platform(input_data)
+            )
+            current = get_current_task(
+                repo_root,
+                input_data,
+                platform=resolved_platform,
+            )
         if current:
             task_json = repo_root / current / "task.json"
             if task_json.is_file():
@@ -756,6 +762,7 @@ def _build_compact_current_state(
     code_root: Path | None = None,
     has_local_trellis_path: bool = True,
     git_state: str | None = None,
+    active: object | None = None,
 ) -> str:
     repo_root = trellis_dir.parent
     effective_code_root = code_root or repo_root
@@ -782,9 +789,11 @@ def _build_compact_current_state(
             f"Shared Trellis root: {trellis_dir.as_posix()}"
         )
 
-    active = _rt.resolve_active_task(trellis_dir.parent, input_data)
-    if active.task_path:
-        task_dir = _resolve_task_dir(trellis_dir, active.task_path)
+    resolved_active = (
+        active if active is not None else _rt.resolve_active_task(trellis_dir.parent, input_data)
+    )
+    if resolved_active.task_path:
+        task_dir = _resolve_task_dir(trellis_dir, resolved_active.task_path)
         status = "unknown"
         worktree_suffix = ""
         task_json = task_dir / "task.json"
@@ -826,16 +835,8 @@ def _build_compact_current_state(
     return "\n".join(lines)
 
 
-_BREADCRUMB_TAG_RE = re.compile(
-    r"\[workflow-state:([A-Za-z0-9_-]+)\]\s*\n.*?\n\s*\[/workflow-state:\1\]",
-    re.DOTALL,
-)
 # Keep in parity with common/workflow_phase.py, codex/hooks/session-start.py,
 # copilot/hooks/session-start.py, and opencode/lib/session-utils.js.
-_CONTINUATION_TAG_RE = re.compile(
-    r"\[trellis-continuation\]\s*\n(?:.*?\n)?\s*\[/trellis-continuation\]",
-    re.DOTALL,
-)
 
 
 def _filter_platform_blocks(
@@ -875,8 +876,20 @@ def _strip_breadcrumb_tag_blocks(
     `get_context.py --mode continuation`. Re-inlining them here would duplicate
     context.
     """
-    stripped = _BREADCRUMB_TAG_RE.sub("", content)
-    stripped = _CONTINUATION_TAG_RE.sub("", stripped)
+    import re
+
+    stripped = re.sub(
+        r"\[workflow-state:([A-Za-z0-9_-]+)\]\s*\n.*?\n\s*\[/workflow-state:\1\]",
+        "",
+        content,
+        flags=re.DOTALL,
+    )
+    stripped = re.sub(
+        r"\[trellis-continuation\]\s*\n(?:.*?\n)?\s*\[/trellis-continuation\]",
+        "",
+        stripped,
+        flags=re.DOTALL,
+    )
     stripped = re.sub(r"<!--.*?-->", "", stripped, flags=re.DOTALL)
     stripped = _filter_platform_blocks(stripped, platform, repo_root)
     stripped = re.sub(r"^\[(?!/?workflow-state:)/?[^\]\n]+\]\s*\n?", "", stripped, flags=re.MULTILINE)
@@ -981,6 +994,8 @@ def _is_trellis_subagent_turn(hook_input: dict) -> bool:
 
 
 def _rewrite_shared_trellis_paths(context_text: str, trellis_root: Path) -> str:
+    import re
+
     prefix = trellis_root.as_posix()
     rewritten = context_text.replace("./.trellis/", f"{prefix}/.trellis/")
     rewritten = re.sub(
@@ -1063,6 +1078,29 @@ def main():
         return
 
     code_root, project_dir, has_local_trellis_path = bootstrapped
+
+    # For non-Antigravity hosts, start the read-only git status probe immediately
+    # so it overlaps `common.paths` / `find_trellis_roots` and `common.*` imports.
+    import threading
+
+    _git_probe_root: Path | None = None
+    _git_state_holder: list[str | None] = [None]
+    _git_thread: threading.Thread | None = None
+
+    def _start_git_state_bg(target_root: Path) -> None:
+        nonlocal _git_probe_root, _git_state_holder, _git_thread
+        holder: list[str | None] = [None]
+        _git_probe_root = target_root
+        _git_state_holder = holder
+        _git_thread = threading.Thread(
+            target=lambda: holder.__setitem__(0, _format_git_state(target_root)),
+            daemon=True,
+        )
+        _git_thread.start()
+
+    if not is_agy:
+        _start_git_state_bg(code_root)
+
     scripts_dir = project_dir / ".trellis" / "scripts"
     if str(scripts_dir) not in sys.path:
         sys.path.insert(0, str(scripts_dir))
@@ -1085,26 +1123,21 @@ def main():
         print("{}", flush=True)
         return
 
+    if _git_thread is None or _git_probe_root != code_root:
+        _start_git_state_bg(code_root)
+
     trellis_dir = project_dir / ".trellis"
-    context_key = _resolve_context_key(trellis_dir, hook_input)
+    context_key = _resolve_context_key(trellis_dir, hook_input, platform=platform)
     _persist_context_key_for_bash(context_key)
 
-    # Overlap the single `git status --porcelain=v1 -b` probe with update-hint
-    # probing and config/workflow assembly to trim cold-start latency.
-    import threading
-
-    _git_state_holder: list[str | None] = [None]
-
-    def _compute_git_state_bg() -> None:
-        _git_state_holder[0] = _format_git_state(code_root)
-
-    _git_thread = threading.Thread(target=_compute_git_state_bg, daemon=True)
-    _git_thread.start()
+    active_for_wf = _rt.resolve_active_task(trellis_dir.parent, hook_input)
 
     # Load config for scope filtering and legacy detection
     is_mono, packages, scope_config, task_pkg, default_pkg = _load_trellis_config(
         trellis_dir,
         hook_input,
+        active=active_for_wf,
+        platform=platform,
     )
     allowed_pkgs = _resolve_spec_scope(is_mono, packages, scope_config, task_pkg, default_pkg)
 
@@ -1112,7 +1145,6 @@ def main():
 
     spec_index_paths = _collect_spec_index_paths(trellis_dir, allowed_pkgs)
 
-    active_for_wf = _rt.resolve_active_task(trellis_dir.parent, hook_input)
     active_task_dir: Path | None = (
         _resolve_task_dir(trellis_dir, active_for_wf.task_path)
         if active_for_wf.task_path
@@ -1164,7 +1196,8 @@ Trellis compact SessionStart context. Use it to orient the session; load details
     if legacy_warning:
         output.write(f"<migration-warning>\n{legacy_warning}\n</migration-warning>\n\n")
 
-    _git_thread.join(timeout=4)
+    if _git_thread is not None:
+        _git_thread.join(timeout=4)
     output.write("<current-state>\n")
     output.write(
         _build_compact_current_state(
@@ -1174,11 +1207,11 @@ Trellis compact SessionStart context. Use it to orient the session; load details
             code_root=code_root,
             has_local_trellis_path=has_local_trellis_path,
             git_state=_git_state_holder[0],
+            active=active_for_wf,
         )
     )
     output.write("\n</current-state>\n\n")
 
-    platform = _rt.detect_platform(hook_input)
     output.write("<trellis-workflow>\n")
     output.write(
         _build_workflow_overview(
@@ -1219,6 +1252,7 @@ Trellis compact SessionStart context. Use it to orient the session; load details
         hook_input,
         capabilities=capabilities,
         code_root=code_root,
+        active=active_for_wf,
     )
     output.write(f"<task-status>\n{task_status}\n</task-status>\n\n")
 

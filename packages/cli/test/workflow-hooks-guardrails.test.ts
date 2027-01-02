@@ -1178,4 +1178,160 @@ describe("workflow hooks, write guardrails, and cross-platform convergence", () 
     expect(out).toContain("SNOW_TASK_WF");
     expect(out).toContain(".trellis/workflows/task-snow.md excerpt");
   });
+
+  // -------------------------------------------------------------------------
+  // 16. Shared-hooks fast-path & linear workflow-state parser parity
+  // -------------------------------------------------------------------------
+  it("extracts [workflow-state:*] blocks linearly with exact regex parity and O(N) unclosed-tag handling", () => {
+    const wfHook = path.join(
+      TEMPLATES_ROOT,
+      "shared-hooks",
+      "inject-workflow-state.py",
+    );
+    const pyOut = execFileSync(
+      PYTHON_CMD,
+      [
+        "-c",
+        [
+          "import importlib.util, json, re, time",
+          `spec = importlib.util.spec_from_file_location('wf_state', ${JSON.stringify(wfHook)})`,
+          "mod = importlib.util.module_from_spec(spec)",
+          "spec.loader.exec_module(mod)",
+          "legacy_re = re.compile(r'\\[workflow-state:([A-Za-z0-9_-]+)\\]\\s*\\n(.*?)\\n\\s*\\[/workflow-state:\\1\\]', re.DOTALL)",
+          "def legacy(text):",
+          "    out = {}",
+          "    for m in legacy_re.finditer(text):",
+          "        body = m.group(2).strip()",
+          "        if body:",
+          "            out[m.group(1)] = body",
+          "    return out",
+          "cases = [",
+          "    '',",
+          "    '[workflow-state:planning]\\nhello\\n[/workflow-state:planning]',",
+          "    '[workflow-state:in-review]   \\nline1\\n\\nline2\\n   [/workflow-state:in-review]',",
+          "    '[workflow-state:a]\\n[/workflow-state:a]\\nhello\\n[/workflow-state:a]',",
+          "    '[workflow-state:a]\\nhello[/workflow-state:a]\\n[/workflow-state:a]',",
+          "    '[workflow-state:bad!id]\\nhello\\n[/workflow-state:bad!id]',",
+          "    '[workflow-state:foo\\n[workflow-state:bar]\\nok\\n[/workflow-state:bar]',",
+          "    '[workflow-state:a]\\n[workflow-state:b]\\ninner\\n[/workflow-state:b]\\n[/workflow-state:a]',",
+          "    '[workflow-state:dup]\\nfirst\\n[/workflow-state:dup]\\n[workflow-state:dup]\\n   \\n[/workflow-state:dup]',",
+          "    '[workflow-state:a] inline\\n[/workflow-state:a]',",
+          "    '[workflow-state:a]\\n\\n[/workflow-state:a]',",
+          "    '[workflow-state:]\\nempty\\n[/workflow-state:]',",
+          "]",
+          "mismatches = [i for i, c in enumerate(cases) if mod._extract_workflow_state_blocks(c) != legacy(c)]",
+          "t0 = time.perf_counter()",
+          "adv = mod._extract_workflow_state_blocks('[workflow-state:unclosed]\\nline\\n' * 5000)",
+          "adv_ms = (time.perf_counter() - t0) * 1000",
+          "print(json.dumps({'mismatches': mismatches, 'advEmpty': adv == {}, 'advFast': adv_ms < 200}))",
+        ].join("\n"),
+      ],
+      { encoding: "utf-8" },
+    );
+    expect(JSON.parse(pyOut.trim())).toEqual({
+      mismatches: [],
+      advEmpty: true,
+      advFast: true,
+    });
+  });
+
+  it("inject-subagent-context fast-exits even when cwd contains `trellis-` and skips cold subprocess import", () => {
+    const subagentHook = path.join(
+      TEMPLATES_ROOT,
+      "shared-hooks",
+      "inject-subagent-context.py",
+    );
+    const trellisPrefixedDir = path.join(tmpDir, "trellis-worktree-demo");
+    fs.mkdirSync(trellisPrefixedDir, { recursive: true });
+
+    const noopOut = execFileSync(PYTHON_CMD, [subagentHook], {
+      cwd: trellisPrefixedDir,
+      env: cleanEnv(),
+      input: JSON.stringify({
+        cwd: trellisPrefixedDir,
+        tool_name: "Read",
+        tool_input: { file_path: "src/index.ts" },
+      }),
+      encoding: "utf-8",
+    });
+    expect(noopOut).toBe("");
+
+    const importCheck = execFileSync(
+      PYTHON_CMD,
+      [
+        "-c",
+        [
+          "import importlib.util, json, sys",
+          `spec = importlib.util.spec_from_file_location('sub_mod', ${JSON.stringify(subagentHook)})`,
+          "mod = importlib.util.module_from_spec(spec)",
+          "spec.loader.exec_module(mod)",
+          "print(json.dumps({'subprocess': 'subprocess' in sys.modules, 'shlex': 'shlex' in sys.modules}))",
+        ].join("\n"),
+      ],
+      { encoding: "utf-8" },
+    );
+    expect(JSON.parse(importCheck.trim())).toEqual({
+      subprocess: false,
+      shlex: false,
+    });
+  });
+
+  it("session-start reuses common.git.main_worktree_root on linked worktrees and uses --no-optional-locks to avoid index write locks", () => {
+    copyTrellisFixture(tmpDir);
+    const wtDir = path.join(tmpDir, "linked-wt");
+    execFileSync("git", ["init", "-b", "main"], { cwd: tmpDir, stdio: "ignore" });
+    execFileSync("git", ["config", "user.email", "test@example.com"], {
+      cwd: tmpDir,
+      stdio: "ignore",
+    });
+    execFileSync("git", ["config", "user.name", "Test"], {
+      cwd: tmpDir,
+      stdio: "ignore",
+    });
+    fs.writeFileSync(path.join(tmpDir, "README.md"), "# demo\n", "utf-8");
+    execFileSync("git", ["add", "."], { cwd: tmpDir, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: tmpDir, stdio: "ignore" });
+    execFileSync("git", ["worktree", "add", "-b", "wt-demo", wtDir], {
+      cwd: tmpDir,
+      stdio: "ignore",
+    });
+
+    const ssHook = path.join(TEMPLATES_ROOT, "shared-hooks", "session-start.py");
+    const pyOut = execFileSync(
+      PYTHON_CMD,
+      [
+        "-c",
+        [
+          "import importlib.util, json",
+          "from pathlib import Path",
+          `spec = importlib.util.spec_from_file_location('ss_mod', ${JSON.stringify(ssHook)})`,
+          "mod = importlib.util.module_from_spec(spec)",
+          "spec.loader.exec_module(mod)",
+          "captured = []",
+          "orig_run_git = mod._run_git",
+          "def spy_git(root, args):",
+          "    captured.append(args)",
+          "    return orig_run_git(root, args)",
+          "mod._run_git = spy_git",
+          "fallback_called = [False]",
+          "def spy_probe(cur):",
+          "    fallback_called[0] = True",
+          "    return None",
+          "mod._rt.probe_linked_main_worktree = spy_probe",
+          `wt = Path(${JSON.stringify(wtDir)}).resolve()`,
+          `main = Path(${JSON.stringify(tmpDir)}).resolve()`,
+          "git_line = mod._format_git_state(wt)",
+          "matched = mod._find_worktree_matching_task(main / '.trellis', wt)",
+          "print(json.dumps({'gitLine': git_line, 'args': captured, 'fallbackCalled': fallback_called[0], 'matched': matched}))",
+        ].join("\n"),
+      ],
+      { encoding: "utf-8" },
+    );
+    expect(JSON.parse(pyOut.trim())).toEqual({
+      gitLine: "Git: branch wt-demo; clean.",
+      args: [["--no-optional-locks", "status", "--porcelain=v1", "-b"]],
+      fallbackCalled: false,
+      matched: null,
+    });
+  });
 });

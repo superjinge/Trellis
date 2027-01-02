@@ -76,7 +76,9 @@ if __name__ == "__main__" and os.name != "nt":
                 _pre_raw = ""
         _pre_low = _pre_raw.lower()
         if (
-            "trellis-" not in _pre_low
+            "trellis-implement" not in _pre_low
+            and "trellis-check" not in _pre_low
+            and "trellis-research" not in _pre_low
             and "swarm" not in _pre_low
             and "subagentstart" not in _pre_low
         ):
@@ -115,8 +117,6 @@ warnings.filterwarnings("ignore")
 
 import json
 import re
-import shlex
-import subprocess
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -152,6 +152,8 @@ AGENTS_ALL = (AGENT_IMPLEMENT, AGENT_CHECK, AGENT_RESEARCH)
 
 
 def _current_git_branch(repo_dir: Path) -> str | None:
+    import subprocess
+
     try:
         res = subprocess.run(
             ["git", "-c", "i18n.logOutputEncoding=UTF-8", "branch", "--show-current"],
@@ -1099,6 +1101,8 @@ def _build_worktree_context_block(
 ) -> str | None:
     if not worktree_path:
         return None
+    import shlex
+
     quoted_wt = shlex.quote(worktree_path)
     lines = [
         "=== Target Worktree ===",
