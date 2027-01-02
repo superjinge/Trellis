@@ -214,6 +214,23 @@ function slimFromChatMessage(
   return { nodeId, parentNodeId, createdAt };
 }
 
+const SESSION_LIST_COLUMNS = [
+  "id",
+  "hidden",
+  "working_directory",
+  "created_at",
+  "last_activity_at",
+  "title",
+] as const;
+const SESSION_CHAIN_COLUMNS = ["id", "main_chain_id"] as const;
+const NODE_COLUMNS = [
+  "session_id",
+  "node_id",
+  "parent_node_id",
+  "chat_message",
+  "created_at",
+] as const;
+
 /**
  * Parse message_nodes inside the scan visitor and never retain a raw row. A
  * live `chat_message` column is ~200 MB of TEXT; holding it next to the
@@ -233,7 +250,7 @@ function scanMessageNodes(
   ]);
   let checkedRowShape = false;
 
-  scanAndDiscard(db, NODE_TABLE, (row) => {
+  const visitNodeRow = (row: SqliteRow): void => {
     if (!checkedRowShape) {
       checkedRowShape = true;
       requireRowColumns(row, NODE_TABLE, [
@@ -260,18 +277,38 @@ function scanMessageNodes(
     bundle.nodes.push(
       slimFromChatMessage(nodeId, parentNodeId, createdAt, row.chat_message),
     );
-  });
+  };
+
+  const indexedRows =
+    sessionId !== undefined
+      ? db.scanIndexPrefix(
+          NODE_TABLE,
+          ["session_id"],
+          [sessionId],
+          NODE_COLUMNS,
+        )
+      : null;
+  if (indexedRows !== null) {
+    for (const row of indexedRows) visitNodeRow(row);
+  } else {
+    scanAndDiscard(db, NODE_TABLE, visitNodeRow, NODE_COLUMNS);
+  }
 }
 
 function attachMainChainIds(db: SqliteReadOnly, store: DevinSessionStore): void {
   const table = findTable(db, SESSION_TABLE);
   requireColumns(table, ["id", "main_chain_id"]);
-  scanAndDiscard(db, SESSION_TABLE, (row) => {
-    const id = typeof row.id === "string" ? row.id : "";
-    if (!id) return;
-    const bundle = store.bundles.get(id);
-    if (bundle) bundle.mainChainId = asFiniteNumber(row.main_chain_id);
-  });
+  scanAndDiscard(
+    db,
+    SESSION_TABLE,
+    (row) => {
+      const id = typeof row.id === "string" ? row.id : "";
+      if (!id) return;
+      const bundle = store.bundles.get(id);
+      if (bundle) bundle.mainChainId = asFiniteNumber(row.main_chain_id);
+    },
+    SESSION_CHAIN_COLUMNS,
+  );
 }
 
 function loadStore(
@@ -384,7 +421,9 @@ export function devinListSessions(
     (db) => {
       const table = findTable(db, SESSION_TABLE);
       requireColumns(table, ["id", "working_directory", "created_at"]);
-      const scanned = db.scanTable(SESSION_TABLE);
+      const scanned = db.scanTable(SESSION_TABLE, {
+        columns: SESSION_LIST_COLUMNS,
+      });
       if (scanned[0]) {
         requireRowColumns(scanned[0], SESSION_TABLE, [
           "id",

@@ -808,4 +808,50 @@ describe.skipIf(!DEVIN_PY)("devin adapter", () => {
       releaseDevinSessionStore();
     }
   });
+
+  it("extracts cleanly with a session_id index and skips unprojected overflow columns", () => {
+    const dbPath = devinCliDbPath();
+    if (!dbPath) throw new Error("devin db path unresolved");
+    buildDevinDb({
+      sessions: [
+        { id: "s1", working_directory: "/p", main_chain_id: 2 },
+        { id: "s2", working_directory: "/p", main_chain_id: 1 },
+      ],
+      nodes: [
+        {
+          session_id: "s1",
+          node_id: 1,
+          parent_node_id: null,
+          chat: userChat("indexed alpha"),
+        },
+        {
+          session_id: "s1",
+          node_id: 2,
+          parent_node_id: 1,
+          chat: asstChat("indexed beta"),
+        },
+        {
+          session_id: "s2",
+          node_id: 1,
+          parent_node_id: null,
+          chat: userChat("other session"),
+        },
+      ],
+    });
+    runPython(
+      `import sqlite3
+db = sqlite3.connect(${JSON.stringify(dbPath)})
+db.execute("CREATE INDEX idx_message_nodes_session_id ON message_nodes(session_id)")
+db.execute("ALTER TABLE message_nodes ADD COLUMN extra_blob TEXT DEFAULT ''")
+db.execute("UPDATE message_nodes SET extra_blob = ?", ("X" * 20000,))
+db.commit()
+db.close()
+`,
+    );
+    expect(devinExtractDialogue(dvSession("s1")).map((t) => t.text)).toEqual([
+      "indexed alpha",
+      "indexed beta",
+    ]);
+    expect(devinExtractDialogue(dvSession("missing"))).toEqual([]);
+  });
 });
