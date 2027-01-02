@@ -12,7 +12,9 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
-const DEFAULT_RETRY_INTERVAL_MS = 25;
+const INITIAL_RETRY_MS = 0.25;
+const MAX_RETRY_MS = 8;
+const LIVE_HOLDER_RECHECK_MS = 25;
 const DEFAULT_MAX_WAIT_MS = 5000;
 const LINK_FALLBACK_CODES: ReadonlySet<string> = new Set([
   "ENOSYS",
@@ -54,7 +56,7 @@ function readLockHolder(lockFile: string): {
 } {
   let raw: string | null = null;
   try {
-    raw = fs.readFileSync(lockFile, "utf-8").trim();
+    raw = readLockTokenSync(lockFile);
   } catch {
     raw = null;
   }
@@ -71,12 +73,29 @@ function writeTokenExclusive(filePath: string, token: string, mode: number): voi
   }
 }
 
+function ensureDirAndWriteToken(
+  dir: string,
+  filePath: string,
+  token: string,
+  mode: number,
+): void {
+  try {
+    writeTokenExclusive(filePath, token, mode);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+      fs.mkdirSync(dir, { recursive: true });
+      writeTokenExclusive(filePath, token, mode);
+      return;
+    }
+    throw err;
+  }
+}
+
 export function tryAcquireLockSync(
   lockFile: string,
   opts?: { mode?: number },
 ): TryAcquireLockResult {
   const dir = path.dirname(lockFile);
-  fs.mkdirSync(dir, { recursive: true });
   const mode = opts?.mode ?? 0o644;
   const nonce = crypto.randomBytes(6).toString("hex");
   const token = `${process.pid}:${nonce}`;
@@ -86,7 +105,7 @@ export function tryAcquireLockSync(
   );
 
   try {
-    writeTokenExclusive(tmp, token, mode);
+    ensureDirAndWriteToken(dir, tmp, token, mode);
     try {
       fs.linkSync(tmp, lockFile);
       return { acquired: true, token };
@@ -183,8 +202,13 @@ export async function acquireLock(
   opts: AcquireLockOptions = {},
 ): Promise<string> {
   const maxWaitMs = opts.maxWaitMs ?? DEFAULT_MAX_WAIT_MS;
-  const interval = opts.retryIntervalMs ?? DEFAULT_RETRY_INTERVAL_MS;
+  const fixedInterval = opts.retryIntervalMs;
   const deadline = Date.now() + maxWaitMs;
+  let backoffMs = INITIAL_RETRY_MS;
+  let attempt = 0;
+  let nullRawRetries = 0;
+  let lastLiveHolderRaw: string | null = null;
+  let lastLivenessCheckAt = 0;
 
   while (true) {
     const res = tryAcquireLockSync(lockFile, {
@@ -192,20 +216,78 @@ export async function acquireLock(
     });
     if (res.acquired) return res.token;
 
-    if (stealStaleLockSync(lockFile)) continue;
+    const now = Date.now();
+    // Lock disappeared between linkSync(EEXIST) and readLockHolder; retry
+    // immediately before falling back to backoff.
+    if (res.raw === null && res.holderPid === null && nullRawRetries < 2) {
+      nullRawRetries += 1;
+      if (now >= deadline) {
+        throw new Error(
+          `Failed to acquire lock ${lockFile} within ${maxWaitMs}ms`,
+        );
+      }
+      continue;
+    }
+    nullRawRetries = 0;
+
+    // Cache live-holder liveness briefly so sub-ms retries do not hammer
+    // readFileSync + kill(pid, 0) every tick for the same live holder.
+    const sameLiveHolder =
+      res.holderPid !== null &&
+      res.raw !== null &&
+      res.raw === lastLiveHolderRaw &&
+      now - lastLivenessCheckAt < LIVE_HOLDER_RECHECK_MS;
+
+    if (!sameLiveHolder) {
+      if (res.holderPid !== null && pidAlive(res.holderPid)) {
+        lastLiveHolderRaw = res.raw;
+        lastLivenessCheckAt = now;
+      } else {
+        lastLiveHolderRaw = null;
+        lastLivenessCheckAt = 0;
+        if (stealStaleLockSync(lockFile)) continue;
+      }
+    }
 
     if (Date.now() >= deadline) {
       throw new Error(
         `Failed to acquire lock ${lockFile} within ${maxWaitMs}ms`,
       );
     }
-    await sleep(interval);
+
+    if (fixedInterval !== undefined) {
+      await sleep(fixedInterval);
+    } else if (attempt === 0) {
+      attempt += 1;
+      await immediate();
+    } else {
+      const jittered = backoffMs * (0.5 + Math.random());
+      backoffMs = Math.min(MAX_RETRY_MS, backoffMs * 2);
+      attempt += 1;
+      await sleep(jittered);
+    }
   }
+}
+
+const LOCK_READ_BUF_BYTES = 64;
+
+function readLockTokenSync(lockFile: string): string {
+  const fd = fs.openSync(lockFile, "r");
+  try {
+    const buf = Buffer.allocUnsafe(LOCK_READ_BUF_BYTES);
+    const n = fs.readSync(fd, buf, 0, LOCK_READ_BUF_BYTES, 0);
+    if (n < LOCK_READ_BUF_BYTES) {
+      return buf.toString("utf-8", 0, n).trim();
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  return fs.readFileSync(lockFile, "utf-8").trim();
 }
 
 export function releaseLock(lockFile: string, expectedToken?: string): void {
   try {
-    const content = fs.readFileSync(lockFile, "utf-8").trim();
+    const content = readLockTokenSync(lockFile);
     const matches =
       expectedToken !== undefined
         ? content === expectedToken
@@ -229,6 +311,10 @@ export async function withLock<T>(
   } finally {
     releaseLock(lockFile, token);
   }
+}
+
+function immediate(): Promise<void> {
+  return new Promise((r) => setImmediate(r));
 }
 
 function sleep(ms: number): Promise<void> {
