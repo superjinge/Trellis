@@ -70,7 +70,6 @@ export interface ChannelHeadTailSummary {
 
 const HEAD_TAIL_LIMIT = 16;
 const SUMMARY_SCAN_CHUNK_BYTES = 256 * 1024;
-const FULL_LINE_COUNT_THRESHOLD_BYTES = 256 * 1024;
 const CHANNEL_NEEDLE = Buffer.from("channel", "ascii");
 const ESCAPED_U_NEEDLE = Buffer.from("\\u", "ascii");
 const TITLE_NEEDLE = Buffer.from("title", "ascii");
@@ -240,7 +239,10 @@ function scanChannelTitleAndLines(
               tail.includes(CHANNEL_NEEDLE) ||
               tail.includes(ESCAPED_U_NEEDLE)
             ) {
-              pendingLineStart = chunkOffset + lineStart;
+              pendingLineStart =
+                scanStart === 0 && lineStart === 0
+                  ? prevLineStart
+                  : chunkOffset + lineStart;
             }
           }
         }
@@ -332,26 +334,18 @@ export async function summarizeChannelHeadTail(
     totalEvents = events.length;
   } else {
     metadata = first ? reduceChannelMetadata([first]) : { type: "chat" };
-    const contiguousFromOne =
-      first !== null &&
-      first.seq === 1 &&
-      tailLast !== null &&
-      tailLast.seq === lastSeq &&
-      isStrictlyConsecutive(tail);
-    const needLineCount =
-      !contiguousFromOne || fileBytes <= FULL_LINE_COUNT_THRESHOLD_BYTES;
     const scan = scanChannelTitleAndLines(
       eventsPath(opts.channel, ref.project),
       fileBytes,
       metadata.title,
-      needLineCount,
+      true,
     );
     metadata = {
       ...metadata,
       ...(scan.title !== undefined ? { title: scan.title } : {}),
     };
     if (scan.title === undefined) delete metadata.title;
-    totalEvents = needLineCount ? scan.lineCount : lastSeq;
+    totalEvents = scan.lineCount;
   }
 
   return {

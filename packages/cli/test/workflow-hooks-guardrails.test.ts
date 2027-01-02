@@ -1334,4 +1334,29 @@ describe("workflow hooks, write guardrails, and cross-platform convergence", () 
       matched: null,
     });
   });
+
+  it("extracts workflow-state blocks in linear time with repeated unclosed opens and inline close tokens", () => {
+    const hookPath = path.join(TEMPLATES_ROOT, "shared-hooks", "inject-workflow-state.py");
+    const pyOut = execFileSync(
+      PYTHON_CMD,
+      [
+        "-c",
+        [
+          "import importlib.util, json, time",
+          `spec = importlib.util.spec_from_file_location('iws_mod', ${JSON.stringify(hookPath)})`,
+          "mod = importlib.util.module_from_spec(spec)",
+          "spec.loader.exec_module(mod)",
+          "doc = ('[workflow-state:a]\\nbody\\n' * 500) + 'prose [/workflow-state:a]\\n'",
+          "t0 = time.perf_counter()",
+          "res = mod._extract_workflow_state_blocks(doc)",
+          "ms = (time.perf_counter() - t0) * 1000.0",
+          "print(json.dumps({'blocks': res, 'ms': round(ms, 3)}))",
+        ].join("\n"),
+      ],
+      { encoding: "utf-8" },
+    );
+    const parsed = JSON.parse(pyOut.trim()) as { blocks: Record<string, string>; ms: number };
+    expect(parsed.blocks).toEqual({});
+    expect(parsed.ms).toBeLessThan(50);
+  });
 });

@@ -193,12 +193,10 @@ def _extract_workflow_state_blocks(content: str) -> dict[str, str]:
         search_from = first_nl + 1
         matched_end = -1
         matched_body = ""
-        found_any_close = False
         while True:
             close_idx = content.find(close_tag, search_from)
             if close_idx == -1:
                 break
-            found_any_close = True
             last_nl = content.rfind("\n", first_nl + 1, close_idx)
             if last_nl != -1:
                 gap = content[last_nl + 1 : close_idx]
@@ -209,8 +207,7 @@ def _extract_workflow_state_blocks(content: str) -> dict[str, str]:
             search_from = close_idx + len(close_tag)
 
         if matched_end == -1:
-            if not found_any_close:
-                missing_close.add(status)
+            missing_close.add(status)
             pos = id_end + 1
             continue
 

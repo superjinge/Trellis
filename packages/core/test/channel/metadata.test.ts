@@ -445,5 +445,77 @@ describe("reduceChannelMetadata", () => {
         lastEventKind: "message",
       });
     });
+
+    it("preserves title line start across 3x256KB chunks with no newline in middle chunk", async () => {
+      await createChannel({ channel: "three-chunk-title", by: "main", type: "chat" });
+      const file = eventsPath("three-chunk-title");
+      const chunk = 256 * 1024;
+      const headSize = fs.statSync(file).size;
+      const prefix = JSON.stringify({
+        seq: 2,
+        ts: "2027-01-01T00:00:01.000Z",
+        kind: "message",
+        by: "main",
+        text: "h".repeat(chunk - headSize - 200),
+      }) + "\n";
+      fs.appendFileSync(file, prefix);
+      const startOfLong = fs.statSync(file).size;
+      expect(startOfLong).toBeLessThan(chunk);
+      // Place "title" in chunk 1, pad past 256KB into chunk 2 with NO newline,
+      // place "kind":"channel" mid-chunk 2, and close the line in chunk 3.
+      const part1 = `{"seq":3,"ts":"2027-01-01T00:00:02.000Z","action":"title","title":"Three Chunk Title","pad":"`;
+      const padToChunk2Mid = Math.max(100, chunk + 10000 - startOfLong - Buffer.byteLength(part1));
+      const afterKindPad = chunk + 20000;
+      const longTitleLine =
+        part1 +
+        "a".repeat(padToChunk2Mid) +
+        `","kind":"channel","tail":"` +
+        "b".repeat(afterKindPad) +
+        `"}\n`;
+      expect(startOfLong + Buffer.byteLength(longTitleLine)).toBeGreaterThan(chunk * 2);
+      fs.appendFileSync(file, longTitleLine);
+
+      const tailLines: string[] = [];
+      for (let seq = 4; seq <= 35; seq++) {
+        tailLines.push(
+          JSON.stringify({
+            seq,
+            ts: "2027-01-01T00:00:03.000Z",
+            kind: "message",
+            by: "main",
+            text: `after-${seq}`,
+          }),
+        );
+      }
+      fs.appendFileSync(file, tailLines.join("\n") + "\n");
+
+      const summary = await summarizeChannelHeadTail({ channel: "three-chunk-title" });
+      expect(summary?.title).toBe("Three Chunk Title");
+      expect(summary?.totalEvents).toBe(35);
+    });
+
+    it("counts exact totalEvents on >256KB log with internal seq gap and consecutive tail", async () => {
+      await createChannel({ channel: "big-gap", by: "main", type: "chat" });
+      const file = eventsPath("big-gap");
+      const lines: string[] = [];
+      const pad = "z".repeat(260);
+      // seq 1 exists from createChannel; skip seq 2..10 (9 missing), then write seq 11..1000 (990 lines).
+      for (let seq = 11; seq <= 1000; seq++) {
+        lines.push(
+          JSON.stringify({
+            seq,
+            ts: "2027-01-01T00:00:01.000Z",
+            kind: "message",
+            by: "main",
+            text: `${seq}-${pad}`,
+          }),
+        );
+      }
+      fs.appendFileSync(file, lines.join("\n") + "\n");
+      expect(fs.statSync(file).size).toBeGreaterThan(256 * 1024);
+
+      const summary = await summarizeChannelHeadTail({ channel: "big-gap" });
+      expect(summary?.totalEvents).toBe(991);
+    });
   });
 });
