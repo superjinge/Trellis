@@ -88,6 +88,8 @@ const WARN_COMPACTION_UNRECOVERABLE = "grok-compaction-unrecoverable";
 function* grokSessionDirs(f: MemFilter): Generator<{
   projectDir: string;
   sessionDir: string;
+  filePath: string;
+  statMtime: Date;
 }> {
   if (!fs.existsSync(GROK_SESSIONS)) return;
   let projects: fs.Dirent[];
@@ -114,16 +116,22 @@ function* grokSessionDirs(f: MemFilter): Generator<{
     for (const session of sessions) {
       if (!session.isDirectory()) continue;
       const sessionDir = path.join(projectDir, session.name);
-      if (!fs.existsSync(path.join(sessionDir, CHAT_HISTORY))) continue;
-      yield { projectDir, sessionDir };
+      const filePath = path.join(sessionDir, CHAT_HISTORY);
+      let stat: fs.Stats;
+      try {
+        stat = fs.statSync(filePath);
+      } catch {
+        continue;
+      }
+      if (!stat.isFile()) continue;
+      yield { projectDir, sessionDir, filePath, statMtime: stat.mtime };
     }
   }
 }
 
 export function grokListSessions(f: MemFilter): MemSessionInfo[] {
   const out: MemSessionInfo[] = [];
-  for (const { projectDir, sessionDir } of grokSessionDirs(f)) {
-    const filePath = path.join(sessionDir, CHAT_HISTORY);
+  for (const { projectDir, sessionDir, filePath, statMtime } of grokSessionDirs(f)) {
     const summary = readJsonFile<GrokSummary>(
       path.join(sessionDir, "summary.json"),
     );
@@ -134,14 +142,7 @@ export function grokListSessions(f: MemFilter): MemSessionInfo[] {
     if (f.cwd && !sameProject(cwd, f.cwd)) continue;
 
     const created = summary?.created_at;
-    let updated = summary?.updated_at;
-    if (!updated) {
-      try {
-        updated = fs.statSync(filePath).mtime.toISOString();
-      } catch {
-        updated = undefined;
-      }
-    }
+    const updated = summary?.updated_at ?? statMtime.toISOString();
     if (!inRangeOverlap(created, updated, f)) continue;
 
     const title = summary?.session_summary?.trim() ?? "";

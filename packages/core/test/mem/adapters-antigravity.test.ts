@@ -597,5 +597,124 @@ db.close()
       expect(warnings).toEqual([]);
       expect(sessions.map((s) => s.id)).toEqual(["conv-parent-only"]);
     });
+
+    it("resolves updated timestamp past 16 KB of trailing GENERIC steps when DB supplies workspaces", () => {
+      seedSummaryDb(`
+db.execute("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?)", ("conv-long-tail", "Long Tail DB Title", ${JSON.stringify(JSON.stringify([pathToFileURL(projectDir).href]))}, "", 0))
+`);
+      const entries: object[] = [
+        {
+          step_index: 1,
+          type: "USER_INPUT",
+          created_at: "2026-12-30T01:00:00Z",
+          content: "<USER_REQUEST>Initial prompt</USER_REQUEST>",
+        },
+        {
+          step_index: 2,
+          type: "PLANNER_RESPONSE",
+          created_at: "2026-12-30T01:05:00Z",
+          content: "Final dialogue reply before noisy generic tail.",
+        },
+      ];
+      for (let i = 3; i < 40; i++) {
+        entries.push({
+          step_index: i,
+          type: "GENERIC",
+          created_at: "2026-12-30T02:00:00Z",
+          content: "x".repeat(800),
+        });
+      }
+      writeTranscript("conv-long-tail", entries);
+
+      const sessions = antigravityListSessions({ cwd: projectDir });
+      const found = sessions.find((s) => s.id === "conv-long-tail");
+      expect(found).toBeDefined();
+      expect(found?.title).toBe("Initial prompt");
+      expect(found?.created).toBe("2026-12-30T01:00:00Z");
+      expect(found?.updated).toBe("2026-12-30T01:05:00Z");
+      expect(found?.cwd).toBe(path.resolve(projectDir));
+    });
+
+    it("projects only catalog columns and ignores extra large columns in conversation_summaries", () => {
+      const targetFile = path.join(projectDir, "proj.ts");
+      fs.writeFileSync(targetFile, "export const p = 1;\n");
+      seedSummaryDb(
+        `
+db.execute("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)", ("conv-wide-row", "Wide Row", ${JSON.stringify(JSON.stringify([pathToFileURL(projectDir).href]))}, "", 0, "Z" * 20000))
+`,
+        `CREATE TABLE conversation_summaries (
+          conversation_id TEXT PRIMARY KEY,
+          title TEXT NOT NULL DEFAULT '',
+          workspace_uris TEXT NOT NULL DEFAULT '[]',
+          parent_conversation_id TEXT NOT NULL DEFAULT '',
+          nesting_depth INTEGER NOT NULL DEFAULT 0,
+          unused_blob TEXT NOT NULL DEFAULT ''
+        )`,
+      );
+      writeTranscript("conv-wide-row", [
+        {
+          step_index: 1,
+          type: "USER_INPUT",
+          created_at: "2026-12-30T03:00:00Z",
+          content: "<USER_REQUEST>Wide row test</USER_REQUEST>",
+        },
+      ]);
+
+      const warnings: MemWarning[] = [];
+      const sessions = antigravityListSessions({ cwd: projectDir }, warnings);
+      expect(warnings).toEqual([]);
+      expect(sessions.map((s) => s.id)).toEqual(["conv-wide-row"]);
+    });
+  });
+
+  it("votes fallback cwd across files larger than 16 KB when summary DB lacks workspaces", () => {
+    const otherRepo = path.join(tmpRoot, "minor-repo");
+    fs.mkdirSync(path.join(otherRepo, ".git"), { recursive: true });
+    const otherFile = path.join(otherRepo, "other.ts");
+    const mainFile = path.join(projectDir, "src", "winner.ts");
+    fs.mkdirSync(path.dirname(mainFile), { recursive: true });
+    fs.writeFileSync(otherFile, "export const o = 0;\n");
+    fs.writeFileSync(mainFile, "export const w = 1;\n");
+
+    const entries: object[] = [
+      {
+        step_index: 1,
+        type: "USER_INPUT",
+        created_at: "2026-12-30T04:00:00Z",
+        content: "<USER_REQUEST>Large fallback cwd file</USER_REQUEST>",
+      },
+      {
+        step_index: 2,
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-12-30T04:01:00Z",
+        tool_calls: [{ name: "read_file", args: { Path: JSON.stringify(otherFile) } }],
+      },
+    ];
+    for (let i = 3; i < 35; i++) {
+      entries.push({
+        step_index: i,
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-12-30T04:02:00Z",
+        content: "y".repeat(700),
+      });
+    }
+    entries.push(
+      {
+        step_index: 35,
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-12-30T04:05:00Z",
+        tool_calls: [
+          { name: "read_file", args: { Path: JSON.stringify(mainFile) } },
+          { name: "read_file", args: { Path: JSON.stringify(mainFile) } },
+        ],
+      },
+    );
+    writeTranscript("conv-fallback-large", entries);
+
+    const sessions = antigravityListSessions({ cwd: projectDir });
+    const found = sessions.find((s) => s.id === "conv-fallback-large");
+    expect(found).toBeDefined();
+    expect(found?.cwd).toBe(path.resolve(projectDir));
+    expect(found?.updated).toBe("2026-12-30T04:05:00Z");
   });
 });

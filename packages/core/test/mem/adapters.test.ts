@@ -239,6 +239,25 @@ describe("claudeListSessions / claudeExtractDialogue", () => {
     expect(found?.cwd).toBe(projectCwd);
   });
 
+  it("merges first-line timestamp and later cwd in a single head scan", () => {
+    writeJsonl(sessionFile, [
+      {
+        type: "system",
+        timestamp: "2026-04-15T07:30:00Z",
+      },
+      {
+        type: "user",
+        cwd: projectCwd,
+        message: { role: "user", content: "hello" },
+      },
+    ]);
+    const found = claudeListSessions(mkFilter()).find(
+      (s) => s.id === sessionId,
+    );
+    expect(found?.cwd).toBe(projectCwd);
+    expect(found?.created).toBe("2026-04-15T07:30:00Z");
+  });
+
   it("filters by --since (excludes sessions whose entire lifetime predates the window)", () => {
     writeJsonl(sessionFile, [
       {
@@ -1452,6 +1471,126 @@ describe("piListSessions / piExtractDialogue", () => {
       "Explicit Pi Title",
     );
     expect(found.find((s) => s.id === emptyId)).toBeUndefined();
+  });
+
+  it("recovers mid-file session_info renames (including reordered keys) and tail timestamps past 64 KB", () => {
+    const midId = "018f0000-pi-mid-rename";
+    const midFile = nodePath.join(projectDir, `2026-06-18_${midId}.jsonl`);
+    const entries: unknown[] = [
+      {
+        type: "session",
+        version: 3,
+        id: midId,
+        timestamp: "2026-06-18T12:00:00.000Z",
+        cwd: projectCwd,
+      },
+      {
+        type: "message",
+        id: "sys1",
+        parentId: null,
+        timestamp: "2026-06-18T12:00:00.500Z",
+        message: { role: "system", content: "S".repeat(24000) },
+      },
+      {
+        type: "message",
+        id: "u1",
+        parentId: "sys1",
+        timestamp: "2026-06-18T12:00:01.000Z",
+        message: {
+          role: "user",
+          content: [
+            { type: "text", text: "Title from image turn" },
+            {
+              type: "image",
+              data: "A".repeat(24000),
+              mimeType: "image/png",
+            },
+          ],
+        },
+      },
+    ];
+    for (let i = 0; i < 40; i++) {
+      entries.push({
+        type: "message",
+        id: `pad-a-${i}`,
+        parentId: "u1",
+        timestamp: "2026-06-18T12:01:00.000Z",
+        message: { role: "toolResult", content: [{ type: "text", text: "x".repeat(1200) }] },
+      });
+    }
+    // Reordered keys in the middle of the file must still be detected.
+    entries.push({
+      id: "n-mid",
+      parentId: "u1",
+      type: "session_info",
+      timestamp: "2026-06-18T12:02:00.000Z",
+      name: "Mid-file Renamed Pi Title",
+    });
+    entries.push({
+      type: "message",
+      id: "last-asst",
+      parentId: "n-mid",
+      timestamp: "2026-06-18T12:05:00.000Z",
+      message: {
+        role: "assistant",
+        content: [{ type: "text", text: "Final assistant answer" }],
+      },
+    });
+    // Push last assistant message > 64 KB before EOF via toolResult lines.
+    for (let i = 0; i < 60; i++) {
+      entries.push({
+        type: "message",
+        id: `pad-b-${i}`,
+        parentId: "last-asst",
+        timestamp: "2026-06-18T12:09:00.000Z",
+        message: { role: "toolResult", content: [{ type: "text", text: "y".repeat(1200) }] },
+      });
+    }
+    writeJsonl(midFile, entries);
+
+    const found = piListSessions(mkFilter({ cwd: projectCwd })).find(
+      (s) => s.id === midId,
+    );
+    expect(found).toBeDefined();
+    expect(found?.title).toBe("Mid-file Renamed Pi Title");
+    expect(found?.updated).toBe("2026-06-18T12:05:00.000Z");
+  });
+
+  it("extracts fallback title from a >16 KB user message with a large base64 image block", () => {
+    const imgId = "018f0000-pi-img-title";
+    const imgFile = nodePath.join(projectDir, `2026-06-18_${imgId}.jsonl`);
+    writeJsonl(imgFile, [
+      {
+        type: "session",
+        version: 3,
+        id: imgId,
+        timestamp: "2026-06-18T13:00:00.000Z",
+        cwd: projectCwd,
+      },
+      {
+        type: "message",
+        id: "u1",
+        parentId: null,
+        timestamp: "2026-06-18T13:00:01.000Z",
+        message: {
+          role: "user",
+          content: [
+            { type: "text", text: "Fix button alignment" },
+            {
+              type: "image",
+              data: "B".repeat(30000),
+              mimeType: "image/png",
+            },
+          ],
+        },
+      },
+    ]);
+
+    const found = piListSessions(mkFilter({ cwd: projectCwd })).find(
+      (s) => s.id === imgId,
+    );
+    expect(found).toBeDefined();
+    expect(found?.title).toBe("Fix button alignment");
   });
 });
 

@@ -4,19 +4,24 @@
  */
 
 import { listAll, resolveFilter, WIDE_LIMIT } from "./sessions.js";
-import {
-  MEM_SOURCE_KINDS,
-  type ListMemProjectsOptions,
-  type MemProjectSummary,
-  type MemSourceKind,
-  type MemWarning,
+import type {
+  ListMemProjectsOptions,
+  MemProjectSummary,
+  MemSourceKind,
+  MemWarning,
 } from "./types.js";
 
 function emptyByPlatform(): Record<MemSourceKind, number> {
-  return Object.fromEntries(MEM_SOURCE_KINDS.map((kind) => [kind, 0])) as Record<
-    MemSourceKind,
-    number
-  >;
+  return {
+    antigravity: 0,
+    claude: 0,
+    codex: 0,
+    devin: 0,
+    grok: 0,
+    opencode: 0,
+    pi: 0,
+    zcode: 0,
+  };
 }
 
 /**
@@ -52,7 +57,7 @@ export function listMemProjects(
     if (ts > agg.last_active) agg.last_active = ts;
   }
 
-  return [...byCwd.values()].sort((a, b) =>
-    b.last_active.localeCompare(a.last_active),
+  return Array.from(byCwd.values()).sort((a, b) =>
+    b.last_active > a.last_active ? 1 : b.last_active < a.last_active ? -1 : 0,
   );
 }

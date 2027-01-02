@@ -142,6 +142,12 @@ export function codexListSessions(f: MemFilter): MemSessionInfo[] {
         ).toISOString()
       : undefined;
 
+    let statMtime: Date | undefined;
+    if (f.since) {
+      statMtime = fs.statSync(file).mtime;
+      if (statMtime.getTime() < f.since.getTime()) continue;
+    }
+
     const first = readJsonlFirst<CodexEvent>(file);
     const meta = first?.payload;
     const id = meta?.id ?? m?.[2] ?? base;
@@ -149,7 +155,7 @@ export function codexListSessions(f: MemFilter): MemSessionInfo[] {
     const created = first?.timestamp ?? tsFromName ?? "";
 
     if (f.cwd && !sameProject(cwd, f.cwd)) continue;
-    const updated = fs.statSync(file).mtime.toISOString();
+    const updated = (statMtime ?? fs.statSync(file).mtime).toISOString();
     if (!inRangeOverlap(created, updated, f)) continue;
 
     out.push({

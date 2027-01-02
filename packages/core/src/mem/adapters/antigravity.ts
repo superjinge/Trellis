@@ -18,7 +18,7 @@ import { fileURLToPath } from "node:url";
 
 import { isBootstrapTurn, stripInjectionTags } from "../dialogue.js";
 import { inRangeOverlap, sameProject } from "../filter.js";
-import { readJsonl } from "../internal/jsonl.js";
+import { readJsonl, readJsonlTail } from "../internal/jsonl.js";
 import { antigravityBrainRoots } from "../internal/paths.js";
 import {
   declaresColumn,
@@ -111,8 +111,217 @@ function normalizeRepoRoot(dir: string): string {
   return dir;
 }
 
-function findWorkspaceRootFromPath(candidatePath: string): string | undefined {
+const HEAD_TAIL_BYTES = 16 * 1024;
+const MID_SCAN_CHUNK = 1024 * 1024;
+const TAIL_DEFAULT_MAX_SCAN_BYTES = 256 * 1024;
+const NEWLINE_BYTE = 0x0a;
+const OPEN_BRACE_BYTE = 0x7b;
+const FALLBACK_CWD_RE =
+  /"(?:tool_calls|cwd|workspace_path|workspacePaths)"/g;
+const FALLBACK_TOOL_ARG_OR_CWD_RE =
+  /"(?:Path|path|Cwd|cwd|DirectoryPath|workspace_path|workspacePaths)"/;
+
+function nonEmptyTrimmed(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  return trimmed ? trimmed : undefined;
+}
+
+function readAtExact(
+  fd: number,
+  target: Buffer,
+  length: number,
+  position: number,
+): number {
+  let total = 0;
+  while (total < length) {
+    const n = fs.readSync(fd, target, total, length - total, position + total);
+    if (n === 0) break;
+    total += n;
+  }
+  return total;
+}
+
+/**
+ * Scan `[startOffset, fileSize)` on an already-open fd for fallback cwd keys
+ * (`cwd`, `workspace_path`, `workspacePaths`, or tool-call path args). Uses a
+ * single precompiled latin1 regex to jump directly to matching lines and calls
+ * `JSON.parse` only on those lines (reusing `readJsonlFiltered` semantics
+ * without re-opening or re-scanning head bytes).
+ */
+function scanFallbackCwdFromOffset(
+  fd: number,
+  startOffset: number,
+  fileSize: number,
+  votes: Map<string, number>,
+  workspaceRootCache: Map<string, string | undefined>,
+  scanBuf: Buffer,
+): string | undefined {
+  let pos = startOffset;
+  let leftover = Buffer.alloc(0);
+  while (pos < fileSize) {
+    const toRead = Math.min(scanBuf.length, fileSize - pos);
+    const n = readAtExact(fd, scanBuf, toRead, pos);
+    if (n === 0) break;
+    pos += n;
+    const isEof = pos >= fileSize;
+    let view: Buffer;
+    if (leftover.length > 0) {
+      view = Buffer.concat([leftover, scanBuf.subarray(0, n)]);
+      leftover = Buffer.alloc(0);
+    } else {
+      view = scanBuf.subarray(0, n);
+    }
+    let completeEnd = view.length;
+    if (!isEof) {
+      const lastNl = view.lastIndexOf(NEWLINE_BYTE);
+      if (lastNl === -1) {
+        leftover = Buffer.from(view);
+        continue;
+      }
+      completeEnd = lastNl + 1;
+      if (completeEnd < view.length) {
+        leftover = Buffer.from(view.subarray(completeEnd));
+      }
+    }
+    const text = view.toString("latin1", 0, completeEnd);
+    FALLBACK_CWD_RE.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = FALLBACK_CWD_RE.exec(text)) !== null) {
+      const lineStart = text.lastIndexOf("\n", match.index) + 1;
+      let lineEnd = text.indexOf("\n", match.index);
+      if (lineEnd === -1) lineEnd = text.length;
+      if (lineEnd > lineStart && view[lineStart] === OPEN_BRACE_BYTE) {
+        if (
+          match[0] !== '"tool_calls"' ||
+          FALLBACK_TOOL_ARG_OR_CWD_RE.test(text.slice(lineStart, lineEnd))
+        ) {
+          try {
+            const entry = JSON.parse(
+              view.toString("utf8", lineStart, lineEnd),
+            ) as AntigravityEntry;
+            const explicit = explicitCwdFromEntry(entry);
+            if (explicit) return explicit;
+            recordToolCwdVotes(entry, votes, workspaceRootCache);
+          } catch {
+            /* skip malformed line */
+          }
+        }
+      }
+      FALLBACK_CWD_RE.lastIndex =
+        lineEnd < text.length ? lineEnd + 1 : text.length;
+    }
+  }
+  return undefined;
+}
+
+function parseJsonlBufferForward(
+  buf: Buffer,
+  len: number,
+  allowPartialEnd: boolean,
+  onEntry: (entry: AntigravityEntry) => unknown,
+): boolean {
+  let from = 0;
+  while (from < len) {
+    const nl = buf.indexOf(NEWLINE_BYTE, from);
+    if (nl === -1 || nl >= len) {
+      if (!allowPartialEnd) break;
+      if (buf[from] === OPEN_BRACE_BYTE) {
+        try {
+          if (onEntry(JSON.parse(buf.toString("utf8", from, len)) as AntigravityEntry) === "stop") {
+            return true;
+          }
+        } catch {
+          /* skip malformed line */
+        }
+      }
+      break;
+    }
+    if (nl > from && buf[from] === OPEN_BRACE_BYTE) {
+      try {
+        if (onEntry(JSON.parse(buf.toString("utf8", from, nl)) as AntigravityEntry) === "stop") {
+          return true;
+        }
+      } catch {
+        /* skip malformed line */
+      }
+    }
+    from = nl + 1;
+  }
+  return false;
+}
+
+function findUpdatedInTailBuffer(
+  buf: Buffer,
+  len: number,
+  dropLeadingFragment: boolean,
+): string | undefined {
+  let end = len;
+  while (end > 0) {
+    const nl = buf.lastIndexOf(NEWLINE_BYTE, end - 1);
+    const lineStart = nl === -1 ? 0 : nl + 1;
+    if (nl === -1 && dropLeadingFragment) break;
+    if (end > lineStart && buf[lineStart] === OPEN_BRACE_BYTE) {
+      try {
+        const entry = JSON.parse(
+          buf.toString("utf8", lineStart, end),
+        ) as AntigravityEntry;
+        if (
+          (entry.type === "USER_INPUT" && typeof entry.content === "string") ||
+          entry.type === "PLANNER_RESPONSE"
+        ) {
+          const ts = nonEmptyTrimmed(entry.created_at);
+          if (ts) return ts;
+        }
+      } catch {
+        /* skip malformed line */
+      }
+    }
+    if (nl === -1) break;
+    end = nl;
+  }
+  return undefined;
+}
+
+function findUpdatedFromTail(
+  filePath: string,
+  fileSize: number,
+  fd: number,
+  tailBuf: Buffer,
+): string | undefined {
+  const toRead = Math.min(HEAD_TAIL_BYTES, fileSize);
+  const tailStart = fileSize - toRead;
+  const n = readAtExact(fd, tailBuf, toRead, tailStart);
+  const hit = findUpdatedInTailBuffer(tailBuf, n, tailStart > 0);
+  if (hit) return hit;
+
+  let updated: string | undefined;
+  const pickUpdated = (entry: AntigravityEntry): "stop" | undefined => {
+    if (
+      (entry.type === "USER_INPUT" && typeof entry.content === "string") ||
+      entry.type === "PLANNER_RESPONSE"
+    ) {
+      const ts = nonEmptyTrimmed(entry.created_at);
+      if (ts) {
+        updated = ts;
+        return "stop";
+      }
+    }
+    return undefined;
+  };
+  readJsonlTail<AntigravityEntry>(filePath, pickUpdated, TAIL_DEFAULT_MAX_SCAN_BYTES);
+  if (!updated && fileSize > TAIL_DEFAULT_MAX_SCAN_BYTES) {
+    readJsonlTail<AntigravityEntry>(filePath, pickUpdated, fileSize);
+  }
+  return updated;
+}
+
+function findWorkspaceRootFromPath(
+  candidatePath: string,
+  cache?: Map<string, string | undefined>,
+): string | undefined {
   if (!path.isAbsolute(candidatePath)) return undefined;
+  if (cache?.has(candidatePath)) return cache.get(candidatePath);
   // Ignore Antigravity's own app-data / brain / builtin paths when inferring project cwd.
   const normalized = candidatePath.replace(/\\/g, "/");
   if (
@@ -120,6 +329,7 @@ function findWorkspaceRootFromPath(candidatePath: string): string | undefined {
     normalized.includes("/.gemini/config/") ||
     normalized.includes("/.agents/skills/")
   ) {
+    cache?.set(candidatePath, undefined);
     return undefined;
   }
 
@@ -133,20 +343,37 @@ function findWorkspaceRootFromPath(candidatePath: string): string | undefined {
   }
 
   const start = cur;
+  const visitedDirs: string[] = [];
+  let result: string | undefined;
   while (cur !== path.dirname(cur)) {
+    if (cache?.has(cur)) {
+      result = cache.get(cur);
+      break;
+    }
+    visitedDirs.push(cur);
     try {
       if (
         fs.existsSync(path.join(cur, ".trellis")) ||
         fs.existsSync(path.join(cur, ".git"))
       ) {
-        return normalizeRepoRoot(cur);
+        result = normalizeRepoRoot(cur);
+        break;
       }
     } catch {
       /* ignore stat failures */
     }
     cur = path.dirname(cur);
   }
-  return normalizeRepoRoot(start);
+  const resolved = result ?? normalizeRepoRoot(start);
+  if (cache) {
+    if (result !== undefined) {
+      for (const dir of visitedDirs) cache.set(dir, result);
+    } else {
+      cache.set(start, resolved);
+    }
+    cache.set(candidatePath, resolved);
+  }
+  return resolved;
 }
 
 function explicitCwdFromEntry(entry: AntigravityEntry): string | undefined {
@@ -169,6 +396,7 @@ function explicitCwdFromEntry(entry: AntigravityEntry): string | undefined {
 function recordToolCwdVotes(
   entry: AntigravityEntry,
   votes: Map<string, number>,
+  workspaceRootCache?: Map<string, string | undefined>,
 ): void {
   if (!Array.isArray(entry.tool_calls)) return;
   for (const call of entry.tool_calls) {
@@ -177,7 +405,7 @@ function recordToolCwdVotes(
     for (const key of ["Path", "path", "Cwd", "cwd", "DirectoryPath"]) {
       const val = unwrapArgString(args[key]);
       if (!val) continue;
-      const root = findWorkspaceRootFromPath(val);
+      const root = findWorkspaceRootFromPath(val, workspaceRootCache);
       if (root) {
         votes.set(root, (votes.get(root) ?? 0) + 1);
       }
@@ -267,34 +495,45 @@ function readSummaryCatalog(
       const hasDepth = declaresColumn(table, "nesting_depth");
       const hasTitle = declaresColumn(table, "title");
 
+      const summaryColumns = ["conversation_id"];
+      if (hasWorkspaces) summaryColumns.push("workspace_uris");
+      if (hasParent) summaryColumns.push("parent_conversation_id");
+      if (hasDepth) summaryColumns.push("nesting_depth");
+      if (hasTitle) summaryColumns.push("title");
+
       const map = new Map<string, AntigravitySummaryMeta>();
-      scanAndDiscard(db, SUMMARY_TABLE, (row) => {
-        const id =
-          typeof row.conversation_id === "string"
-            ? row.conversation_id.trim()
-            : "";
-        if (!id) return;
-        const workspaces = hasWorkspaces
-          ? parseWorkspaceUris(row.workspace_uris)
-          : [];
-        const parentId =
-          hasParent &&
-          typeof row.parent_conversation_id === "string" &&
-          row.parent_conversation_id.trim()
-            ? row.parent_conversation_id.trim()
-            : undefined;
-        const nestingDepth =
-          hasDepth &&
-          typeof row.nesting_depth === "number" &&
-          Number.isFinite(row.nesting_depth)
-            ? row.nesting_depth
-            : 0;
-        const title =
-          hasTitle && typeof row.title === "string" && row.title.trim()
-            ? row.title.trim()
-            : undefined;
-        map.set(id, { workspaces, parentId, nestingDepth, title });
-      });
+      scanAndDiscard(
+        db,
+        SUMMARY_TABLE,
+        (row) => {
+          const id =
+            typeof row.conversation_id === "string"
+              ? row.conversation_id.trim()
+              : "";
+          if (!id) return;
+          const workspaces = hasWorkspaces
+            ? parseWorkspaceUris(row.workspace_uris)
+            : [];
+          const parentId =
+            hasParent &&
+            typeof row.parent_conversation_id === "string" &&
+            row.parent_conversation_id.trim()
+              ? row.parent_conversation_id.trim()
+              : undefined;
+          const nestingDepth =
+            hasDepth &&
+            typeof row.nesting_depth === "number" &&
+            Number.isFinite(row.nesting_depth)
+              ? row.nesting_depth
+              : 0;
+          const title =
+            hasTitle && typeof row.title === "string" && row.title.trim()
+              ? row.title.trim()
+              : undefined;
+          map.set(id, { workspaces, parentId, nestingDepth, title });
+        },
+        summaryColumns,
+      );
 
       const parentsTable = db
         .listTables()
@@ -304,34 +543,42 @@ function readSummaryCatalog(
         declaresColumn(parentsTable, "conversation_id") &&
         declaresColumn(parentsTable, "parent_id")
       ) {
-        scanAndDiscard(db, "conversation_parents", (row) => {
-          const childId =
-            typeof row.conversation_id === "string"
-              ? row.conversation_id.trim()
-              : "";
-          const parentId =
-            typeof row.parent_id === "string" ? row.parent_id.trim() : "";
-          if (!childId || !parentId || parentId === childId) return;
-          const existing = map.get(childId);
-          if (existing) {
-            existing.parentId ??= parentId;
-          } else {
-            map.set(childId, { workspaces: [], parentId, nestingDepth: 1 });
-          }
-        });
+        scanAndDiscard(
+          db,
+          "conversation_parents",
+          (row) => {
+            const childId =
+              typeof row.conversation_id === "string"
+                ? row.conversation_id.trim()
+                : "";
+            const parentId =
+              typeof row.parent_id === "string" ? row.parent_id.trim() : "";
+            if (!childId || !parentId || parentId === childId) return;
+            const existing = map.get(childId);
+            if (existing) {
+              existing.parentId ??= parentId;
+            } else {
+              map.set(childId, { workspaces: [], parentId, nestingDepth: 1 });
+            }
+          },
+          ["conversation_id", "parent_id"],
+        );
       }
       return map;
     },
   );
 }
 
-function candidateTranscripts(): {
-  id: string;
-  filePath: string;
-  brainRoot: string;
-}[] {
-  const out: { id: string; filePath: string; brainRoot: string }[] = [];
+export function antigravityListSessions(
+  f: MemFilter,
+  warnings: MemWarning[] = [],
+): MemSessionInfo[] {
+  const out: MemSessionInfo[] = [];
   const seen = new Set<string>();
+  const headBuf = Buffer.allocUnsafe(HEAD_TAIL_BYTES);
+  const tailBuf = Buffer.allocUnsafe(HEAD_TAIL_BYTES);
+  let fallbackScanBuf: Buffer | undefined;
+  const workspaceRootCache = new Map<string, string | undefined>();
 
   for (const brainRoot of antigravityBrainRoots()) {
     let entries: fs.Dirent[];
@@ -340,125 +587,224 @@ function candidateTranscripts(): {
     } catch {
       continue;
     }
-    for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
-      const convId = entry.name;
-      const transcript = path.join(
+    if (entries.length === 0) continue;
+
+    // Load summary catalog before touching transcript files so DB-marked
+    // subagents and out-of-scope workspaces are skipped without any open/stat.
+    const catalog = readSummaryCatalog(brainRoot, warnings);
+
+    for (const dirEntry of entries) {
+      if (!dirEntry.isDirectory()) continue;
+      const id = dirEntry.name;
+      const meta = catalog.get(id);
+      if (meta && (meta.parentId || meta.nestingDepth > 0)) {
+        continue;
+      }
+
+      const dbMatchedCwd =
+        f.cwd && meta && meta.workspaces.length > 0
+          ? meta.workspaces.find((ws) => sameProject(ws, f.cwd))
+          : undefined;
+      if (f.cwd && meta && meta.workspaces.length > 0 && !dbMatchedCwd) {
+        continue;
+      }
+
+      const filePath = path.join(
         brainRoot,
-        convId,
+        id,
         ".system_generated",
         "logs",
         "transcript.jsonl",
       );
-      if (!fs.existsSync(transcript)) continue;
-      const resolved = path.resolve(transcript);
+      const resolved = path.resolve(filePath);
       if (seen.has(resolved)) continue;
-      seen.add(resolved);
-      out.push({ id: convId, filePath: transcript, brainRoot });
-    }
-  }
 
-  return out;
-}
-
-export function antigravityListSessions(
-  f: MemFilter,
-  warnings: MemWarning[] = [],
-): MemSessionInfo[] {
-  const out: MemSessionInfo[] = [];
-  const catalogs = new Map<string, Map<string, AntigravitySummaryMeta>>();
-
-  for (const { id, filePath, brainRoot } of candidateTranscripts()) {
-    let catalog = catalogs.get(brainRoot);
-    if (!catalog) {
-      catalog = readSummaryCatalog(brainRoot, warnings);
-      catalogs.set(brainRoot, catalog);
-    }
-    const meta = catalog.get(id);
-    if (meta && (meta.parentId || meta.nestingDepth > 0)) {
-      continue;
-    }
-
-    const dbMatchedCwd =
-      f.cwd && meta && meta.workspaces.length > 0
-        ? meta.workspaces.find((ws) => sameProject(ws, f.cwd))
-        : undefined;
-    if (f.cwd && meta && meta.workspaces.length > 0 && !dbMatchedCwd) {
-      continue;
-    }
-
-    let statMtime: Date | undefined;
-    try {
-      statMtime = fs.statSync(filePath).mtime;
-      // Fast pre-filter: a transcript untouched since before `f.since` cannot
-      // overlap the requested range, avoiding full JSONL parsing of old logs.
-      if (f.since && statMtime.getTime() < f.since.getTime()) {
+      let fd: number;
+      try {
+        fd = fs.openSync(filePath, "r");
+      } catch {
         continue;
       }
-    } catch {
-      /* proceed without mtime pre-filter */
-    }
 
-    let created: string | undefined;
-    let updated: string | undefined;
-    let explicitCwd: string | undefined;
-    const cwdVotes = new Map<string, number>();
-    let firstUserText: string | undefined;
-    let hasUserInput = false;
-    const needsFallbackCwd = !(meta && meta.workspaces.length > 0);
+      let statMtime: Date | undefined;
+      let created: string | undefined;
+      let updated: string | undefined;
+      let explicitCwd: string | undefined;
+      const cwdVotes = new Map<string, number>();
+      let firstUserText: string | undefined;
+      let hasUserInput = false;
+      const needsFallbackCwd = !(meta && meta.workspaces.length > 0);
+      let fileSize = 0;
+      let needsFullFallback = false;
 
-    readJsonl<AntigravityEntry>(filePath, (entry) => {
-      const ts =
-        typeof entry.created_at === "string" && entry.created_at.trim()
-          ? entry.created_at.trim()
-          : undefined;
-      if (ts && !created) created = ts;
-      if (needsFallbackCwd) {
-        explicitCwd ??= explicitCwdFromEntry(entry);
-        if (!explicitCwd) {
-          recordToolCwdVotes(entry, cwdVotes);
+      try {
+        const stat = fs.fstatSync(fd);
+        if (!stat.isFile()) continue;
+        seen.add(resolved);
+        statMtime = stat.mtime;
+        fileSize = stat.size;
+        // Fast pre-filter: a transcript untouched since before `f.since` cannot
+        // overlap the requested range, avoiding JSONL parsing of old logs.
+        if (f.since && statMtime.getTime() < f.since.getTime()) {
+          continue;
+        }
+        if (fileSize === 0) continue;
+
+        if (fileSize <= HEAD_TAIL_BYTES) {
+          const n = readAtExact(fd, headBuf, fileSize, 0);
+          parseJsonlBufferForward(headBuf, n, true, (entry) => {
+            const ts = nonEmptyTrimmed(entry.created_at);
+            if (ts && !created) created = ts;
+            if (needsFallbackCwd && !explicitCwd) {
+              explicitCwd = explicitCwdFromEntry(entry);
+              if (!explicitCwd) {
+                recordToolCwdVotes(entry, cwdVotes, workspaceRootCache);
+              }
+            }
+            if (
+              entry.type === "USER_INPUT" &&
+              typeof entry.content === "string"
+            ) {
+              if (ts) updated = ts;
+              const cleaned = cleanUserContent(entry.content);
+              if (cleaned && !isBootstrapTurn(cleaned, entry.content.length)) {
+                hasUserInput = true;
+                firstUserText ??= cleaned;
+              }
+              return;
+            }
+            if (entry.type === "PLANNER_RESPONSE" && ts) {
+              updated = ts;
+            }
+          });
+        } else {
+          const n = readAtExact(fd, headBuf, HEAD_TAIL_BYTES, 0);
+          parseJsonlBufferForward(headBuf, n, false, (entry) => {
+            const ts = nonEmptyTrimmed(entry.created_at);
+            if (ts && !created) created = ts;
+            if (needsFallbackCwd && !explicitCwd) {
+              explicitCwd = explicitCwdFromEntry(entry);
+              if (!explicitCwd) {
+                recordToolCwdVotes(entry, cwdVotes, workspaceRootCache);
+              }
+            }
+            if (
+              entry.type === "USER_INPUT" &&
+              typeof entry.content === "string"
+            ) {
+              const cleaned = cleanUserContent(entry.content);
+              if (cleaned && !isBootstrapTurn(cleaned, entry.content.length)) {
+                hasUserInput = true;
+                firstUserText ??= cleaned;
+              }
+            }
+            if (created && hasUserInput && (!needsFallbackCwd || explicitCwd)) {
+              return "stop";
+            }
+          });
+          if (!created || !hasUserInput) {
+            needsFullFallback = true;
+          } else {
+            if (needsFallbackCwd && !explicitCwd) {
+              const lastHeadNl = headBuf.lastIndexOf(NEWLINE_BYTE, n - 1);
+              const scanStart = lastHeadNl === -1 ? 0 : lastHeadNl + 1;
+              if (scanStart === 0) {
+                cwdVotes.clear();
+              }
+              fallbackScanBuf ??= Buffer.allocUnsafe(MID_SCAN_CHUNK);
+              explicitCwd = scanFallbackCwdFromOffset(
+                fd,
+                scanStart,
+                fileSize,
+                cwdVotes,
+                workspaceRootCache,
+                fallbackScanBuf,
+              );
+            }
+            updated = findUpdatedFromTail(filePath, fileSize, fd, tailBuf);
+          }
+        }
+      } finally {
+        fs.closeSync(fd);
+      }
+
+      if (needsFullFallback) {
+        explicitCwd = undefined;
+        cwdVotes.clear();
+        created = undefined;
+        hasUserInput = false;
+        firstUserText = undefined;
+        readJsonl<AntigravityEntry>(filePath, (entry) => {
+          const ts = nonEmptyTrimmed(entry.created_at);
+          if (ts && !created) created = ts;
+          if (needsFallbackCwd && !explicitCwd) {
+            explicitCwd = explicitCwdFromEntry(entry);
+            if (!explicitCwd) {
+              recordToolCwdVotes(entry, cwdVotes, workspaceRootCache);
+            }
+          }
+          if (
+            entry.type === "USER_INPUT" &&
+            typeof entry.content === "string"
+          ) {
+            const cleaned = cleanUserContent(entry.content);
+            if (cleaned && !isBootstrapTurn(cleaned, entry.content.length)) {
+              hasUserInput = true;
+              firstUserText ??= cleaned;
+            }
+          }
+          if (created && hasUserInput && (!needsFallbackCwd || explicitCwd)) {
+            return "stop";
+          }
+        });
+        if (hasUserInput && !updated) {
+          let tailUpdated: string | undefined;
+          readJsonlTail<AntigravityEntry>(
+            filePath,
+            (entry) => {
+              if (
+                (entry.type === "USER_INPUT" &&
+                  typeof entry.content === "string") ||
+                entry.type === "PLANNER_RESPONSE"
+              ) {
+                const ts = nonEmptyTrimmed(entry.created_at);
+                if (ts) {
+                  tailUpdated = ts;
+                  return "stop";
+                }
+              }
+            },
+            fileSize,
+          );
+          updated = tailUpdated;
         }
       }
 
-      if (entry.type === "USER_INPUT" && typeof entry.content === "string") {
-        if (ts) updated = ts;
-        const cleaned = cleanUserContent(entry.content);
-        if (cleaned && !isBootstrapTurn(cleaned, entry.content.length)) {
-          hasUserInput = true;
-          firstUserText ??= cleaned;
-        }
-        return;
+      if (!hasUserInput) continue;
+
+      let cwd: string | undefined;
+      if (meta && meta.workspaces.length > 0) {
+        cwd = f.cwd ? dbMatchedCwd : meta.workspaces[0];
+      } else {
+        cwd = explicitCwd ?? topVotedCwd(cwdVotes);
+        if (f.cwd && !sameProject(cwd, f.cwd)) continue;
       }
 
-      if (entry.type === "PLANNER_RESPONSE") {
-        if (ts) updated = ts;
+      if (!updated && statMtime) {
+        updated = statMtime.toISOString();
       }
-    });
+      if (!inRangeOverlap(created, updated, f)) continue;
 
-    if (!hasUserInput) continue;
-
-    let cwd: string | undefined;
-    if (meta && meta.workspaces.length > 0) {
-      cwd = f.cwd ? dbMatchedCwd : meta.workspaces[0];
-    } else {
-      cwd = explicitCwd ?? topVotedCwd(cwdVotes);
-      if (f.cwd && !sameProject(cwd, f.cwd)) continue;
+      out.push({
+        platform: "antigravity",
+        id,
+        title: deriveTitle(firstUserText) ?? meta?.title,
+        cwd,
+        created,
+        updated,
+        filePath,
+      });
     }
-
-    if (!updated && statMtime) {
-      updated = statMtime.toISOString();
-    }
-    if (!inRangeOverlap(created, updated, f)) continue;
-
-    out.push({
-      platform: "antigravity",
-      id,
-      title: deriveTitle(firstUserText) ?? meta?.title,
-      cwd,
-      created,
-      updated,
-      filePath,
-    });
   }
 
   return out;

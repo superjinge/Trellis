@@ -14,12 +14,7 @@ import {
   isBootstrapTurn,
 } from "../dialogue.js";
 import { inRangeOverlap, sameProject } from "../filter.js";
-import {
-  findInJsonl,
-  readJsonFile,
-  readJsonl,
-  readJsonlFirst,
-} from "../internal/jsonl.js";
+import { readJsonFile, readJsonl } from "../internal/jsonl.js";
 import {
   CLAUDE_PROJECTS,
   claudeProjectDirFromCwd,
@@ -114,21 +109,29 @@ export function claudeListSessions(f: MemFilter): MemSessionInfo[] {
       let created: string | undefined = idx?.created;
       const title: string | undefined = idx?.title;
 
-      if (!cwd || !created) {
-        const evt = findInJsonl<ClaudeEvent>(
-          filePath,
-          (o) => typeof o.cwd === "string",
-          100,
-        );
-        cwd = cwd ?? evt?.cwd;
-        created =
-          created ??
-          evt?.timestamp ??
-          readJsonlFirst<ClaudeEvent>(filePath)?.timestamp;
-      }
+      if (f.cwd && cwd && !sameProject(cwd, f.cwd)) continue;
 
       const stat = fs.statSync(filePath);
+      if (f.since && stat.mtime.getTime() < f.since.getTime()) continue;
       const updated = stat.mtime.toISOString();
+
+      if (!cwd || !created) {
+        let lineCount = 0;
+        let firstTimestamp: string | undefined;
+        let matchedEvt: ClaudeEvent | undefined;
+        readJsonl<ClaudeEvent>(filePath, (o) => {
+          lineCount++;
+          if (lineCount === 1) firstTimestamp = o.timestamp;
+          if (typeof o.cwd === "string") {
+            matchedEvt = o;
+            return "stop";
+          }
+          if (lineCount >= 100) return "stop";
+        });
+        cwd = cwd ?? matchedEvt?.cwd;
+        created = created ?? matchedEvt?.timestamp ?? firstTimestamp;
+      }
+
       // Interval overlap: cross-day sessions that started before --since but
       // were still active inside the window must survive.
       if (!inRangeOverlap(created, updated, f)) continue;
