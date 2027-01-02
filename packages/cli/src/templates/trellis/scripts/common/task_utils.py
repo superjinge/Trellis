@@ -13,6 +13,7 @@ Provides:
 
 from __future__ import annotations
 
+import os
 import shutil
 import sys
 from datetime import datetime
@@ -98,29 +99,39 @@ def find_task_by_name(task_name: str, tasks_dir: Path) -> Path | None:
     Returns:
         Absolute path to task directory, or None if not found or ambiguous.
     """
-    if not task_name or not tasks_dir or not tasks_dir.is_dir():
+    if not task_name or not tasks_dir:
         return None
 
     if "/" in task_name or "\\" in task_name or task_name in (".", ".."):
+        if not tasks_dir.is_dir():
+            return None
         print(f"Error: invalid task name: {task_name}", file=sys.stderr)
         return None
 
-    # Try exact match first
+    # Try exact match first (single stat on the common path).
     exact_match = tasks_dir / task_name
     if exact_match.is_dir():
         return exact_match
 
-    # Try suffix match (e.g., "my-task" matches "01-21-my-task")
-    matches = sorted(
-        d for d in tasks_dir.iterdir()
-        if d.is_dir() and d.name.endswith(f"-{task_name}")
-    )
+    # Try suffix match (e.g., "my-task" matches "01-21-my-task") via os.scandir
+    # so regular directories avoid per-entry stat syscalls and Path allocations.
+    suffix = f"-{task_name}"
+    try:
+        with os.scandir(tasks_dir) as it:
+            matches = sorted(
+                (entry.name, entry.path)
+                for entry in it
+                if entry.name.endswith(suffix) and entry.is_dir(follow_symlinks=True)
+            )
+    except OSError:
+        return None
+
     if len(matches) == 1:
-        return matches[0]
+        return Path(matches[0][1])
     if matches:
         print(f"Error: ambiguous task name '{task_name}' matches:", file=sys.stderr)
-        for match in matches:
-            print(f"  - {match.name}", file=sys.stderr)
+        for match_name, _ in matches:
+            print(f"  - {match_name}", file=sys.stderr)
         print("Pass the full task directory name.", file=sys.stderr)
 
     return None
