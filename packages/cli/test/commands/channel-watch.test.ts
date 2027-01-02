@@ -3,9 +3,10 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { watchChannelEvents } from "@mindfoldhq/trellis-core/channel";
+
 import { createChannel } from "../../src/commands/channel/create.js";
 import { eventsPath } from "../../src/commands/channel/store/paths.js";
-import { watchEvents } from "../../src/commands/channel/store/watch.js";
 
 describe("watchEvents", () => {
   let tmpDir: string;
@@ -55,11 +56,12 @@ describe("watchEvents", () => {
     fs.appendFileSync(file, messageLine.subarray(0, characterStart + 1));
 
     const abortController = new AbortController();
-    const events = watchEvents(
+    const events = watchChannelEvents({
       channel,
-      {},
-      { fromStart: true, signal: abortController.signal },
-    );
+      filter: {},
+      fromStart: true,
+      signal: abortController.signal,
+    });
 
     try {
       const first = await events.next();

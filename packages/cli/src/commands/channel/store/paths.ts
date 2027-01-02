@@ -147,38 +147,38 @@ export function workerLockPath(
  */
 export function migrateLegacyChannels(): void {
   const root = channelRoot();
-  if (!fs.existsSync(root)) return;
   const legacy = path.join(root, "_legacy");
   let moved = 0;
-  let entries: string[];
+  let entries: fs.Dirent[];
   try {
-    entries = fs.readdirSync(root);
+    entries = fs.readdirSync(root, { withFileTypes: true });
   } catch {
     return;
   }
   for (const entry of entries) {
-    if (entry === "_legacy" || entry === "_default") continue;
-    const dir = path.join(root, entry);
-    let stat: fs.Stats;
-    try {
-      stat = fs.statSync(dir);
-    } catch {
+    if (!entry.isDirectory()) continue;
+    const name = entry.name;
+    if (
+      name === "_legacy" ||
+      name === "_default" ||
+      name === GLOBAL_PROJECT_KEY
+    ) {
       continue;
     }
-    if (!stat.isDirectory()) continue;
+    const dir = path.join(root, name);
     // Project bucket marker → skip.
     if (fs.existsSync(path.join(dir, BUCKET_MARKER))) continue;
     // Heuristic: a legacy channel has events.jsonl directly.
     if (!fs.existsSync(path.join(dir, "events.jsonl"))) continue;
     // It's legacy — move it to _legacy/<name>/.
     fs.mkdirSync(legacy, { recursive: true });
-    const target = path.join(legacy, entry);
+    const target = path.join(legacy, name);
     try {
       fs.renameSync(dir, target);
       moved++;
     } catch (err) {
       process.stderr.write(
-        `[channel migrate] failed to move ${entry} to _legacy/: ${
+        `[channel migrate] failed to move ${name} to _legacy/: ${
           err instanceof Error ? err.message : err
         }\n`,
       );
@@ -206,24 +206,25 @@ export function ensureBucketMarker(project: string): void {
 /** Enumerate all project buckets currently on disk (excluding legacy). */
 export function listProjects(): string[] {
   const root = channelRoot();
-  if (!fs.existsSync(root)) return [];
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(root, { withFileTypes: true });
+  } catch {
+    return [];
+  }
   const out: string[] = [];
-  for (const entry of fs.readdirSync(root)) {
-    const dir = path.join(root, entry);
-    try {
-      if (!fs.statSync(dir).isDirectory()) continue;
-    } catch {
-      continue;
-    }
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const name = entry.name;
     // A directory is a project bucket if it has the marker OR is
     // _legacy / _default / _global (reserved bucket names).
     if (
-      fs.existsSync(path.join(dir, BUCKET_MARKER)) ||
-      entry === "_legacy" ||
-      entry === "_default" ||
-      entry === GLOBAL_PROJECT_KEY
+      name === "_legacy" ||
+      name === "_default" ||
+      name === GLOBAL_PROJECT_KEY ||
+      fs.existsSync(path.join(root, name, BUCKET_MARKER))
     ) {
-      out.push(entry);
+      out.push(name);
     }
   }
   return out;

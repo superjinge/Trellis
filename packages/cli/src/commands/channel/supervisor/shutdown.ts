@@ -23,7 +23,7 @@
 import type { ChildProcessByStdio } from "node:child_process";
 import type { Readable, Writable } from "node:stream";
 
-import { appendEvent } from "../store/events.js";
+import { appendEvent } from "@mindfoldhq/trellis-core/channel";
 
 type Child = ChildProcessByStdio<Writable, Readable, Readable>;
 

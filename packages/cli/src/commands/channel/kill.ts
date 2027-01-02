@@ -1,7 +1,11 @@
 import fs from "node:fs";
 
-import { appendEvent } from "./store/events.js";
-import { pidAlive, withLock } from "./store/lock.js";
+import {
+  appendEvent,
+  pidAlive,
+  withLock,
+} from "@mindfoldhq/trellis-core/channel";
+
 import {
   resolveExistingChannelRef,
   workerFile,

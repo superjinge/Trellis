@@ -11,15 +11,14 @@ import path from "node:path";
 import chalk from "chalk";
 
 import {
-  isCreateEvent,
-  reduceChannelMetadata,
-  type ChannelEvent,
-  type CreateChannelEvent,
-} from "./store/events.js";
-import { pidAlive } from "./store/lock.js";
+  pidAlive,
+  summarizeChannelHeadTail,
+} from "@mindfoldhq/trellis-core/channel";
+
 import {
   channelDir,
   currentProjectKey,
+  isSafeName,
   listProjects,
   migrateLegacyChannels,
   projectDir,
@@ -66,28 +65,24 @@ export async function channelList(opts: ListOptions = {}): Promise<void> {
         ? listProjects()
         : [currentProjectKey()];
 
-  const summaries: ChannelSummary[] = [];
+  const tasks: Promise<ChannelSummary | null>[] = [];
   for (const project of projects) {
     const dir = projectDir(project);
-    if (!fs.existsSync(dir)) continue;
-    let names: string[];
+    let entries: fs.Dirent[];
     try {
-      names = fs.readdirSync(dir).filter((n) => {
-        if (n.startsWith(".")) return false; // skip .bucket marker etc.
-        try {
-          return fs.statSync(path.join(dir, n)).isDirectory();
-        } catch {
-          return false;
-        }
-      });
+      entries = fs.readdirSync(dir, { withFileTypes: true });
     } catch {
       continue;
     }
-    for (const name of names) {
-      const s = summarize(name, project);
-      if (s) summaries.push(s);
+    for (const entry of entries) {
+      if (entry.name.startsWith(".") || !entry.isDirectory()) continue;
+      if (!isSafeName(entry.name)) continue;
+      tasks.push(summarize(entry.name, project));
     }
   }
+  const summaries = (await Promise.all(tasks)).filter(
+    (s): s is ChannelSummary => s !== null,
+  );
 
   // Filter by project (matches task substring for now)
   const projectFilter = opts.project;
@@ -133,71 +128,52 @@ export async function channelList(opts: ListOptions = {}): Promise<void> {
   }
 }
 
-function summarize(name: string, project: string): ChannelSummary | null {
-  const dir = channelDir(name, project);
-  const eventsFile = path.join(dir, "events.jsonl");
-  if (!fs.existsSync(eventsFile)) return null;
-
-  // Read events to find: createdAt + task, last event ts/kind, total
-  // count. Channels stay small (no auto-rotation; ~few MB at worst), so
-  // a single full readFile per `list` invocation is fine.
-  let firstEvent: CreateChannelEvent | null = null;
-  let lastEvent: ChannelEvent | null = null;
-  let totalEvents = 0;
-  const events: ChannelEvent[] = [];
-
-  try {
-    const allText = fs.readFileSync(eventsFile, "utf-8");
-    const lines = allText.split("\n").filter((l) => l.trim());
-    totalEvents = lines.length;
-    for (const line of lines) {
-      try {
-        events.push(JSON.parse(line) as ChannelEvent);
-      } catch {
-        // skip corrupted lines
-      }
-    }
-    if (events.length > 0) {
-      const first = events[0];
-      firstEvent = isCreateEvent(first) ? first : null;
-      lastEvent = events[events.length - 1];
-    }
-  } catch {
-    return null;
-  }
+async function summarize(
+  name: string,
+  project: string,
+): Promise<ChannelSummary | null> {
+  const summary = await summarizeChannelHeadTail({
+    channel: name,
+    projectKey: project,
+  });
+  if (!summary) return null;
 
   // Worker counts: scan *.pid files in dir, probe each pid.
   let workersAlive = 0;
   let workersTotal = 0;
+  const dir = channelDir(name, project);
   try {
-    const entries = fs.readdirSync(dir);
-    for (const e of entries) {
-      if (!e.endsWith(".pid")) continue;
-      workersTotal++;
-      const pidFile = path.join(dir, e);
-      const pid = Number(fs.readFileSync(pidFile, "utf-8").trim());
-      if (pid && pidAlive(pid)) workersAlive++;
+    const entries = await fs.promises.readdir(dir);
+    const pidFiles = entries.filter((e) => e.endsWith(".pid"));
+    workersTotal = pidFiles.length;
+    if (pidFiles.length > 0) {
+      const contents = await Promise.all(
+        pidFiles.map((e) =>
+          fs.promises.readFile(path.join(dir, e), "utf-8").catch(() => ""),
+        ),
+      );
+      for (const raw of contents) {
+        const pid = Number(raw.trim());
+        if (pid && pidAlive(pid)) workersAlive++;
+      }
     }
   } catch {
     // ignore
   }
 
-  // Use the full event-stream reducer so projected metadata reflects
-  // title set/clear, context add/delete, and legacy linkedContext.
-  const metadata = reduceChannelMetadata(events);
   return {
-    name,
-    project,
-    createdAt: firstEvent?.ts,
-    task: firstEvent?.task,
-    type: metadata.type,
-    description: metadata.title ?? metadata.description,
+    name: summary.name,
+    project: summary.project,
+    createdAt: summary.createdAt,
+    task: summary.task,
+    type: summary.type,
+    description: summary.title ?? summary.description,
     workersAlive,
     workersTotal,
-    lastEventTs: lastEvent?.ts,
-    lastEventKind: lastEvent?.kind,
-    totalEvents,
-    ephemeral: firstEvent?.ephemeral === true,
+    lastEventTs: summary.lastEventTs,
+    lastEventKind: summary.lastEventKind,
+    totalEvents: summary.totalEvents,
+    ephemeral: summary.ephemeral,
   };
 }
 

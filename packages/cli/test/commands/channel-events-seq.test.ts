@@ -8,8 +8,12 @@ import {
   appendEvent,
   readChannelEvents,
   readLastSeq,
-} from "../../src/commands/channel/store/events.js";
-import { eventsPath } from "../../src/commands/channel/store/paths.js";
+} from "@mindfoldhq/trellis-core/channel";
+
+import {
+  eventsPath,
+  projectKey,
+} from "../../src/commands/channel/store/paths.js";
 
 interface TmpEnv {
   tmpDir: string;
@@ -89,7 +93,10 @@ describe("CLI appendEvent seq allocation (#527)", () => {
     });
     expect(appended.seq).toBe(3);
 
-    const events = await readChannelEvents("torn");
+    const events = await readChannelEvents({
+      channel: "torn",
+      projectKey: projectKey(env.projectDir),
+    });
     expect(events.map((e) => e.seq)).toEqual([1, 2, 3]);
     expect(fs.readFileSync(file, "utf-8")).not.toContain('"seq":99');
   });
@@ -103,7 +110,14 @@ describe("CLI appendEvent seq allocation (#527)", () => {
       worker: "worker",
     });
     expect(appended.seq).toBe(3);
-    expect((await readChannelEvents("utf8-torn")).map((e) => e.seq)).toEqual([
+    expect(
+      (
+        await readChannelEvents({
+          channel: "utf8-torn",
+          projectKey: projectKey(env.projectDir),
+        })
+      ).map((e) => e.seq),
+    ).toEqual([
       1, 2, 3,
     ]);
   });

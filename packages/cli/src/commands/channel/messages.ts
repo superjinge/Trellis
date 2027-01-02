@@ -3,12 +3,14 @@ import fs from "node:fs";
 import chalk from "chalk";
 
 import {
+  matchesEventFilter,
   parseChannelKind,
   readChannelEvents,
-  readChannelMetadata,
+  reduceChannelMetadata,
+  watchChannelEvents,
   type ChannelEvent,
-} from "./store/events.js";
-import { matchesEventFilter } from "./store/filter.js";
+} from "@mindfoldhq/trellis-core/channel";
+
 import { eventsPath, resolveExistingChannelRef } from "./store/paths.js";
 import {
   type ContextEntry,
@@ -19,7 +21,6 @@ import {
   type ThreadAction,
 } from "./store/schema.js";
 import { formatThreadBoard, reduceThreads } from "./store/thread-state.js";
-import { watchEvents } from "./store/watch.js";
 
 export interface MessagesOptions {
   raw?: boolean;
@@ -47,7 +48,10 @@ export async function channelMessages(
     throw new Error(`Channel '${channelName}' not found at ${file}`);
   }
 
-  const all = await readChannelEvents(channelName, ref.project);
+  const all = await readChannelEvents({
+    channel: channelName,
+    projectKey: ref.project,
+  });
 
   const fromList = parseCsv(opts.from);
 
@@ -59,7 +63,7 @@ export async function channelMessages(
   const actionFilter: ThreadAction | undefined = opts.action
     ? parseThreadAction(opts.action)
     : undefined;
-  const metadata = await readChannelMetadata(channelName, ref.project);
+  const metadata = reduceChannelMetadata(all);
   if (metadata.type === "chat" && (threadFilter || actionFilter)) {
     throw new Error(
       `Channel '${channelName}' is type 'chat'. --thread/--action require a forum channel.`,
@@ -101,9 +105,11 @@ export async function channelMessages(
   if (opts.follow) {
     const abort = new AbortController();
     process.on("SIGINT", () => abort.abort());
-    for await (const ev of watchEvents(channelName, filter, {
+    for await (const ev of watchChannelEvents({
+      channel: channelName,
+      projectKey: ref.project,
+      filter,
       signal: abort.signal,
-      project: ref.project,
     })) {
       printEvent(ev, opts.raw ?? false);
     }

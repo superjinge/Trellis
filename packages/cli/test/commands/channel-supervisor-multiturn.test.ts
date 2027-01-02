@@ -7,8 +7,10 @@ import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
+  appendEvent,
   createChannel as coreCreateChannel,
   pidAlive,
+  readChannelEvents,
   reduceWorkerRegistry,
 } from "@mindfoldhq/trellis-core/channel";
 
@@ -28,10 +30,6 @@ import { createChannel } from "../../src/commands/channel/create.js";
 import { channelKill } from "../../src/commands/channel/kill.js";
 import { channelRm } from "../../src/commands/channel/rm.js";
 import { channelRun } from "../../src/commands/channel/run.js";
-import {
-  appendEvent,
-  readChannelEvents,
-} from "../../src/commands/channel/store/events.js";
 import {
   channelDir,
   projectKey,
@@ -169,7 +167,10 @@ describe("channel supervisor multi-turn & CLI lifecycle fixes", () => {
 
     const deadline = Date.now() + 500;
     while (Date.now() < deadline) {
-      const evs = await readChannelEvents("mt-crash", proj);
+      const evs = await readChannelEvents({
+        channel: "mt-crash",
+        projectKey: proj,
+      });
       if (evs.some((e) => e.kind === "supervisor_warning")) break;
       await new Promise((r) => setTimeout(r, 10));
     }
@@ -179,7 +180,10 @@ describe("channel supervisor multi-turn & CLI lifecycle fixes", () => {
     await shutdown.finalizeOnExit(1, null);
     expect(shutdown.hasTerminalEvent()).toBe(true);
 
-    const events = await readChannelEvents("mt-crash", proj);
+    const events = await readChannelEvents({
+      channel: "mt-crash",
+      projectKey: proj,
+    });
     expect(events.some((e) => e.kind === "supervisor_warning")).toBe(true);
     expect(
       events.some(
@@ -236,7 +240,10 @@ describe("channel supervisor multi-turn & CLI lifecycle fixes", () => {
 
     expect(tracker.current()?.turnId).toBe(second.turnId);
     expect(shutdown.hasActiveTurnCompleted()).toBe(false);
-    const events = await readChannelEvents("mt-turns", proj);
+    const events = await readChannelEvents({
+      channel: "mt-turns",
+      projectKey: proj,
+    });
     expect(events.filter((e) => e.kind === "turn_finished")).toHaveLength(0);
   });
 
@@ -273,7 +280,10 @@ describe("channel supervisor multi-turn & CLI lifecycle fixes", () => {
 
     const deadline = Date.now() + 800;
     while (Date.now() < deadline) {
-      const evs = await readChannelEvents("mt-ready", proj);
+      const evs = await readChannelEvents({
+        channel: "mt-ready",
+        projectKey: proj,
+      });
       if (
         evs.some(
           (e) =>
@@ -289,7 +299,10 @@ describe("channel supervisor multi-turn & CLI lifecycle fixes", () => {
     abort.abort();
     await watcher;
 
-    const events = await readChannelEvents("mt-ready", proj);
+    const events = await readChannelEvents({
+      channel: "mt-ready",
+      projectKey: proj,
+    });
     const errEvent = events.find((e) => e.kind === "error");
     expect(errEvent).toMatchObject({
       kind: "error",
@@ -343,7 +356,10 @@ describe("channel supervisor multi-turn & CLI lifecycle fixes", () => {
     expect(
       fs.existsSync(workerFile("mt-kill", "w", "shutdown-reason", proj)),
     ).toBe(false);
-    const events = await readChannelEvents("mt-kill", proj);
+    const events = await readChannelEvents({
+      channel: "mt-kill",
+      projectKey: proj,
+    });
     const errEvent = events.find((e) => e.kind === "error");
     expect(errEvent).toMatchObject({
       kind: "error",

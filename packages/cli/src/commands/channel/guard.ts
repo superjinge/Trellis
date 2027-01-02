@@ -18,6 +18,7 @@ import path from "node:path";
 
 import {
   isTerminalLifecycle,
+  pidAlive,
   reduceWorkerRegistry,
   type ChannelEvent,
   type WorkerState,
@@ -25,7 +26,6 @@ import {
 
 import { DIR_NAMES } from "../../constants/paths.js";
 
-import { pidAlive } from "./store/lock.js";
 import {
   channelDir,
   channelRoot,
@@ -288,9 +288,21 @@ export interface ScanLiveWorkersOptions {
   ) => boolean;
 }
 
+interface PendingLiveWorker {
+  channel: string;
+  workerId: string;
+  state: WorkerState;
+  supervisorPid: number;
+  workerPid?: number;
+}
+
+const COMMAND_LINE_TIMEOUT_MS = 1000;
+const PROCESS_LIST_LINE_RE = /^\s*(\d+)\s+(.*)$/;
+
 /**
  * Enumerate live (non-terminal + supervisor-pid alive) workers across
- * every channel in the given project bucket.
+ * every channel in the given project bucket, batching OS command-line
+ * verification into a single subprocess call across all candidates.
  */
 export function scanLiveWorkers(
   opts: ScanLiveWorkersOptions = {},
@@ -299,30 +311,24 @@ export function scanLiveWorkers(
   const bucket = opts.root
     ? path.join(opts.root, project)
     : projectDir(project);
-  if (!fs.existsSync(bucket)) return [];
 
-  let entries: string[];
+  let entries: fs.Dirent[];
   try {
-    entries = fs.readdirSync(bucket);
+    entries = fs.readdirSync(bucket, { withFileTypes: true });
   } catch {
     return [];
   }
 
-  const out: LiveWorker[] = [];
+  const candidates: PendingLiveWorker[] = [];
   for (const entry of entries) {
-    if (entry.startsWith(".")) continue;
+    if (!entry.isDirectory()) continue;
+    const channel = entry.name;
+    if (channel.startsWith(".")) continue;
     // Stores created before name validation may hold channel dirs with
     // now-invalid names (spaces, CJK, ...). They can never host workers —
     // skip them instead of letting workerFile/channelDir throw mid-scan.
-    if (!isSafeName(entry)) continue;
-    const dir = path.join(bucket, entry);
-    try {
-      if (!fs.statSync(dir).isDirectory()) continue;
-    } catch {
-      continue;
-    }
-    const events = path.join(dir, "events.jsonl");
-    if (!fs.existsSync(events)) continue;
+    if (!isSafeName(channel)) continue;
+    const events = path.join(bucket, channel, "events.jsonl");
     let workers: WorkerState[];
     try {
       const all = readFileEventsSync(events);
@@ -330,10 +336,11 @@ export function scanLiveWorkers(
     } catch {
       continue;
     }
+    const seenWorkers = new Set<string>();
     for (const state of workers) {
       if (state.terminal || isTerminalLifecycle(state.lifecycle)) continue;
       const supervisorPid = readPid(
-        workerFile(entry, state.workerId, "pid", project),
+        workerFile(channel, state.workerId, "pid", project),
       );
       if (supervisorPid === undefined || !pidAlive(supervisorPid)) {
         // Supervisor pid file missing or dead → not a live OS process,
@@ -341,44 +348,49 @@ export function scanLiveWorkers(
         // CLI cleanup will catch up; the guard ignores it.
         continue;
       }
-      const supervisorVerified = opts.isSupervisorProcess
-        ? opts.isSupervisorProcess(supervisorPid, entry, state.workerId)
-        : isSupervisorProcess(supervisorPid, entry, state.workerId);
       const workerPid = readPid(
-        workerFile(entry, state.workerId, "worker-pid", project),
+        workerFile(channel, state.workerId, "worker-pid", project),
       );
-      out.push({
-        channel: entry,
+      seenWorkers.add(state.workerId);
+      candidates.push({
+        channel,
         workerId: state.workerId,
         state,
         supervisorPid,
-        supervisorVerified,
         ...(workerPid !== undefined ? { workerPid } : {}),
       });
     }
-    for (const state of readReservationWorkers(entry, project)) {
-      if (
-        out.some((w) => w.channel === entry && w.workerId === state.workerId)
-      ) {
-        continue;
-      }
+    for (const state of readReservationWorkers(channel, project)) {
+      if (seenWorkers.has(state.workerId)) continue;
       const supervisorPid = readPid(
-        workerFile(entry, state.workerId, "pid", project),
+        workerFile(channel, state.workerId, "pid", project),
       );
       if (supervisorPid === undefined || !pidAlive(supervisorPid)) continue;
-      const supervisorVerified = opts.isSupervisorProcess
-        ? opts.isSupervisorProcess(supervisorPid, entry, state.workerId)
-        : isSupervisorProcess(supervisorPid, entry, state.workerId);
-      out.push({
-        channel: entry,
+      seenWorkers.add(state.workerId);
+      candidates.push({
+        channel,
         workerId: state.workerId,
         state,
         supervisorPid,
-        supervisorVerified,
       });
     }
   }
-  return out;
+
+  if (candidates.length === 0) return [];
+  const commandByPid = opts.isSupervisorProcess
+    ? null
+    : readProcessCommands(candidates.map((c) => c.supervisorPid));
+
+  return candidates.map((c) => ({
+    ...c,
+    supervisorVerified: opts.isSupervisorProcess
+      ? opts.isSupervisorProcess(c.supervisorPid, c.channel, c.workerId)
+      : matchesSupervisorCommand(
+          commandByPid?.get(c.supervisorPid),
+          c.channel,
+          c.workerId,
+        ),
+  }));
 }
 
 function readReservationWorkers(
@@ -433,12 +445,16 @@ function readPid(p: string): number | undefined {
   }
 }
 
-export function isSupervisorProcess(
-  pid: number,
+function isValidPid(pid: number): boolean {
+  return Number.isInteger(pid) && pid > 0;
+}
+
+function matchesSupervisorCommand(
+  command: string | undefined,
   channel: string,
   worker: string,
 ): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
+  if (!command) return false;
   const pattern = new RegExp(
     [
       "(?:^|\\s)channel\\s+__supervisor\\s+",
@@ -448,32 +464,73 @@ export function isSupervisorProcess(
       "(?:\\s|$)",
     ].join(""),
   );
+  return pattern.test(command);
+}
+
+function readProcessCommands(pids: readonly number[]): Map<number, string> {
+  const out = new Map<number, string>();
+  const uniquePids: number[] = [];
+  const seen = new Set<number>();
+  for (const pid of pids) {
+    if (!isValidPid(pid) || seen.has(pid)) continue;
+    seen.add(pid);
+    uniquePids.push(pid);
+  }
+  if (uniquePids.length === 0) return out;
+
   try {
-    const command =
+    const stdout =
       process.platform === "win32"
         ? execFileSync(
             "powershell.exe",
             [
               "-NoProfile",
               "-Command",
-              `(Get-CimInstance Win32_Process -Filter "ProcessId=${pid}").CommandLine`,
+              `Get-CimInstance Win32_Process -Filter "${uniquePids
+                .map((pid) => `ProcessId=${pid}`)
+                .join(" OR ")}" | ForEach-Object { "$($_.ProcessId) $($_.CommandLine)" }`,
             ],
             {
               encoding: "utf-8",
-              timeout: 1000,
+              timeout: COMMAND_LINE_TIMEOUT_MS,
               stdio: ["ignore", "pipe", "ignore"],
               windowsHide: true,
             },
-          ).trim()
-        : execFileSync("ps", ["-p", String(pid), "-o", "command="], {
-            encoding: "utf-8",
-            timeout: 1000,
-            stdio: ["ignore", "pipe", "ignore"],
-          }).trim();
-    return pattern.test(command);
+          )
+        : execFileSync(
+            "ps",
+            ["-p", uniquePids.join(","), "-o", "pid=,command="],
+            {
+              encoding: "utf-8",
+              timeout: COMMAND_LINE_TIMEOUT_MS,
+              stdio: ["ignore", "pipe", "ignore"],
+            },
+          );
+    for (const line of stdout.split(/\r?\n/)) {
+      const match = PROCESS_LIST_LINE_RE.exec(line);
+      if (!match) continue;
+      const pid = Number(match[1]);
+      if (isValidPid(pid)) {
+        out.set(pid, match[2].trim());
+      }
+    }
   } catch {
-    return false;
+    // Fail closed: callers treat absent PIDs as unverified.
   }
+  return out;
+}
+
+export function isSupervisorProcess(
+  pid: number,
+  channel: string,
+  worker: string,
+): boolean {
+  if (!isValidPid(pid)) return false;
+  return matchesSupervisorCommand(
+    readProcessCommands([pid]).get(pid),
+    channel,
+    worker,
+  );
 }
 
 function escapeRegExp(s: string): string {
@@ -608,17 +665,17 @@ export async function enforceSpawnBudget(
     { project, ...(input.now !== undefined ? { now: input.now } : {}) },
   );
 
-  // Re-probe after cleanup so we don't double-count workers that have
-  // been signalled but haven't actually torn down their pid files yet.
-  // Wait briefly for the SIGTERM to translate into pid-file removal; if
-  // a worker is taking its grace period, just exclude killed workers
-  // from the count.
+  // Subtract signalled supervisors directly from the single initial scan
+  // instead of re-reading every channel's events.jsonl and re-running ps.
   const killedIds = new Set(
     cleanup.killed.map((w) => `${w.channel}::${w.workerId}`),
   );
-  const remaining = scanLiveWorkers(scanOpts).filter(
-    (w) => !killedIds.has(`${w.channel}::${w.workerId}`),
-  );
+  const remaining =
+    killedIds.size === 0
+      ? initial
+      : initial.filter(
+          (w) => !killedIds.has(`${w.channel}::${w.workerId}`),
+        );
 
   const allowed =
     input.policy.maxLiveWorkers <= 0 ||

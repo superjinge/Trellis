@@ -14,9 +14,10 @@ import type { ChildProcessByStdio } from "node:child_process";
 import fs from "node:fs";
 import type { Readable, Writable } from "node:stream";
 
+import { appendEvent } from "@mindfoldhq/trellis-core/channel";
+
 import type { WorkerAdapter } from "../adapters/index.js";
 import type { ParseResult } from "../adapters/types.js";
-import { appendEvent } from "../store/events.js";
 import { workerFile } from "../store/paths.js";
 import type { ShutdownController } from "./shutdown.js";
 import type { TurnOutcome, TurnTracker } from "./turns.js";

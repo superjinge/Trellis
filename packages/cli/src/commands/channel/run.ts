@@ -13,6 +13,12 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 
+import {
+  readLastSeq,
+  watchChannelEvents,
+  type ChannelEvent,
+} from "@mindfoldhq/trellis-core/channel";
+
 import type { Provider } from "./adapters/index.js";
 import { createChannel } from "./create.js";
 import { channelRm } from "./rm.js";
@@ -24,8 +30,6 @@ import {
   eventsPath,
   projectKey,
 } from "./store/paths.js";
-import { readLastSeq, type ChannelEvent } from "./store/events.js";
-import { watchEvents } from "./store/watch.js";
 
 export interface RunOptions {
   /** Optional channel name; auto-generated if omitted. */
@@ -115,14 +119,16 @@ async function waitForDone(
   const abort = new AbortController();
   const timer = setTimeout(() => abort.abort(), timeoutMs);
   try {
-    for await (const ev of watchEvents(
-      channelName,
-      {
+    for await (const ev of watchChannelEvents({
+      channel: channelName,
+      projectKey: project,
+      filter: {
         self: "main",
         from: [workerName, `supervisor:${workerName}`, "cli:kill"],
       },
-      { signal: abort.signal, sinceSeq, project },
-    )) {
+      signal: abort.signal,
+      sinceSeq,
+    })) {
       if (ev.by === "cli:kill") {
         const target =
           (ev as { worker?: string; as?: string }).worker ??

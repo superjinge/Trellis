@@ -7,12 +7,18 @@ import { PassThrough } from "node:stream";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import {
+  matchesEventFilter,
+  readChannelEvents,
+} from "@mindfoldhq/trellis-core/channel";
+
 import { createChannel } from "../../src/commands/channel/create.js";
 import {
   channelContextAdd,
   channelContextList,
 } from "../../src/commands/channel/context.js";
 import { channelInterrupt } from "../../src/commands/channel/interrupt.js";
+import { channelList } from "../../src/commands/channel/list.js";
 import { channelMessages } from "../../src/commands/channel/messages.js";
 import { channelSend } from "../../src/commands/channel/send.js";
 import { finalizeSupervisorExit } from "../../src/commands/channel/supervisor.js";
@@ -29,8 +35,6 @@ import {
   channelTitleSet,
 } from "../../src/commands/channel/title.js";
 import { channelThreadPost } from "../../src/commands/channel/threads.js";
-import { readChannelEvents } from "../../src/commands/channel/store/events.js";
-import { matchesEventFilter } from "../../src/commands/channel/store/filter.js";
 import {
   channelRoot,
   eventsPath,
@@ -142,7 +146,10 @@ describe("channel storage and forum channels", () => {
       thread: "issue-1",
     });
 
-    const events = await readChannelEvents("roadmap", "_global");
+    const events = await readChannelEvents({
+      channel: "roadmap",
+      projectKey: "_global",
+    });
     const state = reduceThreads(events);
 
     expect(state).toHaveLength(1);
@@ -201,7 +208,10 @@ describe("channel storage and forum channels", () => {
       scope: "global",
     });
 
-    const events = await readChannelEvents("dupe", "_global");
+    const events = await readChannelEvents({
+      channel: "dupe",
+      projectKey: "_global",
+    });
     expect(events.at(-1)).toMatchObject({
       kind: "message",
       text: "global message",
@@ -218,10 +228,10 @@ describe("channel storage and forum channels", () => {
       deliveryMode: "requireKnownWorker",
     });
 
-    const events = await readChannelEvents(
-      "strict-send",
-      projectKey(projectDir),
-    );
+    const events = await readChannelEvents({
+      channel: "strict-send",
+      projectKey: projectKey(projectDir),
+    });
     expect(events.at(-1)).toMatchObject({
       kind: "undeliverable",
       targetWorker: "ghost",
@@ -246,10 +256,10 @@ describe("channel storage and forum channels", () => {
       textFile: bodyFile,
     });
 
-    const events = await readChannelEvents(
-      "file-post",
-      projectKey(projectDir),
-    );
+    const events = await readChannelEvents({
+      channel: "file-post",
+      projectKey: projectKey(projectDir),
+    });
     expect(events.at(-1)).toMatchObject({
       kind: "thread",
       action: "comment",
@@ -274,10 +284,10 @@ describe("channel storage and forum channels", () => {
       textFile: bodyFile,
     });
 
-    const events = await readChannelEvents(
-      "precedence-post",
-      projectKey(projectDir),
-    );
+    const events = await readChannelEvents({
+      channel: "precedence-post",
+      projectKey: projectKey(projectDir),
+    });
     expect(events.at(-1)).toMatchObject({
       kind: "thread",
       action: "comment",
@@ -306,10 +316,10 @@ describe("channel storage and forum channels", () => {
     stdin.end("Body from stdin\n");
     await posted;
 
-    const events = await readChannelEvents(
-      "stdin-post",
-      projectKey(projectDir),
-    );
+    const events = await readChannelEvents({
+      channel: "stdin-post",
+      projectKey: projectKey(projectDir),
+    });
     expect(events.at(-1)).toMatchObject({
       kind: "thread",
       action: "comment",
@@ -341,10 +351,10 @@ describe("channel storage and forum channels", () => {
     });
     await channelTitleClear("defaults", {});
 
-    const events = await readChannelEvents(
-      "defaults",
-      projectKey(projectDir),
-    );
+    const events = await readChannelEvents({
+      channel: "defaults",
+      projectKey: projectKey(projectDir),
+    });
     expect(events.slice(-4).map((event) => event.by)).toEqual([
       "main",
       "main",
@@ -379,7 +389,10 @@ describe("channel storage and forum channels", () => {
       tracker,
     );
 
-    const events = await readChannelEvents("turns", projectKey(projectDir));
+    const events = await readChannelEvents({
+      channel: "turns",
+      projectKey: projectKey(projectDir),
+    });
     expect(events.slice(-2)).toMatchObject([
       { kind: "done", by: "worker", duration_ms: 10 },
       {
@@ -444,10 +457,10 @@ describe("channel storage and forum channels", () => {
     abort.abort();
     await watcher;
 
-    const events = await readChannelEvents(
-      "interrupt-turns",
-      projectKey(projectDir),
-    );
+    const events = await readChannelEvents({
+      channel: "interrupt-turns",
+      projectKey: projectKey(projectDir),
+    });
     expect(events.slice(-4)).toMatchObject([
       {
         kind: "interrupt_requested",
@@ -543,13 +556,105 @@ describe("channel storage and forum channels", () => {
     abort.abort();
     await watcher;
 
-    const events = await readChannelEvents("queued-turns", projectKey(projectDir));
+    const events = await readChannelEvents({
+      channel: "queued-turns",
+      projectKey: projectKey(projectDir),
+    });
     expect(events.slice(-3)).toMatchObject([
       { kind: "done", by: "worker" },
       { kind: "turn_finished", inputSeq: 2, turnId: "msg:2" },
       { kind: "turn_started", inputSeq: 3, turnId: "msg:3" },
     ]);
     expect(stdinWrite).toHaveBeenCalledWith(JSON.stringify({ text: "second" }));
+  });
+
+  it("channelList summarizes head+tail channels with mid-file title, pids, ephemeral filter, and invalid dir skip", async () => {
+    const pk = projectKey(projectDir);
+    const bucket = path.join(channelRoot(), pk);
+    await createChannel("alpha", { by: "main", task: "perf-11" });
+    const alphaDir = path.join(bucket, "alpha");
+    const alphaEvents: string[] = [
+      JSON.stringify({
+        seq: 1,
+        ts: "2027-01-01T00:00:00.000Z",
+        kind: "create",
+        by: "main",
+        cwd: projectDir,
+        scope: "project",
+        type: "chat",
+        task: "perf-11",
+      }),
+    ];
+    for (let s = 2; s <= 12; s++) {
+      alphaEvents.push(
+        JSON.stringify({
+          seq: s,
+          ts: `2027-01-01T00:00:${String(s).padStart(2, "0")}.000Z`,
+          kind: "message",
+          by: "main",
+          text: `msg-${s}`,
+        }),
+      );
+    }
+    alphaEvents.push(
+      JSON.stringify({
+        seq: 13,
+        ts: "2027-01-01T00:00:13.000Z",
+        kind: "channel",
+        action: "title",
+        by: "main",
+        title: "Mid-log Title",
+      }),
+    );
+    for (let s = 14; s <= 35; s++) {
+      alphaEvents.push(
+        JSON.stringify({
+          seq: s,
+          ts: `2027-01-01T00:00:${String(s).padStart(2, "0")}.000Z`,
+          kind: s === 35 ? "done" : "message",
+          by: "w1",
+          ...(s === 35 ? { duration_ms: 10 } : { text: `msg-${s}` }),
+        }),
+      );
+    }
+    fs.writeFileSync(
+      path.join(alphaDir, "events.jsonl"),
+      alphaEvents.join("\n") + "\n",
+    );
+    fs.writeFileSync(path.join(alphaDir, "alive.pid"), String(process.pid));
+    fs.writeFileSync(path.join(alphaDir, "dead.pid"), "999999");
+
+    await createChannel("temp-ch", { by: "main", ephemeral: true });
+    fs.mkdirSync(path.join(bucket, "bad name"), { recursive: true });
+    fs.writeFileSync(path.join(bucket, "bad name", "events.jsonl"), "");
+
+    const logSpy = vi.mocked(console.log);
+    logSpy.mockClear();
+    await channelList({ json: true });
+    const defaultRows = JSON.parse(String(logSpy.mock.calls[0][0])) as {
+      name: string;
+      description?: string;
+      totalEvents: number;
+      workersAlive: number;
+      workersTotal: number;
+      lastEventKind?: string;
+    }[];
+    expect(defaultRows).toHaveLength(1);
+    expect(defaultRows[0]).toMatchObject({
+      name: "alpha",
+      description: "Mid-log Title",
+      totalEvents: 35,
+      workersAlive: 1,
+      workersTotal: 2,
+      lastEventKind: "done",
+    });
+
+    logSpy.mockClear();
+    await channelList({ json: true, all: true });
+    const allRows = JSON.parse(String(logSpy.mock.calls[0][0])) as {
+      name: string;
+    }[];
+    expect(allRows.map((r) => r.name).sort()).toEqual(["alpha", "temp-ch"]);
   });
 });
 

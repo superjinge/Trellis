@@ -9,7 +9,8 @@
 import fs from "node:fs";
 import path from "node:path";
 
-import { pidAlive } from "./store/lock.js";
+import { pidAlive } from "@mindfoldhq/trellis-core/channel";
+
 import {
   channelDir,
   channelRoot,

@@ -1,4 +1,4 @@
-import type { ChannelEventKind } from "../store/events.js";
+import type { ChannelEventKind } from "@mindfoldhq/trellis-core/channel";
 
 /**
  * Event emitted by an adapter from a single line of worker stdout.

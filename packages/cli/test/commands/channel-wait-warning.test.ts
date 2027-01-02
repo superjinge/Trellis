@@ -4,8 +4,13 @@ import path from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import {
+  appendEvent,
+  readChannelEvents,
+  type ChannelEvent,
+} from "@mindfoldhq/trellis-core/channel";
+
 import { createChannel } from "../../src/commands/channel/create.js";
-import { appendEvent } from "../../src/commands/channel/store/events.js";
 import { projectKey } from "../../src/commands/channel/store/paths.js";
 import {
   SUPERVISOR_TIMEOUT_WARNING_REMAINING_MS,
@@ -13,8 +18,6 @@ import {
   type SupervisorShutdownProbe,
 } from "../../src/commands/channel/supervisor/warning.js";
 import { channelWait } from "../../src/commands/channel/wait.js";
-import { readChannelEvents } from "../../src/commands/channel/store/events.js";
-import type { ChannelEvent } from "../../src/commands/channel/store/events.js";
 
 const noop = (): void => undefined;
 
@@ -53,7 +56,10 @@ async function waitForWarning(
 ): Promise<ChannelEvent | undefined> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    const events = await readChannelEvents(channel, projectKey(env.projectDir));
+    const events = await readChannelEvents({
+      channel,
+      projectKey: projectKey(env.projectDir),
+    });
     const warning = events.find((e) => e.kind === "supervisor_warning");
     if (warning) return warning;
     await new Promise((r) => setTimeout(r, 10));
@@ -340,10 +346,10 @@ describe("scheduleSupervisorTimeoutWarning", () => {
     // Wait extra time to give any duplicate fire a chance to land.
     await new Promise((r) => setTimeout(r, 100));
 
-    const events = await readChannelEvents(
-      "warn-once",
-      projectKey(env.projectDir),
-    );
+    const events = await readChannelEvents({
+      channel: "warn-once",
+      projectKey: projectKey(env.projectDir),
+    });
     const warnings = events.filter((e) => e.kind === "supervisor_warning");
     expect(warnings).toHaveLength(1);
   });
@@ -417,10 +423,10 @@ describe("scheduleSupervisorTimeoutWarning", () => {
       timeout_ms: 5_000,
     });
 
-    const events = await readChannelEvents(
-      "warn-then-kill",
-      projectKey(env.projectDir),
-    );
+    const events = await readChannelEvents({
+      channel: "warn-then-kill",
+      projectKey: projectKey(env.projectDir),
+    });
     const kinds = events.map((e) => e.kind);
     expect(kinds).toContain("supervisor_warning");
     expect(kinds).toContain("killed");

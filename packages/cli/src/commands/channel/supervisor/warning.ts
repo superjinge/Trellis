@@ -14,7 +14,7 @@
  * funnel deliberately only owns kill ladder + `killed` append.
  */
 
-import { appendEvent } from "../store/events.js";
+import { appendEvent } from "@mindfoldhq/trellis-core/channel";
 
 /** Default lead time before the supervisor timeout (ms) to fire the warning. */
 export const SUPERVISOR_TIMEOUT_WARNING_REMAINING_MS = 5 * 60_000;

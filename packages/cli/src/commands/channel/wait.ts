@@ -1,4 +1,9 @@
-import { parseChannelKinds } from "./store/events.js";
+import {
+  parseChannelKinds,
+  watchChannelEvents,
+  type WatchFilter,
+} from "@mindfoldhq/trellis-core/channel";
+
 import { resolveExistingChannelRef } from "./store/paths.js";
 import {
   normalizeThreadKey,
@@ -6,7 +11,6 @@ import {
   parseChannelScope,
   parseThreadAction,
 } from "./store/schema.js";
-import { watchEvents, type WatchFilter } from "./store/watch.js";
 
 export interface WaitOptions {
   as: string;
@@ -57,9 +61,11 @@ export async function channelWait(
   const pending = opts.all ? new Set(fromList) : null;
 
   try {
-    for await (const ev of watchEvents(channelName, filter, {
+    for await (const ev of watchChannelEvents({
+      channel: channelName,
+      projectKey: ref.project,
+      filter,
       signal: abort.signal,
-      project: ref.project,
     })) {
       console.log(JSON.stringify(ev));
       if (!pending) return;

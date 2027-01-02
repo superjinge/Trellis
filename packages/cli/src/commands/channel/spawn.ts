@@ -3,7 +3,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import type { InboxPolicy } from "@mindfoldhq/trellis-core/channel";
+import {
+  pidAlive,
+  withLock,
+  type InboxPolicy,
+} from "@mindfoldhq/trellis-core/channel";
 
 import { loadAgent } from "./agent-loader.js";
 import type { CodexSandboxMode } from "./adapters/codex.js";
@@ -15,7 +19,6 @@ import {
   formatBudgetOverflowError,
   resolveWorkerGuardConfig,
 } from "./guard.js";
-import { pidAlive, withLock } from "./store/lock.js";
 import {
   channelDir,
   projectDir,

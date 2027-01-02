@@ -4,6 +4,11 @@ import path from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import {
+  appendEvent,
+  readChannelEvents,
+} from "@mindfoldhq/trellis-core/channel";
+
 import { createChannel } from "../../src/commands/channel/create.js";
 import {
   DEFAULT_IDLE_TTL_MS,
@@ -20,7 +25,6 @@ import {
   scanLiveWorkers,
   type LiveWorker,
 } from "../../src/commands/channel/guard.js";
-import { appendEvent } from "../../src/commands/channel/store/events.js";
 import {
   projectKey,
   workerFile,
@@ -420,9 +424,10 @@ describe("scanLiveWorkers + enforceSpawnBudget (integration)", () => {
         "utf-8",
       ),
     ).toBe("idle-timeout\n");
-    const events = await import("../../src/commands/channel/store/events.js").then(
-      (m) => m.readChannelEvents("c3", env.projectKey),
-    );
+    const events = await readChannelEvents({
+      channel: "c3",
+      projectKey: env.projectKey,
+    });
     expect(events.some((e) => e.kind === "killed")).toBe(false);
   });
 

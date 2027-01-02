@@ -15,14 +15,14 @@ import type { Readable, Writable } from "node:stream";
 
 import {
   DEFAULT_INBOX_POLICY,
+  appendEvent,
   matchesInboxPolicy,
+  watchChannelEvents,
   type InboxPolicy,
 } from "@mindfoldhq/trellis-core/channel";
 
 import type { WorkerAdapter } from "../adapters/index.js";
-import { appendEvent } from "../store/events.js";
-import { workerFile } from "../store/paths.js";
-import { watchEvents } from "../store/watch.js";
+import { currentProjectKey, workerFile } from "../store/paths.js";
 import type { ShutdownController } from "./shutdown.js";
 import type { TurnTracker } from "./turns.js";
 
@@ -58,22 +58,20 @@ export async function runInboxWatcher(args: InboxWatcherArgs): Promise<void> {
   // respawn after kill → last forwarded seq (no replay).
   let cursor = readInboxCursor(channelName, workerName, project);
 
-  for await (const ev of watchEvents(
-    channelName,
-    {
+  for await (const ev of watchChannelEvents({
+    channel: channelName,
+    projectKey: project ?? currentProjectKey(),
+    filter: {
       self: workerName, // ignore our own events
       kind: ["message", "interrupt_requested"],
     },
     // First run with cursor=0 reads backlog from start; subsequent runs
     // use sinceSeq to skip already-processed events. Both cases tail
     // future events normally.
-    {
-      signal,
-      sinceSeq: cursor,
-      fromStart: cursor === 0 ? true : undefined,
-      project,
-    },
-  )) {
+    signal,
+    sinceSeq: cursor,
+    fromStart: cursor === 0 ? true : undefined,
+  })) {
     if (signal.aborted) return;
     if (ev.kind === "message") {
       // Core decides delivery from the worker's inbox policy: explicitOnly
