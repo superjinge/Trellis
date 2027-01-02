@@ -219,19 +219,22 @@ function isMaybeClaudeLine(
     : Buffer.from(lineBuf.buffer, lineBuf.byteOffset, lineBuf.byteLength);
   if (buf.indexOf(BACKSLASH_U) !== -1) return true;
   if (isClaudeSkippedTopLevelType(buf)) return false;
-  if (buf.indexOf(MESSAGE_KEY_BYTES) === -1) return false;
+  const firstMsgIdx = buf.indexOf(MESSAGE_KEY_BYTES);
+  if (firstMsgIdx === -1) return false;
   const hasUser = buf.indexOf(USER_BYTES) !== -1;
   const hasAssistant = buf.indexOf(ASSISTANT_BYTES) !== -1;
   if (!hasUser && !hasAssistant) return false;
   if (buf.indexOf(COMPACT_SUMMARY_BYTES) !== -1) return true;
   // Structural `tool_result` user-array guard: require the full
   // `"message":{"role":"user","content":[` structure (immune to literal
-  // `"content":[` inside user text) AND ensure no second `"message"` key
-  // exists anywhere on the line (immune to nested `toolUseResult.message`).
+  // `"content":[` inside user text) AND ensure no other `"message"` key
+  // exists anywhere on the line before OR after it (immune to nested
+  // `toolUseResult.message` / trailing `extra.message`).
   if (hasUser && !hasAssistant) {
     const arrIdx = buf.indexOf(MESSAGE_USER_ARRAY_BYTES);
     if (
       arrIdx !== -1 &&
+      firstMsgIdx === arrIdx &&
       buf.indexOf(MESSAGE_KEY_BYTES, arrIdx + MESSAGE_KEY_BYTES.length) === -1
     ) {
       return false;

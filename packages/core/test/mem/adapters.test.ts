@@ -553,6 +553,19 @@ describe("claudeListSessions / claudeExtractDialogue", () => {
           type: "user",
           message: {
             role: "user",
+            content: "real user with trailing nested message",
+          },
+          extra: {
+            message: {
+              role: "user",
+              content: [{ type: "tool_result", content: "x" }],
+            },
+          },
+        }),
+        JSON.stringify({
+          type: "user",
+          message: {
+            role: "user",
             content: [{ type: "tool_result", content: "ignored" }],
           },
         }),
@@ -582,6 +595,7 @@ describe("claudeListSessions / claudeExtractDialogue", () => {
         text: 'Please inspect "content":[{"type":"tool_result"}]',
       },
       { role: "user", text: "real user with nested result" },
+      { role: "user", text: "real user with trailing nested message" },
     ]);
     const collected = collectClaudeTurnsAndEvents(s);
     expect(collected.events).toHaveLength(1);

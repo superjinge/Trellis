@@ -230,7 +230,20 @@ function scanChannelTitleAndLines(
           while (lineStart < n) {
             const nl = buf.indexOf(0x0a, lineStart);
             if (nl < 0 || nl >= n) break;
-            title = applyTitleLine(title, buf, lineStart, nl);
+            if (
+              scanStart === 0 &&
+              lineStart === 0 &&
+              prevLineStart < chunkOffset
+            ) {
+              const fullLine = readAtSync(
+                fd,
+                prevLineStart,
+                chunkOffset + nl - prevLineStart,
+              );
+              title = applyTitleLine(title, fullLine, 0, fullLine.length);
+            } else {
+              title = applyTitleLine(title, buf, lineStart, nl);
+            }
             lineStart = nl + 1;
           }
           if (lineStart < n) {

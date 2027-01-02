@@ -517,5 +517,52 @@ describe("reduceChannelMetadata", () => {
       const summary = await summarizeChannelHeadTail({ channel: "big-gap" });
       expect(summary?.totalEvents).toBe(991);
     });
+
+    it("recovers 2-chunk split title events when channel or \\u appears past bridge bytes", async () => {
+      for (const [name, kindLiteral, expectedTitle] of [
+        ["two-chunk-plain", "channel", "Recovered Plain Title"],
+        ["two-chunk-esc", "\\u0063hannel", "Recovered Escaped Title"],
+      ] as const) {
+        await createChannel({ channel: name, by: "main", type: "chat" });
+        const file = eventsPath(name);
+        const chunk = 256 * 1024;
+        const headSize = fs.statSync(file).size;
+        const filler =
+          JSON.stringify({
+            seq: 2,
+            ts: "2027-01-01T00:00:01.000Z",
+            kind: "message",
+            by: "main",
+            text: "h".repeat(chunk - headSize - 200),
+          }) + "\n";
+        fs.appendFileSync(file, filler);
+        const startOfTitle = fs.statSync(file).size;
+        expect(startOfTitle).toBeLessThan(chunk);
+        // Place "kind":"channel" / "\u0063hannel" at 256KB + 20KB (well past BRIDGE_HALF_BYTES = 7).
+        const lead = `{"seq":3,"ts":"2027-01-01T00:00:02.000Z","action":"title","title":"${expectedTitle}","pad":"`;
+        const padLen = chunk + 20000 - startOfTitle - Buffer.byteLength(lead);
+        const line =
+          lead + "p".repeat(padLen) + `","kind":"${kindLiteral}"}\n`;
+        fs.appendFileSync(file, line);
+
+        const tailLines: string[] = [];
+        for (let seq = 4; seq <= 35; seq++) {
+          tailLines.push(
+            JSON.stringify({
+              seq,
+              ts: "2027-01-01T00:00:03.000Z",
+              kind: "message",
+              by: "main",
+              text: `tail-${seq}`,
+            }),
+          );
+        }
+        fs.appendFileSync(file, tailLines.join("\n") + "\n");
+
+        const summary = await summarizeChannelHeadTail({ channel: name });
+        expect(summary?.title).toBe(expectedTitle);
+        expect(summary?.totalEvents).toBe(35);
+      }
+    });
   });
 });

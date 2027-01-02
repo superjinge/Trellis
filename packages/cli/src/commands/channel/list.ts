@@ -65,7 +65,7 @@ export async function channelList(opts: ListOptions = {}): Promise<void> {
         ? listProjects()
         : [currentProjectKey()];
 
-  const tasks: Promise<ChannelSummary | null>[] = [];
+  const targets: { name: string; project: string }[] = [];
   for (const project of projects) {
     const dir = projectDir(project);
     let entries: fs.Dirent[];
@@ -77,10 +77,23 @@ export async function channelList(opts: ListOptions = {}): Promise<void> {
     for (const entry of entries) {
       if (entry.name.startsWith(".") || !entry.isDirectory()) continue;
       if (!isSafeName(entry.name)) continue;
-      tasks.push(summarize(entry.name, project));
+      targets.push({ name: entry.name, project });
     }
   }
-  const summaries = (await Promise.all(tasks)).filter(
+  const SUMMARY_CONCURRENCY = 16;
+  const rawSummaries: (ChannelSummary | null)[] = new Array(targets.length);
+  let nextIdx = 0;
+  const workerCount = Math.min(SUMMARY_CONCURRENCY, targets.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIdx < targets.length) {
+        const idx = nextIdx++;
+        const target = targets[idx];
+        rawSummaries[idx] = await summarize(target.name, target.project);
+      }
+    }),
+  );
+  const summaries = rawSummaries.filter(
     (s): s is ChannelSummary => s !== null,
   );
 

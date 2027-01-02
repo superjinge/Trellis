@@ -114,7 +114,7 @@ function isDurableStateFile(relativePath: string): boolean {
 }
 
 async function rollbackBatch(entries: readonly RollbackEntry[]): Promise<void> {
-  await Promise.allSettled(
+  const results = await Promise.allSettled(
     entries.map(async (entry) => {
       if (entry.kind === "created") {
         try {
@@ -130,6 +130,18 @@ async function rollbackBatch(entries: readonly RollbackEntry[]): Promise<void> {
       await fs.promises.chmod(entry.filePath, entry.prevMode);
     }),
   );
+  for (let i = 0; i < results.length; i++) {
+    const res = results[i];
+    if (res.status === "rejected") {
+      const msg =
+        res.reason instanceof Error ? res.reason.message : String(res.reason);
+      console.warn(
+        chalk.yellow(
+          `Warning: rollback failed for ${entries[i].filePath}: ${msg}`,
+        ),
+      );
+    }
+  }
 }
 
 async function overwriteWithRollback(

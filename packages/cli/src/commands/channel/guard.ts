@@ -467,6 +467,8 @@ function matchesSupervisorCommand(
   return pattern.test(command);
 }
 
+const WIN_CIM_PID_BATCH_SIZE = 64;
+
 function readProcessCommands(pids: readonly number[]): Map<number, string> {
   const out = new Map<number, string>();
   const uniquePids: number[] = [];
@@ -478,34 +480,7 @@ function readProcessCommands(pids: readonly number[]): Map<number, string> {
   }
   if (uniquePids.length === 0) return out;
 
-  try {
-    const stdout =
-      process.platform === "win32"
-        ? execFileSync(
-            "powershell.exe",
-            [
-              "-NoProfile",
-              "-Command",
-              `Get-CimInstance Win32_Process -Filter "${uniquePids
-                .map((pid) => `ProcessId=${pid}`)
-                .join(" OR ")}" | ForEach-Object { "$($_.ProcessId) $($_.CommandLine)" }`,
-            ],
-            {
-              encoding: "utf-8",
-              timeout: COMMAND_LINE_TIMEOUT_MS,
-              stdio: ["ignore", "pipe", "ignore"],
-              windowsHide: true,
-            },
-          )
-        : execFileSync(
-            "ps",
-            ["-p", uniquePids.join(","), "-o", "pid=,command="],
-            {
-              encoding: "utf-8",
-              timeout: COMMAND_LINE_TIMEOUT_MS,
-              stdio: ["ignore", "pipe", "ignore"],
-            },
-          );
+  const parseStdout = (stdout: string): void => {
     for (const line of stdout.split(/\r?\n/)) {
       const match = PROCESS_LIST_LINE_RE.exec(line);
       if (!match) continue;
@@ -513,6 +488,42 @@ function readProcessCommands(pids: readonly number[]): Map<number, string> {
       if (isValidPid(pid)) {
         out.set(pid, match[2].trim());
       }
+    }
+  };
+
+  try {
+    if (process.platform === "win32") {
+      for (let i = 0; i < uniquePids.length; i += WIN_CIM_PID_BATCH_SIZE) {
+        const batch = uniquePids.slice(i, i + WIN_CIM_PID_BATCH_SIZE);
+        const stdout = execFileSync(
+          "powershell.exe",
+          [
+            "-NoProfile",
+            "-Command",
+            `Get-CimInstance Win32_Process -Filter "${batch
+              .map((pid) => `ProcessId=${pid}`)
+              .join(" OR ")}" | ForEach-Object { "$($_.ProcessId) $($_.CommandLine)" }`,
+          ],
+          {
+            encoding: "utf-8",
+            timeout: COMMAND_LINE_TIMEOUT_MS,
+            stdio: ["ignore", "pipe", "ignore"],
+            windowsHide: true,
+          },
+        );
+        parseStdout(stdout);
+      }
+    } else {
+      const stdout = execFileSync(
+        "ps",
+        ["-p", uniquePids.join(","), "-o", "pid=,command="],
+        {
+          encoding: "utf-8",
+          timeout: COMMAND_LINE_TIMEOUT_MS,
+          stdio: ["ignore", "pipe", "ignore"],
+        },
+      );
+      parseStdout(stdout);
     }
   } catch {
     // Fail closed: callers treat absent PIDs as unverified.

@@ -50,7 +50,7 @@ import {
   preserveExistingConfigScalar,
 } from "./update/config-and-managed.js";
 import {
-  createFullBackup,
+  createFullBackupAsync,
   getInstalledVersion,
   getLatestNpmVersion,
   shouldExcludeFromBackup,
@@ -541,7 +541,7 @@ export async function update(options: UpdateOptions): Promise<void> {
     }
   }
 
-  const backupDir = createFullBackup(cwd);
+  const backupDir = await createFullBackupAsync(cwd);
   if (backupDir) {
     console.log(
       chalk.gray(`\nBackup created: ${path.relative(cwd, backupDir)}/`),

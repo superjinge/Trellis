@@ -143,7 +143,8 @@ export function workerLockPath(
  *   - it doesn't have a `.bucket` marker (so it's not a project bucket)
  *   - AND it contains an `events.jsonl` directly inside
  *
- * Buckets named `_legacy` and `_default` are reserved and never moved.
+ * Buckets named `_legacy`, `_default`, and `_global` (`GLOBAL_PROJECT_KEY`)
+ * are reserved and never moved.
  */
 export function migrateLegacyChannels(): void {
   const root = channelRoot();
