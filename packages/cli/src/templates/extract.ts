@@ -1,7 +1,12 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
-import { ensureDir, writeFile } from "../utils/file-writer.js";
+import {
+  ensureDir,
+  getWriteMode,
+  runWithConcurrency,
+  writeFile,
+} from "../utils/file-writer.js";
 import { replacePythonCommandLiterals } from "../configurators/shared.js";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -103,6 +108,12 @@ export function readCommand(filename: string): string {
   return readTemplate("commands", filename);
 }
 
+interface CopyFileEntry {
+  srcPath: string;
+  destPath: string;
+  isExecutable: boolean;
+}
+
 /**
  * Copy a directory from trellis templates to target, making scripts executable.
  */
@@ -113,29 +124,57 @@ export async function copyTrellisDir(
 ): Promise<void> {
   const trellisPath = getTrellisSourcePath();
   const srcPath = path.join(trellisPath, srcRelativePath);
-  await copyDirRecursive(srcPath, destPath, options);
+  const createdDirs = new Set<string>();
+  const files: CopyFileEntry[] = [];
+  collectDirEntries(srcPath, destPath, createdDirs, files, options);
+
+  const interactive = getWriteMode() === "ask" && Boolean(process.stdin.isTTY);
+  if (interactive) {
+    for (const file of files) {
+      const content = await fs.promises.readFile(file.srcPath, "utf-8");
+      await writeFile(file.destPath, replacePythonCommandLiterals(content), {
+        executable: file.isExecutable,
+      });
+    }
+    return;
+  }
+
+  await runWithConcurrency(files, async (file) => {
+    const content = await fs.promises.readFile(file.srcPath, "utf-8");
+    await writeFile(file.destPath, replacePythonCommandLiterals(content), {
+      executable: file.isExecutable,
+    });
+  });
 }
 
-async function copyDirRecursive(
+function collectDirEntries(
   src: string,
   dest: string,
+  createdDirs: Set<string>,
+  files: CopyFileEntry[],
   options?: { executable?: boolean },
-): Promise<void> {
-  ensureDir(dest);
+): void {
+  ensureDir(dest, createdDirs);
 
-  for (const entry of fs.readdirSync(src)) {
-    const srcPath = path.join(src, entry);
-    const destPath = path.join(dest, entry);
-    const stat = fs.statSync(srcPath);
+  for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
+    const srcPath = path.join(src, entry.name);
+    const destPath = path.join(dest, entry.name);
+    const isDir = entry.isDirectory()
+      ? true
+      : entry.isFile()
+        ? false
+        : fs.statSync(srcPath).isDirectory();
 
-    if (stat.isDirectory()) {
-      await copyDirRecursive(srcPath, destPath, options);
+    if (isDir) {
+      collectDirEntries(srcPath, destPath, createdDirs, files, options);
     } else {
-      const content = fs.readFileSync(srcPath, "utf-8");
-      const isExecutable =
-        options?.executable && (entry.endsWith(".sh") || entry.endsWith(".py"));
-      await writeFile(destPath, replacePythonCommandLiterals(content), {
-        executable: isExecutable,
+      files.push({
+        srcPath,
+        destPath,
+        isExecutable: Boolean(
+          options?.executable &&
+            (entry.name.endsWith(".sh") || entry.name.endsWith(".py")),
+        ),
       });
     }
   }

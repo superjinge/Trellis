@@ -3,6 +3,8 @@ import path from "node:path";
 import chalk from "chalk";
 import inquirer from "inquirer";
 
+import { writeFileAtomicAsync } from "../../utils/atomic-write.js";
+import { runWithConcurrency } from "../../utils/file-writer.js";
 import { DIR_NAMES } from "../../constants/paths.js";
 import { emptyTaskJson } from "../../utils/task-json.js";
 import { toPosix } from "../../utils/posix.js";
@@ -99,8 +101,68 @@ export async function promptConflictResolution(
   }
 }
 
+type RollbackEntry =
+  | { kind: "created"; filePath: string }
+  | { kind: "overwritten"; filePath: string; prevContent: Buffer; prevMode: number };
+
+function isExecutableTemplate(relativePath: string): boolean {
+  return relativePath.endsWith(".sh") || relativePath.endsWith(".py");
+}
+
+function isDurableStateFile(relativePath: string): boolean {
+  return toPosix(relativePath) === `${DIR_NAMES.WORKFLOW}/config.yaml`;
+}
+
+async function rollbackBatch(entries: readonly RollbackEntry[]): Promise<void> {
+  await Promise.allSettled(
+    entries.map(async (entry) => {
+      if (entry.kind === "created") {
+        try {
+          await fs.promises.unlink(entry.filePath);
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+            throw err;
+          }
+        }
+        return;
+      }
+      await writeFileAtomicAsync(entry.filePath, entry.prevContent);
+      await fs.promises.chmod(entry.filePath, entry.prevMode);
+    }),
+  );
+}
+
+async function overwriteWithRollback(
+  file: FileChange,
+  rollback: RollbackEntry[],
+): Promise<void> {
+  const [prevContent, stat] = await Promise.all([
+    fs.promises.readFile(file.path),
+    fs.promises.stat(file.path),
+  ]);
+  rollback.push({
+    kind: "overwritten",
+    filePath: file.path,
+    prevContent,
+    prevMode: stat.mode & 0o777,
+  });
+  // Durable state files (`config.yaml`) always use temp+rename atomic writes;
+  // pure template files use direct async write backed by in-batch rollback +
+  // the pre-update snapshot backup to avoid doubling APFS rename overhead.
+  if (isDurableStateFile(file.relativePath)) {
+    await writeFileAtomicAsync(file.path, file.newContent);
+  } else {
+    await fs.promises.writeFile(file.path, file.newContent);
+  }
+  if (isExecutableTemplate(file.relativePath)) {
+    await fs.promises.chmod(file.path, "755");
+  }
+}
+
 /**
- * Write new, auto-updated, and conflict-resolved template files to disk.
+ * Write new, auto-updated, and conflict-resolved template files to disk using
+ * deduplicated parent `mkdir` calls, bounded-concurrency async I/O,
+ * deterministic output ordering, and best-effort atomic batch rollback on error.
  */
 export async function applyTemplateWrites(
   changes: ChangeAnalysis,
@@ -111,76 +173,122 @@ export async function applyTemplateWrites(
   let updated = 0;
   let skipped = 0;
   let createdNew = 0;
+  const createdDirs = new Set<string>();
+  const rollback: RollbackEntry[] = [];
 
-  // Add new files
-  if (changes.newFiles.length > 0) {
-    console.log(chalk.blue("\nAdding new files..."));
-    for (const file of changes.newFiles) {
-      const dir = path.dirname(file.path);
-      fs.mkdirSync(dir, { recursive: true });
-      fs.writeFileSync(file.path, file.newContent);
-
-      // Make scripts executable
-      if (
-        file.relativePath.endsWith(".sh") ||
-        file.relativePath.endsWith(".py")
-      ) {
-        fs.chmodSync(file.path, "755");
-      }
-
-      console.log(chalk.green(`  + ${file.relativePath}`));
-      added++;
-    }
-  }
-
-  // Auto-update files (template updated, user didn't modify)
-  if (changes.autoUpdateFiles.length > 0) {
-    console.log(chalk.blue("\nAuto-updating template files..."));
-    for (const file of changes.autoUpdateFiles) {
-      fs.writeFileSync(file.path, file.newContent);
-
-      // Make scripts executable
-      if (
-        file.relativePath.endsWith(".sh") ||
-        file.relativePath.endsWith(".py")
-      ) {
-        fs.chmodSync(file.path, "755");
-      }
-
-      console.log(chalk.cyan(`  ↑ ${file.relativePath}`));
-      autoUpdated++;
-    }
-  }
-
-  // Handle changed files
-  if (changes.changedFiles.length > 0) {
-    console.log(chalk.blue("\n--- Resolving conflicts ---\n"));
-
-    const applyToAll: { action: ConflictAction | null } = { action: null };
-
-    for (const file of changes.changedFiles) {
-      const action = await promptConflictResolution(file, options, applyToAll);
-
-      if (action === "overwrite") {
-        fs.writeFileSync(file.path, file.newContent);
-        if (
-          file.relativePath.endsWith(".sh") ||
-          file.relativePath.endsWith(".py")
-        ) {
-          fs.chmodSync(file.path, "755");
+  try {
+    // Add new files
+    if (changes.newFiles.length > 0) {
+      console.log(chalk.blue("\nAdding new files..."));
+      const dirsToCreate: string[] = [];
+      for (const file of changes.newFiles) {
+        const dir = path.resolve(path.dirname(file.path));
+        if (!createdDirs.has(dir)) {
+          createdDirs.add(dir);
+          dirsToCreate.push(dir);
         }
-        console.log(chalk.yellow(`  ✓ Overwritten: ${file.relativePath}`));
-        updated++;
-      } else if (action === "create-new") {
-        const newPath = file.path + ".new";
-        fs.writeFileSync(newPath, file.newContent);
-        console.log(chalk.blue(`  ✓ Created: ${file.relativePath}.new`));
-        createdNew++;
-      } else {
-        console.log(chalk.gray(`  ○ Skipped: ${file.relativePath}`));
-        skipped++;
+      }
+      await runWithConcurrency(dirsToCreate, async (dir) => {
+        await fs.promises.mkdir(dir, { recursive: true });
+      });
+
+      await runWithConcurrency(changes.newFiles, async (file) => {
+        rollback.push({ kind: "created", filePath: file.path });
+        await fs.promises.writeFile(file.path, file.newContent);
+        if (isExecutableTemplate(file.relativePath)) {
+          await fs.promises.chmod(file.path, "755");
+        }
+      });
+
+      for (const file of changes.newFiles) {
+        console.log(chalk.green(`  + ${file.relativePath}`));
+        added++;
       }
     }
+
+    // Auto-update files (template updated, user didn't modify)
+    if (changes.autoUpdateFiles.length > 0) {
+      console.log(chalk.blue("\nAuto-updating template files..."));
+      await runWithConcurrency(changes.autoUpdateFiles, async (file) => {
+        await overwriteWithRollback(file, rollback);
+      });
+
+      for (const file of changes.autoUpdateFiles) {
+        console.log(chalk.cyan(`  ↑ ${file.relativePath}`));
+        autoUpdated++;
+      }
+    }
+
+    // Handle changed files
+    if (changes.changedFiles.length > 0) {
+      console.log(chalk.blue("\n--- Resolving conflicts ---\n"));
+
+      const nonInteractive =
+        options.force === true ||
+        options.skipAll === true ||
+        options.createNew === true;
+
+      if (nonInteractive) {
+        const action: ConflictAction = options.force
+          ? "overwrite"
+          : options.skipAll
+            ? "skip"
+            : "create-new";
+
+        if (action === "overwrite") {
+          await runWithConcurrency(changes.changedFiles, async (file) => {
+            await overwriteWithRollback(file, rollback);
+          });
+          for (const file of changes.changedFiles) {
+            console.log(chalk.yellow(`  ✓ Overwritten: ${file.relativePath}`));
+            updated++;
+          }
+        } else if (action === "create-new") {
+          await runWithConcurrency(changes.changedFiles, async (file) => {
+            const newPath = file.path + ".new";
+            rollback.push({ kind: "created", filePath: newPath });
+            await fs.promises.writeFile(newPath, file.newContent);
+          });
+          for (const file of changes.changedFiles) {
+            console.log(chalk.blue(`  ✓ Created: ${file.relativePath}.new`));
+            createdNew++;
+          }
+        } else {
+          for (const file of changes.changedFiles) {
+            console.log(chalk.gray(`  ○ Skipped: ${file.relativePath}`));
+            skipped++;
+          }
+        }
+      } else {
+        const applyToAll: { action: ConflictAction | null } = { action: null };
+
+        for (const file of changes.changedFiles) {
+          const action = await promptConflictResolution(
+            file,
+            options,
+            applyToAll,
+          );
+
+          if (action === "overwrite") {
+            await overwriteWithRollback(file, rollback);
+            console.log(chalk.yellow(`  ✓ Overwritten: ${file.relativePath}`));
+            updated++;
+          } else if (action === "create-new") {
+            const newPath = file.path + ".new";
+            rollback.push({ kind: "created", filePath: newPath });
+            await fs.promises.writeFile(newPath, file.newContent);
+            console.log(chalk.blue(`  ✓ Created: ${file.relativePath}.new`));
+            createdNew++;
+          } else {
+            console.log(chalk.gray(`  ○ Skipped: ${file.relativePath}`));
+            skipped++;
+          }
+        }
+      }
+    }
+  } catch (err) {
+    await rollbackBatch(rollback);
+    throw err;
   }
 
   return { added, autoUpdated, updated, skipped, createdNew };
@@ -490,10 +598,14 @@ export function commitUpdatedHashes(
   }
   for (const file of changes.changedFiles) {
     const fullPath = path.join(cwd, file.relativePath);
-    if (fs.existsSync(fullPath)) {
+    try {
       const content = fs.readFileSync(fullPath, "utf-8");
       if (content === file.newContent) {
         filesToHash.set(file.relativePath, file.newContent);
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+        throw err;
       }
     }
   }

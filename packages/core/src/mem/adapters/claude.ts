@@ -14,7 +14,7 @@ import {
   isBootstrapTurn,
 } from "../dialogue.js";
 import { inRangeOverlap, sameProject } from "../filter.js";
-import { readJsonFile, readJsonl } from "../internal/jsonl.js";
+import { readJsonFile, readJsonl, readJsonlFiltered } from "../internal/jsonl.js";
 import {
   CLAUDE_PROJECTS,
   claudeProjectDirFromCwd,
@@ -167,6 +167,93 @@ function claudeText(content: string | ClaudeBlock[] | undefined): string {
   return parts.join("\n\n");
 }
 
+const BACKSLASH_U = Buffer.from("\\u", "ascii");
+const MESSAGE_KEY_BYTES = Buffer.from('"message"', "ascii");
+const USER_BYTES = Buffer.from('"user"', "ascii");
+const ASSISTANT_BYTES = Buffer.from('"assistant"', "ascii");
+const COMPACT_SUMMARY_BYTES = Buffer.from('"isCompactSummary"', "ascii");
+const TEXT_KEY_BYTES = Buffer.from('"text"', "ascii");
+const TOOL_USE_BYTES = Buffer.from('"tool_use"', "ascii");
+const TASK_PY_BYTES = Buffer.from("task.py", "ascii");
+const CLAUDE_TYPE_PREFIX = Buffer.from('{"type":"', "ascii");
+const MESSAGE_USER_ARRAY_BYTES = Buffer.from(
+  '"message":{"role":"user","content":[',
+  "ascii",
+);
+const CLAUDE_SKIPPED_TOP_TYPES: ReadonlySet<string> = new Set([
+  "queue-operation",
+  "file-history-snapshot",
+  "progress",
+  "system",
+  "summary",
+  "custom-title",
+  "last-prompt",
+  "attachment",
+  "api-request-blob",
+  "api-request-shape",
+  "api-request",
+  "atis-latch",
+  "pr-link",
+  "permission-mode",
+  "mode",
+]);
+
+function isClaudeSkippedTopLevelType(buf: Buffer): boolean {
+  if (buf.length < CLAUDE_TYPE_PREFIX.length + 2) return false;
+  for (let i = 0; i < CLAUDE_TYPE_PREFIX.length; i++) {
+    if (buf[i] !== CLAUDE_TYPE_PREFIX[i]) return false;
+  }
+  const end = buf.indexOf(0x22, CLAUDE_TYPE_PREFIX.length);
+  if (end === -1 || end - CLAUDE_TYPE_PREFIX.length > 32) return false;
+  return CLAUDE_SKIPPED_TOP_TYPES.has(
+    buf.toString("ascii", CLAUDE_TYPE_PREFIX.length, end),
+  );
+}
+
+function isMaybeClaudeLine(
+  lineBuf: Uint8Array,
+  includeEvents: boolean,
+): boolean {
+  const buf = Buffer.isBuffer(lineBuf)
+    ? lineBuf
+    : Buffer.from(lineBuf.buffer, lineBuf.byteOffset, lineBuf.byteLength);
+  if (buf.indexOf(BACKSLASH_U) !== -1) return true;
+  if (isClaudeSkippedTopLevelType(buf)) return false;
+  if (buf.indexOf(MESSAGE_KEY_BYTES) === -1) return false;
+  const hasUser = buf.indexOf(USER_BYTES) !== -1;
+  const hasAssistant = buf.indexOf(ASSISTANT_BYTES) !== -1;
+  if (!hasUser && !hasAssistant) return false;
+  if (buf.indexOf(COMPACT_SUMMARY_BYTES) !== -1) return true;
+  // Structural `tool_result` user-array guard: require the full
+  // `"message":{"role":"user","content":[` structure (immune to literal
+  // `"content":[` inside user text) AND ensure no second `"message"` key
+  // exists anywhere on the line (immune to nested `toolUseResult.message`).
+  if (hasUser && !hasAssistant) {
+    const arrIdx = buf.indexOf(MESSAGE_USER_ARRAY_BYTES);
+    if (
+      arrIdx !== -1 &&
+      buf.indexOf(MESSAGE_KEY_BYTES, arrIdx + MESSAGE_KEY_BYTES.length) === -1
+    ) {
+      return false;
+    }
+    return true;
+  }
+  if (!hasUser && hasAssistant) {
+    if (buf.indexOf(TEXT_KEY_BYTES) !== -1) return true;
+    return (
+      includeEvents &&
+      buf.indexOf(TOOL_USE_BYTES) !== -1 &&
+      buf.indexOf(TASK_PY_BYTES) !== -1
+    );
+  }
+  return true;
+}
+
+const claudeDialogueLinePredicate = (lineBuf: Uint8Array): boolean =>
+  isMaybeClaudeLine(lineBuf, false);
+const claudeEventsLinePredicate = (lineBuf: Uint8Array): boolean =>
+  isMaybeClaudeLine(lineBuf, true);
+
 export function claudeExtractDialogue(s: MemSessionInfo): DialogueTurn[] {
   // - user: type=="user" + role=="user" + content is a string
   // - assistant: type=="assistant" + role=="assistant", keep only `text` blocks
@@ -174,38 +261,7 @@ export function claudeExtractDialogue(s: MemSessionInfo): DialogueTurn[] {
   // - compaction: an `isCompactSummary` user event marks the boundary. Claude
   //   keeps writing to the same file, so every pre-compaction turn is still
   //   here; the summary becomes marker content instead of replacing them.
-  const turns: DialogueTurn[] = [];
-  readJsonl<ClaudeEvent>(s.filePath, (obj) => {
-    const t = obj.type;
-    const msg = obj.message;
-    if (!msg) return;
-    const content = msg.content;
-    if (t === "user" && obj.isCompactSummary === true) {
-      turns.push(
-        compactionBoundaryTurn(
-          "context compacted here; the turns above are the conversation Claude summarized",
-          claudeText(content),
-        ),
-      );
-      return;
-    }
-    if (t === "user" && msg.role === "user") {
-      if (typeof content === "string") {
-        const text = stripInjectionTags(content);
-        if (text && !isBootstrapTurn(text, content.length)) {
-          turns.push({ role: "user", text });
-        }
-      }
-    } else if (
-      t === "assistant" &&
-      msg.role === "assistant" &&
-      Array.isArray(content)
-    ) {
-      const text = claudeText(content);
-      if (text) turns.push({ role: "assistant", text });
-    }
-  });
-  return turns;
+  return buildClaudeTurnsAndEvents(s, false).turns;
 }
 
 export function claudeSearch(s: MemSessionInfo, kw: string): SearchHit {
@@ -223,69 +279,83 @@ export function collectClaudeTurnsAndEvents(s: MemSessionInfo): {
   turns: DialogueTurn[];
   events: TaskPyEvent[];
 } {
+  return buildClaudeTurnsAndEvents(s, true);
+}
+
+function buildClaudeTurnsAndEvents(
+  s: MemSessionInfo,
+  includeEvents: boolean,
+): {
+  turns: DialogueTurn[];
+  events: TaskPyEvent[];
+} {
   const turns: DialogueTurn[] = [];
   const events: TaskPyEvent[] = [];
 
-  readJsonl<ClaudeEvent>(s.filePath, (obj) => {
-    const t = obj.type;
-    const msg = obj.message;
-    if (!msg) return;
-    const content = msg.content;
+  readJsonlFiltered<ClaudeEvent>(
+    s.filePath,
+    includeEvents ? claudeEventsLinePredicate : claudeDialogueLinePredicate,
+    (obj) => {
+      const t = obj.type;
+      const msg = obj.message;
+      if (!msg) return;
+      const content = msg.content;
 
-    if (t === "user" && obj.isCompactSummary === true) {
-      turns.push(
-        compactionBoundaryTurn(
-          "context compacted here; the turns above are the conversation Claude summarized",
-          claudeText(content),
-        ),
-      );
-      return;
-    }
-
-    if (t === "user" && msg.role === "user") {
-      if (typeof content === "string") {
-        const text = stripInjectionTags(content);
-        if (text && !isBootstrapTurn(text, content.length)) {
-          turns.push({ role: "user", text });
-        }
+      if (t === "user" && obj.isCompactSummary === true) {
+        turns.push(
+          compactionBoundaryTurn(
+            "context compacted here; the turns above are the conversation Claude summarized",
+            claudeText(content),
+          ),
+        );
+        return;
       }
-      return;
-    }
 
-    if (
-      t === "assistant" &&
-      msg.role === "assistant" &&
-      Array.isArray(content)
-    ) {
-      const parts: string[] = [];
-      for (const block of content) {
-        if (block.type === "text" && typeof block.text === "string") {
-          const cleaned = stripInjectionTags(block.text);
-          if (cleaned) parts.push(cleaned);
-        } else if (block.type === "tool_use") {
-          if (block.name !== "Bash") continue;
-          const inp = block.input;
-          if (!inp || typeof inp !== "object") continue;
-          const command = (inp as { command?: unknown }).command;
-          if (typeof command !== "string") continue;
-          const parsedAll = parseTaskPyCommandsAll(command);
-          for (const parsed of parsedAll) {
-            const ev: TaskPyEvent = {
-              action: parsed.action,
-              timestamp: obj.timestamp ?? "",
-              turnIndex: turns.length,
-              ...(parsed.action === "create"
-                ? { slug: parsed.slug }
-                : { taskDir: parsed.taskDir }),
-            };
-            events.push(ev);
+      if (t === "user" && msg.role === "user") {
+        if (typeof content === "string") {
+          const text = stripInjectionTags(content);
+          if (text && !isBootstrapTurn(text, content.length)) {
+            turns.push({ role: "user", text });
           }
         }
+        return;
       }
-      if (parts.length)
-        turns.push({ role: "assistant", text: parts.join("\n\n") });
-    }
-  });
+
+      if (
+        t === "assistant" &&
+        msg.role === "assistant" &&
+        Array.isArray(content)
+      ) {
+        const parts: string[] = [];
+        for (const block of content) {
+          if (block.type === "text" && typeof block.text === "string") {
+            const cleaned = stripInjectionTags(block.text);
+            if (cleaned) parts.push(cleaned);
+          } else if (includeEvents && block.type === "tool_use") {
+            if (block.name !== "Bash") continue;
+            const inp = block.input;
+            if (!inp || typeof inp !== "object") continue;
+            const command = (inp as { command?: unknown }).command;
+            if (typeof command !== "string") continue;
+            const parsedAll = parseTaskPyCommandsAll(command);
+            for (const parsed of parsedAll) {
+              const ev: TaskPyEvent = {
+                action: parsed.action,
+                timestamp: obj.timestamp ?? "",
+                turnIndex: turns.length,
+                ...(parsed.action === "create"
+                  ? { slug: parsed.slug }
+                  : { taskDir: parsed.taskDir }),
+              };
+              events.push(ev);
+            }
+          }
+        }
+        if (parts.length)
+          turns.push({ role: "assistant", text: parts.join("\n\n") });
+      }
+    },
+  );
 
   return { turns, events };
 }

@@ -13,6 +13,9 @@
 import * as fs from "node:fs";
 
 const CHUNK = 256 * 1024;
+const SHARED_SCAN_OVERLAP_CAP = 4096;
+const SHARED_SCAN_BUF = Buffer.allocUnsafe(CHUNK + SHARED_SCAN_OVERLAP_CAP);
+let sharedScanBufInUse = false;
 const TAIL_CHUNK = 64 * 1024;
 const TAIL_DEFAULT_MAX_SCAN_BYTES = 256 * 1024;
 const OPEN_BRACE = 0x7b; // '{'
@@ -443,12 +446,23 @@ function verifyAsciiLowerAt(
   return true;
 }
 
+/**
+ * Match using single-byte rarest anchor `Buffer.indexOf` (NEON SIMD `memchr`
+ * on Apple Silicon / Node v25). Empirical benchmarking across all 6 queries on
+ * the 669-session corpus proved 1-byte `memchr` beats `lowerBuf` + 4× 2-byte
+ * `pairVariants` by 1.3x–2.2x because 2-byte `Buffer.indexOf` falls off the
+ * SIMD fast path and multiplies passes over unmatched files.
+ */
 function chunkMatchesByteToken(
   view: Buffer,
   matcher: ByteTokenMatcher,
 ): boolean {
   const { anchorLo, anchorHi, anchorPos, lowerBytes } = matcher;
   let pos = view.indexOf(anchorLo, 0);
+  if (lowerBytes.length === 1) {
+    if (pos !== -1) return true;
+    return anchorHi !== anchorLo && view.indexOf(anchorHi, 0) !== -1;
+  }
   while (pos !== -1) {
     if (verifyAsciiLowerAt(view, pos - anchorPos, lowerBytes)) return true;
     pos = view.indexOf(anchorLo, pos + 1);
@@ -531,16 +545,20 @@ function markMatchersForUnicodeEscapes(
 }
 
 /**
- * Conservative raw-byte pre-filter: returns `false` only when it can prove at
- * least one token cannot appear in the JSON-decoded contents of `file`.
+ * Conservative raw-byte pre-filter across one or more files: returns `false`
+ * only when it can prove at least one token cannot appear in the union of the
+ * JSON-decoded contents of `files`.
  *
- * Guarantees zero false negatives across ASCII case differences, JSON escapes
- * (`\"`, `\\`, `\/`, `\b`, `\f`, `\n`, `\r`, `\t`, `\uXXXX`), Unicode case
- * folding (`U+212A` -> `k`, `U+0130` -> `i\u0307`), non-ASCII UTF-8 tokens, and
- * tokens/escapes split across chunk boundaries. Empty token list returns `true`.
+ * Keeps one matcher state across `files` so each file is opened and scanned at
+ * most once. Missing files (e.g. optional `transcript_full.jsonl`) are skipped;
+ * if zero files can be opened and at least one token requires matching, returns
+ * `false`. Guarantees zero false negatives across ASCII case differences, JSON
+ * escapes (`\"`, `\\`, `\/`, `\b`, `\f`, `\n`, `\r`, `\t`, `\uXXXX`), Unicode
+ * case folding (`U+212A` -> `k`, `U+0130` -> `i\u0307`), non-ASCII UTF-8
+ * tokens, and tokens/escapes split across chunk boundaries.
  */
-export function fileMayContainAllTokens(
-  file: string,
+export function filesMayContainAllTokens(
+  files: readonly string[],
   asciiOrUtf8TokensLower: readonly string[],
 ): boolean {
   if (asciiOrUtf8TokensLower.length === 0) return true;
@@ -563,56 +581,91 @@ export function fileMayContainAllTokens(
   // All tokens were empty, non-ASCII, or contained JSON-escapable bytes.
   if (matchers.length === 0) return true;
 
-  let fd: number;
-  try {
-    fd = fs.openSync(file, "r");
-  } catch {
-    return false;
-  }
-
   const overlap = Math.max(maxTokenLen - 1, MIN_OVERLAP);
-  const buf = Buffer.allocUnsafe(CHUNK + overlap);
+  const useShared = !sharedScanBufInUse && overlap <= SHARED_SCAN_OVERLAP_CAP;
+  if (useShared) sharedScanBufInUse = true;
+  const buf = useShared
+    ? SHARED_SCAN_BUF
+    : Buffer.allocUnsafe(CHUNK + overlap);
   let remaining = matchers.length;
-  let carryLen = 0;
-  let isFirstChunk = true;
+  let openedAny = false;
 
   try {
-    while (remaining > 0) {
-      const n = fs.readSync(fd, buf, carryLen, CHUNK, null);
-      if (n === 0) break;
-      const total = carryLen + n;
-      const view = total === buf.length ? buf : buf.subarray(0, total);
+    for (const file of files) {
+      let fd: number;
+      try {
+        fd = fs.openSync(file, "r");
+      } catch {
+        continue;
+      }
+      openedAny = true;
+      let carryLen = 0;
+      let isFirstChunk = true;
 
-      for (const m of matchers) {
-        if (!m.found && chunkMatchesByteToken(view, m)) {
-          m.found = true;
-          remaining--;
-          if (remaining === 0) return true;
+      try {
+        while (remaining > 0) {
+          const n = fs.readSync(fd, buf, carryLen, CHUNK, null);
+          if (n === 0) break;
+          const total = carryLen + n;
+          const view = total === buf.length ? buf : buf.subarray(0, total);
+
+          for (const m of matchers) {
+            if (!m.found && chunkMatchesByteToken(view, m)) {
+              m.found = true;
+              remaining--;
+              if (remaining <= 0) return true;
+            }
+          }
+
+          if (
+            needsK &&
+            view.indexOf(0xe2, 0) !== -1 &&
+            view.indexOf(KELVIN_UTF8, 0) !== -1
+          ) {
+            remaining -= markMatchersWithChar(matchers, 0x6b);
+            needsK = false;
+            if (remaining <= 0) return true;
+          }
+          if (
+            needsI &&
+            view.indexOf(0xc4, 0) !== -1 &&
+            view.indexOf(CAPITAL_I_DOT_UTF8, 0) !== -1
+          ) {
+            remaining -= markMatchersWithChar(matchers, 0x69);
+            needsI = false;
+            if (remaining <= 0) return true;
+          }
+
+          remaining -= markMatchersForUnicodeEscapes(
+            view,
+            matchers,
+            isFirstChunk,
+          );
+          if (remaining <= 0) return true;
+
+          carryLen = Math.min(total, overlap);
+          if (carryLen > 0) {
+            buf.copyWithin(0, total - carryLen, total);
+          }
+          isFirstChunk = false;
         }
+      } finally {
+        fs.closeSync(fd);
       }
-
-      if (needsK && view.indexOf(KELVIN_UTF8, 0) !== -1) {
-        remaining -= markMatchersWithChar(matchers, 0x6b);
-        needsK = false;
-        if (remaining <= 0) return true;
-      }
-      if (needsI && view.indexOf(CAPITAL_I_DOT_UTF8, 0) !== -1) {
-        remaining -= markMatchersWithChar(matchers, 0x69);
-        needsI = false;
-        if (remaining <= 0) return true;
-      }
-
-      remaining -= markMatchersForUnicodeEscapes(view, matchers, isFirstChunk);
-      if (remaining <= 0) return true;
-
-      carryLen = Math.min(total, overlap);
-      if (carryLen > 0) {
-        buf.copyWithin(0, total - carryLen, total);
-      }
-      isFirstChunk = false;
     }
-    return remaining <= 0;
+    return openedAny && remaining <= 0;
   } finally {
-    fs.closeSync(fd);
+    if (useShared) sharedScanBufInUse = false;
   }
+}
+
+/**
+ * Conservative raw-byte pre-filter for a single file. Delegates to
+ * {@link filesMayContainAllTokens}.
+ */
+export function fileMayContainAllTokens(
+  file: string,
+  asciiOrUtf8TokensLower: readonly string[],
+): boolean {
+  return filesMayContainAllTokens([file], asciiOrUtf8TokensLower);
 }

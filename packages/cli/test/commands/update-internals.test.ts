@@ -10,7 +10,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { createFullBackup } from "../../src/commands/update/snapshot-backup.js";
+import {
+  createFullBackup,
+  createFullBackupAsync,
+} from "../../src/commands/update/snapshot-backup.js";
+import { applyTemplateWrites } from "../../src/commands/update/apply-and-reporting.js";
+import { runWithConcurrency } from "../../src/utils/file-writer.js";
 
 import {
   DEFAULT_MAX_UPDATE_BACKUPS,
@@ -1257,4 +1262,269 @@ describe("collectShadowedLegacySkills & executeShadowedLegacySkillDeletes", () =
       }
     },
   );
+});
+
+// =============================================================================
+// Bounded-concurrency pool, mkdir dedup, parallel backup & atomic rollback
+// =============================================================================
+
+describe("parallel template I/O and rollback", () => {
+  let tmpDir: string;
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "trellis-parallel-io-"));
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it("runWithConcurrency preserves order, caps concurrency, and settles in-flight work on error", async () => {
+    let active = 0;
+    let peak = 0;
+    const delays = [30, 5, 20, 1, 15, 10];
+    const results = await runWithConcurrency(
+      delays,
+      async (ms, idx) => {
+        active++;
+        peak = Math.max(peak, active);
+        await new Promise((resolve) => setTimeout(resolve, ms));
+        active--;
+        return idx * 10 + ms;
+      },
+      2,
+    );
+    expect(peak).toBeLessThanOrEqual(2);
+    expect(results).toEqual([30, 15, 40, 31, 55, 60]);
+
+    const started: number[] = [];
+    let settledAfterFail = false;
+    await expect(
+      runWithConcurrency(
+        [0, 1, 2, 3, 4, 5],
+        async (item) => {
+          started.push(item);
+          if (item === 0) {
+            await new Promise((resolve) => setTimeout(resolve, 25));
+            settledAfterFail = true;
+            return item;
+          }
+          if (item === 1) {
+            await new Promise((resolve) => setTimeout(resolve, 5));
+            throw new Error("boom-1");
+          }
+          return item;
+        },
+        2,
+      ),
+    ).rejects.toThrow("boom-1");
+    expect(settledAfterFail).toBe(true);
+    expect(started).toEqual([0, 1]);
+  });
+
+  it("applyTemplateWrites deduplicates mkdir, keeps deterministic log order, sets exec bits, and writes config.yaml atomically", async () => {
+    const scriptsDir = path.join(tmpDir, ".trellis", "scripts", "common");
+    const trellisDir = path.join(tmpDir, ".trellis");
+    fs.mkdirSync(trellisDir, { recursive: true });
+    const configPath = path.join(trellisDir, "config.yaml");
+    fs.writeFileSync(configPath, "version: 1\n", "utf-8");
+
+    const mkdirCalls: string[] = [];
+    const realMkdir = fs.promises.mkdir.bind(fs.promises);
+    vi.spyOn(fs.promises, "mkdir").mockImplementation((async (
+      dirPath: fs.PathLike,
+      options?: fs.MakeDirectoryOptions,
+    ) => {
+      mkdirCalls.push(String(dirPath));
+      return realMkdir(dirPath, options);
+    }) as typeof fs.promises.mkdir);
+
+    const renameCalls: string[] = [];
+    const realRename = fs.promises.rename.bind(fs.promises);
+    vi.spyOn(fs.promises, "rename").mockImplementation((async (
+      oldPath: fs.PathLike,
+      newPath: fs.PathLike,
+    ) => {
+      renameCalls.push(String(newPath));
+      return realRename(oldPath, newPath);
+    }) as typeof fs.promises.rename);
+
+    const changes = {
+      newFiles: [
+        {
+          path: path.join(scriptsDir, "a.py"),
+          relativePath: ".trellis/scripts/common/a.py",
+          newContent: "print('a')\n",
+          status: "new" as const,
+        },
+        {
+          path: path.join(scriptsDir, "b.py"),
+          relativePath: ".trellis/scripts/common/b.py",
+          newContent: "print('b')\n",
+          status: "new" as const,
+        },
+        {
+          path: path.join(scriptsDir, "c.sh"),
+          relativePath: ".trellis/scripts/common/c.sh",
+          newContent: "#!/bin/sh\necho c\n",
+          status: "new" as const,
+        },
+      ],
+      autoUpdateFiles: [
+        {
+          path: configPath,
+          relativePath: ".trellis/config.yaml",
+          newContent: "version: 2\n",
+          status: "changed" as const,
+        },
+      ],
+      changedFiles: [],
+      unchangedFiles: [],
+      userDeletedFiles: [],
+      protectedPaths: [],
+    };
+
+    const result = await applyTemplateWrites(changes, { force: true });
+    expect(result).toEqual({
+      added: 3,
+      autoUpdated: 1,
+      updated: 0,
+      skipped: 0,
+      createdNew: 0,
+    });
+    expect(mkdirCalls).toHaveLength(1);
+    expect(renameCalls).toEqual([configPath]);
+
+    const logged = vi.mocked(console.log).mock.calls.flat().join("\n");
+    const idxA = logged.indexOf("a.py");
+    const idxB = logged.indexOf("b.py");
+    const idxC = logged.indexOf("c.sh");
+    expect(idxA).toBeGreaterThanOrEqual(0);
+    expect(idxB).toBeGreaterThan(idxA);
+    expect(idxC).toBeGreaterThan(idxB);
+
+    if (process.platform !== "win32") {
+      expect(fs.statSync(path.join(scriptsDir, "a.py")).mode & 0o777).toBe(
+        0o755,
+      );
+      expect(fs.statSync(path.join(scriptsDir, "c.sh")).mode & 0o777).toBe(
+        0o755,
+      );
+    }
+    expect(fs.readFileSync(configPath, "utf-8")).toBe("version: 2\n");
+  });
+
+  it("applyTemplateWrites rolls back created newFiles and overwritten autoUpdateFiles on mid-batch error", async () => {
+    const dir = path.join(tmpDir, ".trellis", "scripts");
+    fs.mkdirSync(dir, { recursive: true });
+    const existingPath = path.join(dir, "existing.py");
+    fs.writeFileSync(existingPath, "original-bytes\n", "utf-8");
+    if (process.platform !== "win32") {
+      fs.chmodSync(existingPath, 0o640);
+    }
+    const createdPath = path.join(dir, "created.md");
+    const failingPath = path.join(dir, "is-a-dir.md");
+    fs.mkdirSync(failingPath);
+
+    await expect(
+      applyTemplateWrites(
+        {
+          newFiles: [
+            {
+              path: createdPath,
+              relativePath: ".trellis/scripts/created.md",
+              newContent: "new\n",
+              status: "new",
+            },
+          ],
+          autoUpdateFiles: [
+            {
+              path: existingPath,
+              relativePath: ".trellis/scripts/existing.py",
+              newContent: "updated\n",
+              status: "changed",
+            },
+            {
+              path: failingPath,
+              relativePath: ".trellis/scripts/is-a-dir.md",
+              newContent: "boom\n",
+              status: "changed",
+            },
+          ],
+          changedFiles: [],
+          unchangedFiles: [],
+          userDeletedFiles: [],
+          protectedPaths: [],
+        },
+        { force: true },
+      ),
+    ).rejects.toThrow();
+
+    expect(fs.existsSync(createdPath)).toBe(false);
+    expect(fs.readFileSync(existingPath, "utf-8")).toBe("original-bytes\n");
+    if (process.platform !== "win32") {
+      expect(fs.statSync(existingPath).mode & 0o777).toBe(0o640);
+    }
+  });
+
+  it("createFullBackup and createFullBackupAsync deduplicate mkdir and produce identical backups", async () => {
+    const sharedDir = path.join(tmpDir, ".trellis", "scripts", "common");
+    fs.mkdirSync(sharedDir, { recursive: true });
+    for (let i = 0; i < 6; i++) {
+      fs.writeFileSync(path.join(sharedDir, `f${i}.py`), `content-${i}\n`);
+    }
+
+    const syncMkdirs: string[] = [];
+    const realMkdirSync = fs.mkdirSync.bind(fs);
+    vi.spyOn(fs, "mkdirSync").mockImplementation(((
+      dirPath: fs.PathLike,
+      options?: fs.MakeDirectoryOptions,
+    ) => {
+      syncMkdirs.push(String(dirPath));
+      return realMkdirSync(dirPath, options);
+    }) as typeof fs.mkdirSync);
+
+    const asyncMkdirs: string[] = [];
+    const realMkdirAsync = fs.promises.mkdir.bind(fs.promises);
+    vi.spyOn(fs.promises, "mkdir").mockImplementation((async (
+      dirPath: fs.PathLike,
+      options?: fs.MakeDirectoryOptions,
+    ) => {
+      asyncMkdirs.push(String(dirPath));
+      return realMkdirAsync(dirPath, options);
+    }) as typeof fs.promises.mkdir);
+
+    const syncDir = createFullBackup(tmpDir);
+    const asyncDir = await createFullBackupAsync(tmpDir);
+
+    expect(syncDir).not.toBeNull();
+    expect(asyncDir).not.toBeNull();
+    if (!syncDir || !asyncDir) {
+      throw new Error("Expected both backup directories to be created");
+    }
+
+    // Only backup root + .trellis/scripts/common (2 unique dirs for 6 files).
+    expect(syncMkdirs).toHaveLength(2);
+    expect(asyncMkdirs).toHaveLength(2);
+
+    const readTree = (root: string): Record<string, string> => {
+      const out: Record<string, string> = {};
+      const walk = (cur: string): void => {
+        for (const entry of fs.readdirSync(cur, { withFileTypes: true })) {
+          const full = path.join(cur, entry.name);
+          if (entry.isDirectory()) {
+            walk(full);
+          } else {
+            out[path.relative(root, full)] = fs.readFileSync(full, "utf-8");
+          }
+        }
+      };
+      walk(root);
+      return out;
+    };
+
+    expect(readTree(asyncDir)).toEqual(readTree(syncDir));
+  });
 });

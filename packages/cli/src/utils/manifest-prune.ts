@@ -86,9 +86,6 @@ function buildKnownKeys(configuredPlatforms: readonly AITool[]): Set<string> {
  */
 function shouldKeepAgentsMd(cwd: string): boolean {
   const fullPath = path.join(cwd, FILE_NAMES.AGENTS);
-  if (!fs.existsSync(fullPath)) {
-    return true;
-  }
   try {
     const content = fs.readFileSync(fullPath, "utf-8");
     return (

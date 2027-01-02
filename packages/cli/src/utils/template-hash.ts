@@ -13,7 +13,7 @@
  *   set is regenerated on next init/update.
  */
 
-import { createHash } from "node:crypto";
+import { createHash, hash as cryptoHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -51,15 +51,24 @@ function isJsonObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+const sha256Hex: (input: string) => string =
+  typeof cryptoHash === "function"
+    ? (input: string) => cryptoHash("sha256", input, "hex")
+    : (input: string) =>
+        createHash("sha256").update(input, "utf-8").digest("hex");
+
 /**
  * Compute SHA256 hash of content.
  *
  * Normalizes line endings (CRLF -> LF) before hashing so that the same
- * logical content yields the same hash across platforms.
+ * logical content yields the same hash across platforms. Skips regex work and
+ * normalized string allocation on LF-clean inputs (no `\r`).
  */
 export function computeHash(content: string): string {
-  const normalized = content.replace(/\r\n/g, "\n");
-  return createHash("sha256").update(normalized, "utf-8").digest("hex");
+  const normalized = content.includes("\r")
+    ? content.replace(/\r\n/g, "\n")
+    : content;
+  return sha256Hex(normalized);
 }
 
 /**
@@ -538,14 +547,13 @@ export function initializeHashes(
         continue;
       }
       const fullPath = path.join(cwd, ...relativePath.split("/"));
-      if (!fs.existsSync(fullPath)) continue;
       try {
         const content = fs.readFileSync(fullPath, "utf-8");
         const key = toPosix(relativePath);
         hashes[key] = computeHash(content);
         userDeleted.delete(key);
       } catch {
-        // Skip files that can't be read (binary, etc.)
+        // Skip missing or unreadable files (binary, etc.)
       }
     }
   }
@@ -578,14 +586,13 @@ export function initializeHashes(
     for (const relativePath of [FILE_NAMES.AGENTS]) {
       if (shouldExcludeFromHash(relativePath)) continue;
       const fullPath = path.join(cwd, relativePath);
-      if (!fs.existsSync(fullPath)) continue;
       try {
         const content = fs.readFileSync(fullPath, "utf-8");
         const key = toPosix(relativePath);
         hashes[key] = computeHash(content);
         userDeleted.delete(key);
       } catch {
-        // Skip
+        // Skip missing or unreadable files
       }
     }
   }

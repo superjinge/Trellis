@@ -64,12 +64,20 @@ vi.mock("node:fs", async () => {
 
 const { createPreparedStoreScope, createSqlitePreparedStore } =
   await import("../../src/mem/internal/sqlite-adapter.js");
-const { claudeListSessions, claudeExtractDialogue, claudeSearch } =
-  await import("../../src/mem/adapters/claude.js");
+const {
+  claudeListSessions,
+  claudeExtractDialogue,
+  claudeSearch,
+  collectClaudeTurnsAndEvents,
+} = await import("../../src/mem/adapters/claude.js");
 const { claudeProjectDirFromCwd } =
   await import("../../src/mem/internal/paths.js");
-const { codexListSessions, codexExtractDialogue, codexSearch } =
-  await import("../../src/mem/adapters/codex.js");
+const {
+  codexListSessions,
+  codexExtractDialogue,
+  codexSearch,
+  collectCodexTurnsAndEvents,
+} = await import("../../src/mem/adapters/codex.js");
 const {
   grokListSessions,
   grokExtractDialogue,
@@ -85,8 +93,12 @@ const {
 } = await import("../../src/mem/adapters/opencode.js");
 const { opencodeDataDir, opencodeDbPath, HOME } =
   await import("../../src/mem/internal/paths.js");
-const { piListSessions, piExtractDialogue, piSearch } =
-  await import("../../src/mem/adapters/pi.js");
+const {
+  piListSessions,
+  piExtractDialogue,
+  piSearch,
+  collectPiTurnsAndEvents,
+} = await import("../../src/mem/adapters/pi.js");
 const {
   zcodeListSessions,
   zcodeExtractDialogue,
@@ -514,6 +526,67 @@ describe("claudeListSessions / claudeExtractDialogue", () => {
     expect(hit.asstCount).toBe(1);
     expect(hit.count).toBe(2);
   });
+
+  it("preserves \\uXXXX types, literal '\"content\":[' text, and nested toolUseResult.message while skipping structural tool_result arrays", () => {
+    nodeFs.writeFileSync(
+      sessionFile,
+      [
+        '{"type":"queue-operation","operation":"enqueue"}',
+        '{"type":"\\u0075ser","cwd":' +
+          JSON.stringify(projectCwd) +
+          ',"timestamp":"2026-04-15T10:00:00Z","message":{"role":"user","content":"escaped user"}}',
+        JSON.stringify({
+          type: "user",
+          message: {
+            role: "user",
+            content: 'Please inspect "content":[{"type":"tool_result"}]',
+          },
+        }),
+        JSON.stringify({
+          type: "user",
+          toolUseResult: {
+            message: { role: "user", content: [{ type: "tool_result" }] },
+          },
+          message: { role: "user", content: "real user with nested result" },
+        }),
+        JSON.stringify({
+          type: "user",
+          message: {
+            role: "user",
+            content: [{ type: "tool_result", content: "ignored" }],
+          },
+        }),
+        JSON.stringify({
+          type: "assistant",
+          timestamp: "2026-04-15T10:00:05Z",
+          message: {
+            role: "assistant",
+            content: [
+              {
+                type: "tool_use",
+                name: "Bash",
+                input: { command: "python3 task.py create --slug claude-esc" },
+              },
+            ],
+          },
+        }),
+      ].join("\n") + "\n",
+    );
+    const s = claudeListSessions(mkFilter()).find((x) => x.id === sessionId);
+    expect(s).toBeDefined();
+    if (!s) return;
+    expect(claudeExtractDialogue(s)).toEqual([
+      { role: "user", text: "escaped user" },
+      {
+        role: "user",
+        text: 'Please inspect "content":[{"type":"tool_result"}]',
+      },
+      { role: "user", text: "real user with nested result" },
+    ]);
+    const collected = collectClaudeTurnsAndEvents(s);
+    expect(collected.events).toHaveLength(1);
+    expect(collected.events[0]?.slug).toBe("claude-esc");
+  });
 });
 
 // =============================================================================
@@ -861,6 +934,70 @@ describe("codexListSessions / codexExtractDialogue", () => {
     expect(hit.userCount).toBe(1);
     expect(hit.count).toBe(1);
   });
+
+  it("preserves \\uXXXX types, event_msg messages, and function_call task.py events while skipping canonical noise", () => {
+    nodeFs.writeFileSync(
+      sessionFile,
+      [
+        JSON.stringify({
+          timestamp: "2026-04-15T10:00:00Z",
+          type: "session_meta",
+          payload: { id: sessionId, cwd: projectCwd },
+        }),
+        JSON.stringify({
+          timestamp: "2026-04-15T10:00:01Z",
+          type: "turn_context",
+          payload: { type: "turn_context" },
+        }),
+        JSON.stringify({
+          timestamp: "2026-04-15T10:00:02Z",
+          type: "response_item",
+          payload: { type: "function_call_output", output: "ignored" },
+        }),
+        JSON.stringify({
+          timestamp: "2026-04-15T10:00:03Z",
+          type: "response_item",
+          payload: { type: "reasoning", content: "ignored" },
+        }),
+        JSON.stringify({
+          timestamp: "2026-04-15T10:00:04Z",
+          type: "event_msg",
+          payload: { type: "token_count", count: 42 },
+        }),
+        JSON.stringify({
+          timestamp: "2026-04-15T10:00:05Z",
+          type: "event_msg",
+          payload: {
+            type: "message",
+            role: "user",
+            content: [{ type: "input_text", text: "event msg user" }],
+          },
+        }),
+        '{"timestamp":"2026-04-15T10:00:06Z","type":"response_item","payload":{"type":"\\u006dessage","role":"assistant","content":[{"type":"output_text","text":"escaped codex"}]}}',
+        JSON.stringify({
+          timestamp: "2026-04-15T10:00:07Z",
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            name: "exec_command",
+            arguments: JSON.stringify({
+              cmd: "python3 task.py create --slug codex-evt",
+            }),
+          },
+        }),
+      ].join("\n") + "\n",
+    );
+    const s = codexListSessions(mkFilter()).find((x) => x.id === sessionId);
+    expect(s).toBeDefined();
+    if (!s) return;
+    expect(codexExtractDialogue(s)).toEqual([
+      { role: "user", text: "event msg user" },
+      { role: "assistant", text: "escaped codex" },
+    ]);
+    const collected = collectCodexTurnsAndEvents(s);
+    expect(collected.events).toHaveLength(1);
+    expect(collected.events[0]?.slug).toBe("codex-evt");
+  });
 });
 
 // =============================================================================
@@ -1056,6 +1193,30 @@ describe("grokListSessions / grokExtractDialogue", () => {
       { recursive: true },
     );
     expect(grokListSessions(mkFilter())).toEqual([]);
+  });
+
+  it("preserves \\uXXXX-escaped user and assistant types in Grok history", () => {
+    nodeFs.mkdirSync(nodePath.dirname(chatFile), { recursive: true });
+    nodeFs.writeFileSync(
+      chatFile,
+      [
+        '{"type":"reasoning","content":"hidden"}',
+        '{"type":"\\u0075ser","content":[{"type":"text","text":"escaped grok user"}]}',
+        '{"type":"\\u0061ssistant","content":"escaped grok assistant"}',
+      ].join("\n") + "\n",
+    );
+    writeJson(nodePath.join(sessionDir, "summary.json"), {
+      info: { id: sessionId, cwd: projectCwd },
+      created_at: "2026-07-24T16:33:44.000Z",
+      updated_at: "2026-07-24T17:34:41.000Z",
+    });
+    const s = findSession();
+    expect(s).toBeDefined();
+    if (!s) return;
+    expect(grokExtractDialogue(s)).toEqual([
+      { role: "user", text: "escaped grok user" },
+      { role: "assistant", text: "escaped grok assistant" },
+    ]);
   });
 });
 
@@ -1591,6 +1752,135 @@ describe("piListSessions / piExtractDialogue", () => {
     );
     expect(found).toBeDefined();
     expect(found?.title).toBe("Fix button alignment");
+  });
+
+  it("guards against nested 'role': keys before byte 256 during tail activity scan", () => {
+    const multiId = "018f0000-pi-multi-role";
+    const multiFile = nodePath.join(projectDir, `2026-06-18_${multiId}.jsonl`);
+    const entries: unknown[] = [
+      {
+        type: "session",
+        version: 3,
+        id: multiId,
+        timestamp: "2026-06-18T14:00:00.000Z",
+        cwd: projectCwd,
+      },
+      {
+        type: "message",
+        id: "u1",
+        parentId: null,
+        timestamp: "2026-06-18T14:00:01.000Z",
+        message: { role: "user", content: "Initial question" },
+      },
+    ];
+    for (let i = 0; i < 30; i++) {
+      entries.push({
+        type: "message",
+        id: `pad-${i}`,
+        parentId: "u1",
+        timestamp: "2026-06-18T14:01:00.000Z",
+        message: {
+          role: "toolResult",
+          content: [{ type: "text", text: "p".repeat(1200) }],
+        },
+      });
+    }
+    // Nested `"role":"custom"` sits before byte 256 ahead of `"message":{"role":"user"`.
+    entries.push({
+      type: "message",
+      id: "u2",
+      parentId: "u1",
+      meta: { role: "custom" },
+      timestamp: "2026-06-18T14:15:00.000Z",
+      message: { role: "user", content: "Late user turn with nested role" },
+    });
+    writeJsonl(multiFile, entries);
+
+    const found = piListSessions(mkFilter({ cwd: projectCwd })).find(
+      (s) => s.id === multiId,
+    );
+    expect(found).toBeDefined();
+    expect(found?.updated).toBe("2026-06-18T14:15:00.000Z");
+  });
+
+  it("preserves parentId chain, leaf selection, \\uXXXX escapes, and bashExecution events across skipped Pi lines", () => {
+    const chainId = "018f0000-pi-chain";
+    const chainFile = nodePath.join(projectDir, `2026-06-18_${chainId}.jsonl`);
+    nodeFs.mkdirSync(nodePath.dirname(chainFile), { recursive: true });
+    nodeFs.writeFileSync(
+      chainFile,
+      [
+        JSON.stringify({
+          type: "session",
+          version: 3,
+          id: chainId,
+          timestamp: "2026-06-18T15:00:00.000Z",
+          cwd: projectCwd,
+        }),
+        JSON.stringify({
+          type: "model_change",
+          id: "m1",
+          parentId: null,
+          provider: "test",
+          modelId: "m",
+        }),
+        JSON.stringify({
+          type: "thinking_level_change",
+          id: "th1",
+          parentId: "m1",
+          thinkingLevel: "high",
+        }),
+        '{"type":"\\u006dessage","id":"u1","parentId":"th1","timestamp":"2026-06-18T15:00:01.000Z","message":{"role":"\\u0075ser","content":"escaped pi root"}}',
+        JSON.stringify({
+          type: "message",
+          id: "tr1",
+          parentId: "u1",
+          timestamp: "2026-06-18T15:00:02.000Z",
+          message: { role: "toolResult", content: [{ type: "text", text: "skip" }] },
+        }),
+        JSON.stringify({
+          type: "message",
+          id: "b1",
+          parentId: "tr1",
+          timestamp: "2026-06-18T15:00:03.000Z",
+          message: {
+            role: "bashExecution",
+            command: "python3 task.py create --slug pi-chain-evt",
+          },
+        }),
+        JSON.stringify({
+          type: "message",
+          id: "a1",
+          parentId: "b1",
+          timestamp: "2026-06-18T15:00:04.000Z",
+          message: {
+            role: "assistant",
+            content: [{ type: "text", text: "after skipped chain" }],
+          },
+        }),
+        // Leaf line itself is a skipped toolResult pointing to `a1`.
+        JSON.stringify({
+          type: "message",
+          id: "tr-leaf",
+          parentId: "a1",
+          timestamp: "2026-06-18T15:00:05.000Z",
+          message: { role: "toolResult", content: [{ type: "text", text: "leaf" }] },
+        }),
+      ].join("\n") + "\n",
+    );
+
+    const s = piListSessions(mkFilter({ cwd: projectCwd })).find(
+      (x) => x.id === chainId,
+    );
+    expect(s).toBeDefined();
+    if (!s) return;
+    expect(piExtractDialogue(s)).toEqual([
+      { role: "user", text: "escaped pi root" },
+      { role: "assistant", text: "after skipped chain" },
+    ]);
+    const built = collectPiTurnsAndEvents(s);
+    expect(built.events).toHaveLength(1);
+    expect(built.events[0]?.slug).toBe("pi-chain-evt");
   });
 });
 

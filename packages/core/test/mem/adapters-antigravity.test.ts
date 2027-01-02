@@ -717,4 +717,49 @@ db.execute("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)", ("con
     expect(found?.cwd).toBe(path.resolve(projectDir));
     expect(found?.updated).toBe("2026-12-30T04:05:00Z");
   });
+
+  it("preserves \\uXXXX-escaped types and exact neededByLine numbering when step_index is absent", () => {
+    const logsDir = path.join(
+      brainDir,
+      "conv-escape-line",
+      ".system_generated",
+      "logs",
+    );
+    fs.mkdirSync(logsDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(logsDir, "transcript.jsonl"),
+      [
+        '{"type":"GENERIC","created_at":"2026-12-30T05:00:00Z","content":"noise"}',
+        '{"type":"\\u0055SER_INPUT","created_at":"2026-12-30T05:01:00Z","cwd":' +
+          JSON.stringify(projectDir) +
+          ',"content":"<USER_REQUEST>\\nEscaped user\\n</USER_REQUEST>"}',
+        '{"type":"GENERIC","created_at":"2026-12-30T05:02:00Z","content":"more noise"}',
+        '{"type":"PLANNER_RESPONSE","created_at":"2026-12-30T05:03:00Z","content":"Trunc <truncated 10 bytes>","truncated_fields":["content"]}',
+        '{"type":"\\u0050LANNER_RESPONSE","created_at":"2026-12-30T05:04:00Z","content":"Escaped reply"}',
+      ].join("\n") + "\n",
+      "utf-8",
+    );
+    fs.writeFileSync(
+      path.join(logsDir, "transcript_full.jsonl"),
+      [
+        '{"type":"GENERIC","content":"filler 1"}',
+        '{"type":"USER_INPUT","content":"<USER_REQUEST>\\nEscaped user\\n</USER_REQUEST>"}',
+        '{"type":"GENERIC","content":"filler 3"}',
+        '{"type":"PLANNER_RESPONSE","content":"Hydrated by exact line number"}',
+        '{"type":"PLANNER_RESPONSE","content":"Escaped reply"}',
+      ].join("\n") + "\n",
+      "utf-8",
+    );
+
+    const session = antigravityListSessions({ cwd: projectDir }).find(
+      (s) => s.id === "conv-escape-line",
+    );
+    expect(session).toBeDefined();
+    if (!session) throw new Error("expected conv-escape-line");
+    expect(antigravityExtractDialogue(session)).toEqual([
+      { role: "user", text: "Escaped user" },
+      { role: "assistant", text: "Hydrated by exact line number" },
+      { role: "assistant", text: "Escaped reply" },
+    ]);
+  });
 });

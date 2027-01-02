@@ -422,9 +422,23 @@ export function deduplicateSymlinkAliasTemplates(
 
   const groups = new Map<string, Candidate[]>();
   const resolvedCwd = resolveCanonicalPath(cwd);
+  const dirCache = new Map<string, string>();
+  const resolveCachedDir = (dirPath: string): string => {
+    const cached = dirCache.get(dirPath);
+    if (cached !== undefined) {
+      return cached;
+    }
+    const resolved = resolveCanonicalPath(dirPath);
+    dirCache.set(dirPath, resolved);
+    return resolved;
+  };
 
   for (const [relativePath, content] of templates) {
-    const canonicalFull = resolveCanonicalPath(path.join(cwd, relativePath));
+    const fullPath = path.join(cwd, relativePath);
+    const entryStat = fs.lstatSync(fullPath, { throwIfNoEntry: false });
+    const canonicalFull = entryStat?.isSymbolicLink()
+      ? resolveCanonicalPath(fullPath)
+      : path.join(resolveCachedDir(path.dirname(fullPath)), path.basename(fullPath));
     const lexicalUnderCanonicalCwd = path.resolve(resolvedCwd, relativePath);
     const key = canonicalFull;
     const list = groups.get(key) ?? [];
@@ -527,7 +541,14 @@ export function analyzeChanges(
 
   for (const [relativePath, newContent] of templates) {
     const fullPath = path.join(cwd, relativePath);
-    const exists = fs.existsSync(fullPath);
+    let existingContent: string | undefined;
+    try {
+      existingContent = fs.readFileSync(fullPath, "utf-8");
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+        throw err;
+      }
+    }
 
     const change: FileChange = {
       path: fullPath,
@@ -536,7 +557,7 @@ export function analyzeChanges(
       status: "new",
     };
 
-    if (!exists) {
+    if (existingContent === undefined) {
       const posixKey = toPosix(relativePath);
       const storedHash = hashes[posixKey] ?? hashes[relativePath];
       if (storedHash !== undefined || userDeleted?.has(posixKey)) {
@@ -547,7 +568,6 @@ export function analyzeChanges(
         result.newFiles.push(change);
       }
     } else {
-      const existingContent = fs.readFileSync(fullPath, "utf-8");
       if (existingContent === newContent) {
         // Content same as template - already up to date
         change.status = "unchanged";

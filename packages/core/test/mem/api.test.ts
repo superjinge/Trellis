@@ -608,6 +608,23 @@ describe("searchMemSessions", () => {
       expect(result.matches.map((m) => m.session.id)).toEqual([
         "ag-hydrated-1",
       ]);
+
+      // Token split across compact transcript and transcript_full.jsonl must pass
+      // the single-pass filesMayContainAllTokens check.
+      const splitResult = searchMemSessions({
+        keyword: "short zephyrmango",
+        filter: { platform: "antigravity", cwd: projectCwd },
+      });
+      // `short` was replaced by the hydrated full content, so the prefilter
+      // passes both files conservatively and searchInDialogue adjudicates.
+      expect(splitResult.matches).toEqual([]);
+      const hydratedSplit = searchMemSessions({
+        keyword: "hydrated zephyrmango",
+        filter: { platform: "antigravity", cwd: projectCwd },
+      });
+      expect(hydratedSplit.matches.map((m) => m.session.id)).toEqual([
+        "ag-hydrated-1",
+      ]);
     } finally {
       if (savedBrainDir === undefined) delete process.env.ANTIGRAVITY_BRAIN_DIR;
       else process.env.ANTIGRAVITY_BRAIN_DIR = savedBrainDir;

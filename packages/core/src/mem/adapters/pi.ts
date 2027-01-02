@@ -21,7 +21,7 @@ import {
   isBootstrapTurn,
 } from "../dialogue.js";
 import { inRangeOverlap, sameProject } from "../filter.js";
-import { readJsonl, readJsonlTail } from "../internal/jsonl.js";
+import { readJsonlFiltered, readJsonlTail } from "../internal/jsonl.js";
 import {
   PI_AGENT_DIR,
   piProjectDirFromCwd,
@@ -92,6 +92,22 @@ const TAIL_RETRY_BYTES = 64 * 1024;
 const TAIL_DEFAULT_MAX_SCAN_BYTES = 256 * 1024;
 const NEWLINE_BYTE = 0x0a;
 const OPEN_BRACE_BYTE = 0x7b;
+const CLOSE_BRACE_BYTE = 0x7d;
+const QUOTE_BYTE = 0x22;
+const BACKSLASH_BYTE = 0x5c;
+const COMMA_BYTE = 0x2c;
+const BACKSLASH_U = Buffer.from("\\u", "ascii");
+const TASK_PY_BYTES = Buffer.from("task.py", "ascii");
+const PI_TYPE_PREFIX = Buffer.from('{"type":"', "ascii");
+const PI_SESSION_TYPE_BYTES = Buffer.from("session", "ascii");
+const PI_MODEL_CHANGE_BYTES = Buffer.from("model_change", "ascii");
+const PI_THINKING_LEVEL_BYTES = Buffer.from("thinking_level_change", "ascii");
+const PI_MESSAGE_CLOSE_BYTES = Buffer.from('message"', "ascii");
+const PI_ID_KEY_PREFIX = Buffer.from('","id":"', "ascii");
+const PI_PARENT_ID_KEY_PREFIX = Buffer.from(',"parentId":', "ascii");
+const PI_TIMESTAMP_KEY_PREFIX = Buffer.from(',"timestamp":"', "ascii");
+const PI_MESSAGE_ROLE_PREFIX = Buffer.from(',"message":{"role":"', "ascii");
+const PI_NULL_BYTES = Buffer.from("null", "ascii");
 const SESSION_INFO_BYTES = Buffer.from('"session_info"', "ascii");
 const ROLE_USER_BYTES = Buffer.from('"role":"user"', "ascii");
 const ROLE_ASSISTANT_BYTES = Buffer.from('"role":"assistant"', "ascii");
@@ -373,35 +389,159 @@ function lineStartsWithTypePrefix(
   return -1;
 }
 
+type PiCanonicalHeader =
+  | { kind: "session" }
+  | { kind: "noop"; id: string; parentId: string | null }
+  | { kind: "message"; id: string; parentId: string | null; role: string };
+
+function hasBytesAt(buf: Buffer, pos: number, end: number, needle: Buffer): boolean {
+  if (pos + needle.length > end) return false;
+  for (let i = 0; i < needle.length; i++) {
+    if (buf[pos + i] !== needle[i]) return false;
+  }
+  return true;
+}
+
+/** Read an unescaped printable ASCII JSON string body starting right after `"`. */
+function readPlainAsciiStringEnd(
+  buf: Buffer,
+  start: number,
+  limit: number,
+): number {
+  for (let i = start; i < limit; i++) {
+    const b = buf[i];
+    if (b === QUOTE_BYTE) return i;
+    if (b === BACKSLASH_BYTE || b < 0x20 || b >= 0x80) return -1;
+  }
+  return -1;
+}
+
+/**
+ * Parse canonical `JSON.stringify` Pi entry headers strictly from byte 0
+ * within the first 256 bytes, avoiding UTF-8 decode and `JSON.parse` on
+ * non-dialogue lines while remaining immune to nested `"role":` keys or literal
+ * `"message":{` inside string payloads.
+ */
+function parsePiCanonicalHeader(
+  buf: Buffer,
+  start: number,
+  end: number,
+): PiCanonicalHeader | null {
+  const limit = Math.min(end, start + 256);
+  if (!hasBytesAt(buf, start, limit, PI_TYPE_PREFIX)) return null;
+  const typeStart = start + PI_TYPE_PREFIX.length;
+  const typeEnd = readPlainAsciiStringEnd(buf, typeStart, limit);
+  if (typeEnd === -1) return null;
+  const typeLen = typeEnd - typeStart;
+
+  if (
+    typeLen === 7 &&
+    hasBytesAt(buf, typeStart, typeEnd, PI_SESSION_TYPE_BYTES)
+  ) {
+    return { kind: "session" };
+  }
+
+  let kind: "message" | "noop" | null = null;
+  if (
+    typeLen === 7 &&
+    buf[typeStart] === 0x6d &&
+    buf[typeStart + 1] === 0x65 &&
+    buf[typeStart + 2] === 0x73 &&
+    buf[typeStart + 3] === 0x73 &&
+    buf[typeStart + 4] === 0x61 &&
+    buf[typeStart + 5] === 0x67 &&
+    buf[typeStart + 6] === 0x65
+  ) {
+    kind = "message";
+  } else if (
+    (typeLen === 12 &&
+      hasBytesAt(buf, typeStart, typeEnd, PI_MODEL_CHANGE_BYTES)) ||
+    (typeLen === 21 &&
+      hasBytesAt(buf, typeStart, typeEnd, PI_THINKING_LEVEL_BYTES))
+  ) {
+    kind = "noop";
+  } else {
+    return null;
+  }
+
+  if (!hasBytesAt(buf, typeEnd, limit, PI_ID_KEY_PREFIX)) return null;
+  const idStart = typeEnd + PI_ID_KEY_PREFIX.length;
+  const idEnd = readPlainAsciiStringEnd(buf, idStart, limit);
+  if (idEnd === -1) return null;
+  let pos = idEnd + 1;
+
+  if (!hasBytesAt(buf, pos, limit, PI_PARENT_ID_KEY_PREFIX)) return null;
+  pos += PI_PARENT_ID_KEY_PREFIX.length;
+  let parentId: string | null = null;
+  if (hasBytesAt(buf, pos, limit, PI_NULL_BYTES)) {
+    pos += PI_NULL_BYTES.length;
+  } else if (pos < limit && buf[pos] === QUOTE_BYTE) {
+    const pStart = pos + 1;
+    const pEnd = readPlainAsciiStringEnd(buf, pStart, limit);
+    if (pEnd === -1) return null;
+    parentId = buf.toString("ascii", pStart, pEnd);
+    pos = pEnd + 1;
+  } else {
+    return null;
+  }
+  if (pos >= limit || (buf[pos] !== COMMA_BYTE && buf[pos] !== CLOSE_BRACE_BYTE)) {
+    return null;
+  }
+
+  const id = buf.toString("ascii", idStart, idEnd);
+  if (kind === "noop") {
+    return { kind: "noop", id, parentId };
+  }
+
+  // Optional `"timestamp":"..."` immediately precedes `"message":{"role":"..."`.
+  if (hasBytesAt(buf, pos, limit, PI_TIMESTAMP_KEY_PREFIX)) {
+    const tsStart = pos + PI_TIMESTAMP_KEY_PREFIX.length;
+    const tsEnd = readPlainAsciiStringEnd(buf, tsStart, limit);
+    if (tsEnd === -1) return null;
+    pos = tsEnd + 1;
+  }
+  if (!hasBytesAt(buf, pos, limit, PI_MESSAGE_ROLE_PREFIX)) return null;
+  const roleStart = pos + PI_MESSAGE_ROLE_PREFIX.length;
+  const roleEnd = readPlainAsciiStringEnd(buf, roleStart, limit);
+  if (roleEnd === -1) return null;
+  const role = buf.toString("ascii", roleStart, roleEnd);
+  return { kind: "message", id, parentId, role };
+}
+
 /**
  * True when a line could be a `{"type":"message",...}` entry with
- * `role === "user" || role === "assistant"` (used to skip `toolResult`,
- * `bashExecution`, `custom`, `usage`, etc. without UTF-8 decode or JSON.parse).
+ * `role === "user" || role === "assistant"` (used to skip `toolResult` and
+ * `bashExecution` without UTF-8 decode or `JSON.parse`).
+ *
+ * Immune to nested `"role":` keys before byte 256: returns `false` only when
+ * `"type":"message"` explicitly has `"role":"toolResult"` or
+ * `"role":"bashExecution"` as the message role inside top-level `"message":{`;
+ * otherwise scans `full`.
  */
 function isMaybeUserOrAssistantMessage(
   buf: Buffer,
   start: number,
   end: number,
 ): boolean {
+  const full = buf.subarray(start, end);
+  if (full.indexOf(BACKSLASH_U) !== -1) return true;
   const t0 = lineStartsWithTypePrefix(buf, start, end);
   if (t0 === -1) return true; // Non-canonical spacing/key order — parse safely.
-  if (!(t0 === 0x6d && end - start >= 18 && buf[start + 10] === 0x65)) {
+  if (
+    !(
+      t0 === 0x6d &&
+      hasBytesAt(buf, start + 9, end, PI_MESSAGE_CLOSE_BYTES)
+    )
+  ) {
     return false; // Not {"type":"message"
   }
-  const probeEnd = Math.min(end, start + 256);
-  const probe = buf.subarray(start, probeEnd);
+  const hdr = parsePiCanonicalHeader(buf, start, end);
   if (
-    probe.indexOf(ROLE_USER_BYTES) !== -1 ||
-    probe.indexOf(ROLE_ASSISTANT_BYTES) !== -1
+    hdr?.kind === "message" &&
+    (hdr.role === "toolResult" || hdr.role === "bashExecution")
   ) {
-    return true;
+    return false;
   }
-  const roleIdx = probe.indexOf(ROLE_KEY_BYTES);
-  if (roleIdx !== -1) {
-    const afterColon = probe[roleIdx + 7];
-    return afterColon === 0x20 || afterColon === 0x09;
-  }
-  const full = buf.subarray(start, end);
   return (
     full.indexOf(ROLE_USER_BYTES) !== -1 ||
     full.indexOf(ROLE_ASSISTANT_BYTES) !== -1
@@ -995,7 +1135,7 @@ function timestampMs(value: unknown): number | undefined {
 // ---------- extract/search/phase ----------
 
 export function piExtractDialogue(s: MemSessionInfo): DialogueTurn[] {
-  return buildPiTurnsAndEvents(s).turns;
+  return buildPiTurnsAndEvents(s, false).turns;
 }
 
 export function piSearch(s: MemSessionInfo, kw: string): SearchHit {
@@ -1003,16 +1143,21 @@ export function piSearch(s: MemSessionInfo, kw: string): SearchHit {
 }
 
 export function collectPiTurnsAndEvents(s: MemSessionInfo): PiBuilt {
-  return buildPiTurnsAndEvents(s);
+  return buildPiTurnsAndEvents(s, true);
 }
 
-function buildPiTurnsAndEvents(s: MemSessionInfo): PiBuilt {
-  const activePath = piActivePath(s.filePath);
+function buildPiTurnsAndEvents(
+  s: MemSessionInfo,
+  includeEvents: boolean,
+): PiBuilt {
+  const activePath = piActivePath(s.filePath, includeEvents);
   const turns: DialogueTurn[] = [];
   const events: TaskPyEvent[] = [];
 
   for (const entry of activePath) {
-    collectTaskEvents(entry, turns.length, events);
+    if (includeEvents) {
+      collectTaskEvents(entry, turns.length, events);
+    }
     const turn = turnFromEntry(entry);
     if (turn) turns.push(turn);
   }
@@ -1022,14 +1167,58 @@ function buildPiTurnsAndEvents(s: MemSessionInfo): PiBuilt {
 
 /** Walk parent links back from the last entry — the branch the session ended
  * on, in chronological order. No compaction truncation: a `compaction` entry is
- * Pi's context rule, and the entries it excluded are still on this path. */
-function piActivePath(filePath: string): PiEntry[] {
+ * Pi's context rule, and the entries it excluded are still on this path.
+ *
+ * Canonical non-dialogue lines (`toolResult`, non-event `bashExecution`,
+ * `system`, `developer`, `thinking_level_change`, `model_change`) emit
+ * lightweight `{ type: "noop", id, parentId }` stubs directly from the raw
+ * header bytes so `parentId` chains and `leaf` selection remain 100% identical
+ * without UTF-8 decoding or `JSON.parse`-ing the line body. */
+function piActivePath(filePath: string, includeEvents: boolean): PiEntry[] {
   const entries: PiEntry[] = [];
-  readJsonl<PiEntry>(filePath, (entry) => {
-    if (entry.type === "session") return;
-    if (typeof entry.id !== "string") return;
-    entries.push(entry);
-  });
+  readJsonlFiltered<PiEntry>(
+    filePath,
+    (lineBuf) => {
+      const buf = Buffer.isBuffer(lineBuf)
+        ? lineBuf
+        : Buffer.from(lineBuf.buffer, lineBuf.byteOffset, lineBuf.byteLength);
+      if (buf.indexOf(BACKSLASH_U) !== -1) return true;
+      if (buf.length === 0 || buf[buf.length - 1] !== CLOSE_BRACE_BYTE) {
+        return true;
+      }
+      const hdr = parsePiCanonicalHeader(buf, 0, buf.length);
+      if (!hdr) return true;
+      if (hdr.kind === "session") return false;
+      if (hdr.kind === "noop") {
+        entries.push({
+          type: "noop",
+          id: hdr.id,
+          parentId: hdr.parentId ?? undefined,
+        });
+        return false;
+      }
+      if (
+        hdr.role === "toolResult" ||
+        hdr.role === "system" ||
+        hdr.role === "developer" ||
+        (hdr.role === "bashExecution" &&
+          (!includeEvents || buf.indexOf(TASK_PY_BYTES) === -1))
+      ) {
+        entries.push({
+          type: "noop",
+          id: hdr.id,
+          parentId: hdr.parentId ?? undefined,
+        });
+        return false;
+      }
+      return true;
+    },
+    (entry) => {
+      if (entry.type === "session") return;
+      if (typeof entry.id !== "string") return;
+      entries.push(entry);
+    },
+  );
   if (entries.length === 0) return [];
 
   const byId = new Map<string, PiEntry>();
