@@ -76,6 +76,12 @@ from .task_utils import (
     resolve_task_dir,
     run_task_hooks,
 )
+from .tasks import (
+    build_task_snapshot,
+    find_archived_task_by_dir_name as _find_archived_task_by_dir_name,
+    find_task_dirs_by_dir_name as _find_task_dirs_by_dir_name,
+    iter_active_tasks,
+)
 from .workflow_check import check_workflow_file, format_workflow_issues
 from .workflow_selection import (
     DIR_WORKFLOWS,
@@ -138,41 +144,6 @@ def ensure_tasks_dir(repo_root: Path) -> Path:
         archive_dir.mkdir(parents=True)
 
     return tasks_dir
-
-
-def _find_archived_task_by_dir_name(tasks_dir: Path, dir_name: str) -> Path | None:
-    """Find an archived task directory with the exact active-task dir name."""
-    archive_dir = tasks_dir / DIR_ARCHIVE
-    if not archive_dir.is_dir():
-        return None
-
-    for month_dir in sorted(archive_dir.iterdir()):
-        if not month_dir.is_dir():
-            continue
-        candidate = month_dir / dir_name
-        if candidate.is_dir():
-            return candidate
-
-    return None
-
-
-def _find_task_dirs_by_dir_name(tasks_dir: Path, dir_name: str) -> list[Path]:
-    """Find active and archived task directories with an exact name."""
-    matches: list[Path] = []
-    active_dir = tasks_dir / dir_name
-    if active_dir.is_dir():
-        matches.append(active_dir)
-
-    archive_dir = tasks_dir / DIR_ARCHIVE
-    if archive_dir.is_dir():
-        for month_dir in sorted(archive_dir.iterdir()):
-            if not month_dir.is_dir():
-                continue
-            archived_dir = month_dir / dir_name
-            if archived_dir.is_dir():
-                matches.append(archived_dir)
-
-    return matches
 
 
 def _repo_relative_path(path: Path, repo_root: Path) -> str:
@@ -251,42 +222,34 @@ def _restore_task_json(task_json_path: Path, original_data: dict | None) -> bool
 
 def _find_active_children(tasks_dir: Path, dir_name: str, repo_root: Path) -> list[str]:
     """Find active child tasks referenced by ``dir_name`` or pointing back to it."""
+    snapshot = build_task_snapshot(tasks_dir, quiet=True)
     children: set[str] = set()
-    existing_json = tasks_dir / dir_name / FILE_TASK_JSON
-    if existing_json.is_file():
-        existing_data, _ = read_json_checked(existing_json)
-        if isinstance(existing_data, dict):
-            raw_children = existing_data.get("children")
-            if isinstance(raw_children, list):
-                for entry in raw_children:
-                    if not isinstance(entry, str):
-                        continue
-                    child_name = entry.strip()
-                    if (
-                        not child_name
-                        or "/" in child_name
-                        or "\\" in child_name
-                        or child_name in (".", "..", "archive")
-                    ):
-                        continue
-                    child_dir = tasks_dir / child_name
-                    if child_dir.is_dir() and is_within_tasks_dir(child_dir, repo_root):
-                        children.add(child_name)
 
-    if tasks_dir.is_dir():
-        for candidate in sorted(tasks_dir.iterdir()):
-            if (
-                not candidate.is_dir()
-                or candidate.name in (DIR_ARCHIVE, dir_name)
-                or not is_within_tasks_dir(candidate, repo_root)
-            ):
-                continue
-            cand_json = candidate / FILE_TASK_JSON
-            if not cand_json.is_file():
-                continue
-            cand_data, _ = read_json_checked(cand_json)
-            if isinstance(cand_data, dict) and cand_data.get("parent") == dir_name:
-                children.add(candidate.name)
+    target = snapshot.active_tasks.get(dir_name)
+    if target is not None:
+        raw_children = target.raw.get("children")
+        if isinstance(raw_children, list):
+            for entry in raw_children:
+                if not isinstance(entry, str):
+                    continue
+                child_name = entry.strip()
+                if (
+                    not child_name
+                    or "/" in child_name
+                    or "\\" in child_name
+                    or child_name in (".", "..", DIR_ARCHIVE)
+                ):
+                    continue
+                child_dir = snapshot.active_dirs.get(child_name)
+                if child_dir is not None and is_within_tasks_dir(child_dir, repo_root):
+                    children.add(child_name)
+
+    for child_name in snapshot.children_by_parent.get(dir_name, ()):
+        if child_name == dir_name:
+            continue
+        child_dir = snapshot.active_dirs.get(child_name)
+        if child_dir is not None and is_within_tasks_dir(child_dir, repo_root):
+            children.add(child_name)
 
     return sorted(children)
 
@@ -1112,25 +1075,26 @@ def _plan_backrefs(
     ``children`` and is still carried in older task.json files, so both lists
     are rewritten.
     """
+    snapshot = build_task_snapshot(tasks_dir, quiet=True)
     changes: list[tuple[Path, dict, list[str]]] = []
-    unreadable: list[Path] = []
+    task_json = task_dir / FILE_TASK_JSON
+    unreadable = [p for p in snapshot.unreadable_task_jsons if p != task_json]
 
-    for candidate in sorted(tasks_dir.iterdir()):
-        if not candidate.is_dir() or candidate.name == DIR_ARCHIVE:
+    for info in snapshot.active_tasks.values():
+        if info.directory == task_dir:
             continue
-        if candidate == task_dir:
-            continue
-        json_path = candidate / FILE_TASK_JSON
-        if not json_path.is_file():
-            continue
-
-        data, _reason = read_json_checked(json_path)
-        if data is None:
-            unreadable.append(json_path)
+        raw = info.raw
+        has_parent_match = raw.get("parent") == old_name
+        children_vals = raw.get("children")
+        subtasks_vals = raw.get("subtasks")
+        has_children_match = isinstance(children_vals, list) and old_name in children_vals
+        has_subtasks_match = isinstance(subtasks_vals, list) and old_name in subtasks_vals
+        if not (has_parent_match or has_children_match or has_subtasks_match):
             continue
 
+        data = copy.deepcopy(raw)
         labels: list[str] = []
-        if data.get("parent") == old_name:
+        if has_parent_match:
             data["parent"] = new_name
             labels.append("parent")
         for list_field in ("children", "subtasks"):
@@ -1143,7 +1107,7 @@ def _plan_backrefs(
                     labels.append(f"{list_field}[{index}]")
 
         if labels:
-            changes.append((json_path, data, labels))
+            changes.append((info.directory / FILE_TASK_JSON, data, labels))
 
     return changes, unreadable
 
@@ -1544,8 +1508,6 @@ def cmd_archive(args: argparse.Namespace) -> int:
         else:
             print(colored(f"Error: Task not found: {task_name}", Colors.RED), file=sys.stderr)
         print("Active tasks:", file=sys.stderr)
-        # Import lazily to avoid circular dependency
-        from .tasks import iter_active_tasks
         for t in iter_active_tasks(tasks_dir):
             print(f"  - {t.dir_name}/", file=sys.stderr)
         return 1
