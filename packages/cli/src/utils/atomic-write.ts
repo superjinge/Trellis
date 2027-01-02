@@ -29,3 +29,32 @@ export function writeFileAtomic(
     throw err;
   }
 }
+
+let asyncTmpCounter = 0;
+
+/**
+ * Async counterpart to {@link writeFileAtomic} using libuv thread-pool I/O
+ * so bounded-concurrency batches can pipeline writes and renames without
+ * blocking the event loop.
+ */
+export async function writeFileAtomicAsync(
+  filePath: string,
+  data: string | Uint8Array,
+): Promise<void> {
+  const dir = path.dirname(filePath);
+  const tmp = path.join(
+    dir,
+    `.${path.basename(filePath)}.${process.pid}.${asyncTmpCounter++}.tmp`,
+  );
+  try {
+    await fs.promises.writeFile(tmp, data);
+    await fs.promises.rename(tmp, filePath);
+  } catch (err) {
+    try {
+      await fs.promises.rm(tmp, { force: true });
+    } catch {
+      // best-effort cleanup; surface the original write error
+    }
+    throw err;
+  }
+}

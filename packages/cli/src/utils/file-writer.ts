@@ -1,10 +1,72 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import chalk from "chalk";
 import inquirer from "inquirer";
 
 import { writeFileAtomic } from "./atomic-write.js";
 import { toPosix } from "./posix.js";
+
+/**
+ * Default bounded concurrency for async template/backup file I/O.
+ * Saturates NVMe queue depth without risking EMFILE.
+ */
+export function getDefaultIoConcurrency(): number {
+  const parallelism =
+    typeof os.availableParallelism === "function"
+      ? os.availableParallelism()
+      : os.cpus().length;
+  return Math.min(16, Math.max(4, parallelism * 2));
+}
+
+/**
+ * Run `fn` over `items` with bounded concurrency, preserving input order in
+ * the returned array. Stops starting new items after the first failure, waits
+ * for in-flight workers to settle so no writes leak past rejection, and
+ * rethrows the first error.
+ */
+export async function runWithConcurrency<T, R>(
+  items: readonly T[],
+  fn: (item: T, index: number) => Promise<R>,
+  concurrency = getDefaultIoConcurrency(),
+): Promise<R[]> {
+  const len = items.length;
+  if (len === 0) {
+    return [];
+  }
+  const results = new Array<R>(len);
+  const effectiveConcurrency = Number.isFinite(concurrency)
+    ? Math.max(1, Math.floor(concurrency))
+    : getDefaultIoConcurrency();
+  const workerCount = Math.min(len, effectiveConcurrency);
+  let nextIndex = 0;
+  let hasError = false;
+  let firstError: unknown;
+
+  const worker = async (): Promise<void> => {
+    while (!hasError) {
+      const idx = nextIndex++;
+      if (idx >= len) {
+        return;
+      }
+      try {
+        results[idx] = await fn(items[idx], idx);
+      } catch (err) {
+        if (!hasError) {
+          hasError = true;
+          firstError = err;
+        }
+        return;
+      }
+    }
+  };
+
+  await Promise.all(Array.from({ length: workerCount }, worker));
+  if (hasError) {
+    throw firstError;
+  }
+  return results;
+}
 
 export type WriteMode = "ask" | "force" | "skip" | "append";
 
@@ -143,27 +205,34 @@ function appendToFile(
  * - If file exists and mode is 'skip': skip
  * - If file exists and mode is 'append': append to end
  * - If file exists and mode is 'ask': prompt user
+ *
+ * Uses synchronous atomic FS operations (without a redundant `existsSync`
+ * stat) so sequential callers like `trellis init` avoid per-file libuv
+ * thread-pool round-trip latency.
  */
 export async function writeFile(
   filePath: string,
   content: string,
   options?: { executable?: boolean },
 ): Promise<boolean> {
-  const exists = fs.existsSync(filePath);
   const displayPath = getRelativePath(filePath);
-
-  if (!exists) {
-    // File doesn't exist, write directly
-    writeFileAtomic(filePath, content);
-    if (options?.executable) {
-      fs.chmodSync(filePath, "755");
+  let existingContent: string;
+  try {
+    existingContent = fs.readFileSync(filePath, "utf-8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+      // File doesn't exist, write directly
+      writeFileAtomic(filePath, content);
+      if (options?.executable) {
+        fs.chmodSync(filePath, "755");
+      }
+      recordWrite(filePath);
+      return true;
     }
-    recordWrite(filePath);
-    return true;
+    throw err;
   }
 
   // File exists, check if content is identical
-  const existingContent = fs.readFileSync(filePath, "utf-8");
   if (existingContent === content) {
     // Content identical, but no disk write happened. Do not record it for
     // init-time manifests: pre-existing user files can legitimately be
@@ -273,8 +342,18 @@ export async function writeFile(
 }
 
 /**
- * Ensure directory exists
+ * Ensure directory exists. When `createdDirs` is provided, skips duplicate
+ * `mkdirSync` calls for directories already ensured within the same batch.
  */
-export function ensureDir(dirPath: string): void {
-  fs.mkdirSync(dirPath, { recursive: true });
+export function ensureDir(dirPath: string, createdDirs?: Set<string>): void {
+  if (!createdDirs) {
+    fs.mkdirSync(dirPath, { recursive: true });
+    return;
+  }
+  const resolved = path.resolve(dirPath);
+  if (createdDirs.has(resolved)) {
+    return;
+  }
+  fs.mkdirSync(resolved, { recursive: true });
+  createdDirs.add(resolved);
 }

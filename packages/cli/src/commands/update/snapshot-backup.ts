@@ -5,6 +5,7 @@ import { DIR_NAMES, FILE_NAMES } from "../../constants/paths.js";
 import { VERSION, PACKAGE_NAME } from "../../constants/version.js";
 import { ALL_MANAGED_DIRS } from "../../configurators/index.js";
 import { writeFileAtomic } from "../../utils/atomic-write.js";
+import { ensureDir, runWithConcurrency } from "../../utils/file-writer.js";
 
 /**
  * Create a unique millisecond-precision timestamped backup directory path.
@@ -22,20 +23,58 @@ function createBackupDirPath(cwd: string): string {
   return `${base}-${suffix}`;
 }
 
+interface BackupEntry {
+  srcPath: string;
+  relativePath: string;
+}
+
 /**
- * Backup a single file to the backup directory
+ * Backup a single file to the backup directory, skipping duplicate mkdir calls.
  */
 function backupFile(
-  cwd: string,
   backupDir: string,
-  relativePath: string,
+  entry: BackupEntry,
+  createdDirs: Set<string>,
 ): void {
-  const srcPath = path.join(cwd, relativePath);
-  if (!fs.existsSync(srcPath)) return;
+  const backupPath = path.join(backupDir, entry.relativePath);
+  ensureDir(path.dirname(backupPath), createdDirs);
+  fs.copyFileSync(
+    entry.srcPath,
+    backupPath,
+    fs.constants.COPYFILE_FICLONE,
+  );
+}
 
-  const backupPath = path.join(backupDir, relativePath);
-  fs.mkdirSync(path.dirname(backupPath), { recursive: true });
-  fs.copyFileSync(srcPath, backupPath);
+/**
+ * Collect all managed files eligible for snapshot backup.
+ */
+function collectBackupEntries(cwd: string): BackupEntry[] {
+  const entries: BackupEntry[] = [];
+
+  for (const dir of BACKUP_DIRS) {
+    const dirPath = path.join(cwd, dir);
+    const files = collectAllFiles(dirPath, cwd);
+    for (const fullPath of files) {
+      const relativePath = path.relative(cwd, fullPath);
+      if (shouldExcludeFromBackup(relativePath)) continue;
+      entries.push({ srcPath: fullPath, relativePath });
+    }
+  }
+
+  for (const relativePath of BACKUP_FILES) {
+    const fullPath = path.join(cwd, relativePath);
+    if (shouldExcludeFromBackup(relativePath)) continue;
+    try {
+      const stat = fs.statSync(fullPath);
+      if (!stat.isFile()) continue;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") continue;
+      throw err;
+    }
+    entries.push({ srcPath: fullPath, relativePath });
+  }
+
+  return entries;
 }
 
 /**
@@ -95,42 +134,52 @@ export function shouldExcludeFromBackup(relativePath: string): boolean {
  * (excluding user data like workspace/, tasks/, backlog/)
  */
 export function createFullBackup(cwd: string): string | null {
+  const entries = collectBackupEntries(cwd);
+  if (entries.length === 0) {
+    return null;
+  }
   const backupDir = createBackupDirPath(cwd);
-  let hasFiles = false;
+  const createdDirs = new Set<string>();
+  ensureDir(backupDir, createdDirs);
 
-  for (const dir of BACKUP_DIRS) {
-    const dirPath = path.join(cwd, dir);
-    if (!fs.existsSync(dirPath)) continue;
-
-    const files = collectAllFiles(dirPath, cwd);
-    for (const fullPath of files) {
-      const relativePath = path.relative(cwd, fullPath);
-
-      // Skip excluded paths
-      if (shouldExcludeFromBackup(relativePath)) continue;
-
-      // Create backup
-      if (!hasFiles) {
-        fs.mkdirSync(backupDir, { recursive: true });
-        hasFiles = true;
-      }
-      backupFile(cwd, backupDir, relativePath);
-    }
+  for (const entry of entries) {
+    backupFile(backupDir, entry, createdDirs);
   }
 
-  for (const relativePath of BACKUP_FILES) {
-    const fullPath = path.join(cwd, relativePath);
-    if (!fs.existsSync(fullPath)) continue;
-    if (shouldExcludeFromBackup(relativePath)) continue;
+  return backupDir;
+}
 
-    if (!hasFiles) {
-      fs.mkdirSync(backupDir, { recursive: true });
-      hasFiles = true;
-    }
-    backupFile(cwd, backupDir, relativePath);
+/**
+ * Bounded-parallel async snapshot backup sharing {@link collectBackupEntries},
+ * deduplicated parent `mkdir`, and APFS reflink (`COPYFILE_FICLONE`) copies.
+ */
+export async function createFullBackupAsync(
+  cwd: string,
+): Promise<string | null> {
+  const entries = collectBackupEntries(cwd);
+  if (entries.length === 0) {
+    return null;
   }
+  const backupDir = createBackupDirPath(cwd);
+  const dirsToCreate = new Set<string>([backupDir]);
+  const copyJobs = entries.map((entry) => {
+    const destPath = path.join(backupDir, entry.relativePath);
+    dirsToCreate.add(path.dirname(destPath));
+    return { srcPath: entry.srcPath, destPath };
+  });
 
-  return hasFiles ? backupDir : null;
+  await runWithConcurrency([...dirsToCreate], async (dir) => {
+    await fs.promises.mkdir(dir, { recursive: true });
+  });
+  await runWithConcurrency(copyJobs, async (job) => {
+    await fs.promises.copyFile(
+      job.srcPath,
+      job.destPath,
+      fs.constants.COPYFILE_FICLONE,
+    );
+  });
+
+  return backupDir;
 }
 
 /**
@@ -177,9 +226,13 @@ export function collectAllFiles(
   dirPath: string,
   cwd = process.cwd(),
 ): string[] {
-  if (!fs.existsSync(dirPath)) return [];
-
-  const rootStat = fs.statSync(dirPath);
+  let rootStat: fs.Stats;
+  try {
+    rootStat = fs.statSync(dirPath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw err;
+  }
   if (rootStat.isFile()) {
     return [dirPath];
   }

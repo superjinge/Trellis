@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
@@ -919,5 +920,97 @@ describe("cross-platform hash storage (POSIX keys + v2 schema)", () => {
       /Refusing to update/,
     );
     expect(fs.readFileSync(hashFile, "utf-8")).toBe("{ corrupt");
+  });
+
+  it("computeHash matches legacy SHA-256 across LF, CRLF, lone CR, mixed, empty, and multi-byte UTF-8 and skips replace on LF-clean input", () => {
+    const legacyCompute = (input: string): string =>
+      createHash("sha256")
+        .update(input.replace(/\r\n/g, "\n"), "utf-8")
+        .digest("hex");
+
+    const cases = [
+      "",
+      "simple\nlf\nonly\n",
+      "windows\r\ncrlf\r\nlines\r\n",
+      "lone\rcarriage\rreturn",
+      "mixed\r\nendings\rhere\nand\r\nthere",
+      "你好世界 🚀\r\ncafé e\u0301\n中文\r末尾",
+    ];
+
+    for (const input of cases) {
+      expect(computeHash(input)).toBe(legacyCompute(input));
+    }
+
+    // CRLF and LF produce identical hashes; lone \r stays distinct from \n.
+    expect(computeHash("a\r\nb\r\n")).toBe(computeHash("a\nb\n"));
+    expect(computeHash("a\rb")).not.toBe(computeHash("a\nb"));
+
+    const replaceSpy = vi.spyOn(String.prototype, "replace");
+    let lfCalls = -1;
+    let crlfCalls = -1;
+    try {
+      computeHash("no carriage returns\nanywhere\n你好\n");
+      lfCalls = replaceSpy.mock.calls.length;
+      computeHash("has\r\ncrlf\n");
+      crlfCalls = replaceSpy.mock.calls.length - lfCalls;
+    } finally {
+      replaceSpy.mockRestore();
+    }
+    expect(lfCalls).toBe(0);
+    expect(crlfCalls).toBe(1);
+  });
+
+  it("commitHashManifestChanges and initializeHashes each write .template-hashes.json exactly once per batch", () => {
+    const manifestWrites: string[] = [];
+    const realWriteFileSync = fs.writeFileSync.bind(fs);
+    const spy = vi.spyOn(fs, "writeFileSync").mockImplementation(((
+      filePath: fs.PathOrFileDescriptor,
+      data: string | NodeJS.ArrayBufferView,
+      options?: fs.WriteFileOptions,
+    ) => {
+      if (String(filePath).includes(".template-hashes.json")) {
+        manifestWrites.push(String(filePath));
+      }
+      return realWriteFileSync(filePath, data, options);
+    }) as typeof fs.writeFileSync);
+
+    try {
+      fs.mkdirSync(path.join(tmpDir, ".trellis", "scripts"), {
+        recursive: true,
+      });
+      fs.writeFileSync(path.join(tmpDir, ".trellis", "scripts", "a.py"), "a\n");
+      fs.writeFileSync(path.join(tmpDir, ".trellis", "scripts", "b.py"), "b\n");
+      fs.writeFileSync(path.join(tmpDir, "root.md"), "root\n");
+
+      manifestWrites.length = 0;
+      initializeHashes(tmpDir, {
+        trackedPaths: new Set(["root.md"]),
+      });
+      expect(manifestWrites).toHaveLength(1);
+
+      manifestWrites.length = 0;
+      commitHashManifestChanges(
+        tmpDir,
+        new Map([
+          ["x.md", "x\n"],
+          ["y.md", "y\r\n"],
+          ["z.md", "z\n"],
+        ]),
+        [".trellis/scripts/a.py", ".trellis/scripts/b.py"],
+      );
+      expect(manifestWrites).toHaveLength(1);
+
+      const loaded = loadHashesChecked(tmpDir);
+      expect(loaded.status).toBe("ok");
+      if (loaded.status === "ok") {
+        expect(loaded.hashes["y.md"]).toBe(computeHash("y\n"));
+        expect(loaded.hashes[".trellis/scripts/a.py"]).toBeUndefined();
+        expect(loaded.userDeleted).toEqual(
+          new Set([".trellis/scripts/a.py", ".trellis/scripts/b.py"]),
+        );
+      }
+    } finally {
+      spy.mockRestore();
+    }
   });
 });
