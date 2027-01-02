@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   addThreadContext,
+  buildThreadAliasResolver,
   createChannel,
   deleteThreadContext,
   listForumThreads,
@@ -338,5 +339,44 @@ describe("thread reducer and lifecycle", () => {
     const states = reduceThreads([...events]);
     expect(states).toHaveLength(1);
     expect(states[0].comments).toBe(1);
+  });
+
+  it("path-compresses long rename chains across repeated lookups", () => {
+    const keys = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"];
+    const events: Record<string, unknown>[] = [
+      {
+        seq: 1,
+        ts: "2027-01-01T00:00:00.000Z",
+        kind: "create",
+        by: "main",
+        type: "forum",
+      },
+      {
+        seq: 2,
+        ts: "2027-01-01T00:00:01.000Z",
+        kind: "thread",
+        by: "main",
+        action: "opened",
+        thread: keys[0],
+        title: "Deep",
+      },
+    ];
+    for (let i = 0; i < keys.length - 1; i++) {
+      events.push({
+        seq: events.length + 1,
+        ts: `2027-01-01T00:00:${String(i + 2).padStart(2, "0")}.000Z`,
+        kind: "thread",
+        by: "main",
+        action: "rename",
+        thread: keys[i],
+        newThread: keys[i + 1],
+      });
+    }
+    const resolver = buildThreadAliasResolver(events as never);
+    for (const k of keys) {
+      expect(resolver.resolve(k)).toBe("j");
+    }
+    expect(resolver.resolve("unseen")).toBe("unseen");
+    expect(new Set(resolver.aliasesFor("j"))).toEqual(new Set(keys.slice(0, -1)));
   });
 });

@@ -182,10 +182,14 @@ export {
 export {
   readChannelEvents,
   readChannelMetadata,
+  summarizeChannelHeadTail,
   listForumThreads,
   showThread,
 } from "./api/read.js";
-export type { ReadChannelEventsOptions } from "./api/read.js";
+export type {
+  ReadChannelEventsOptions,
+  ChannelHeadTailSummary,
+} from "./api/read.js";
 
 export {
   watchChannelEvents,

@@ -1,5 +1,6 @@
 import {
-  appendEvent,
+  appendEventFast,
+  appendEventWithGuard,
   readChannelEvents,
   type MessageChannelEvent,
 } from "../internal/store/events.js";
@@ -17,21 +18,20 @@ export async function sendMessage(
     ...(opts.projectKey !== undefined ? { projectKey: opts.projectKey } : {}),
     ...(opts.cwd !== undefined ? { cwd: opts.cwd } : {}),
   });
-  const event = (await appendEvent(
-    opts.channel,
-    {
-      kind: "message",
-      by: opts.by,
-      ...(opts.idempotencyKey !== undefined
-        ? { idempotencyKey: opts.idempotencyKey }
-        : {}),
-      text: opts.text,
-      ...(opts.to !== undefined ? { to: opts.to } : {}),
-      ...(opts.origin !== undefined ? { origin: opts.origin } : {}),
-      ...(opts.meta !== undefined ? { meta: opts.meta } : {}),
-    },
-    ref.project,
-  )) as MessageChannelEvent;
+  const msgPartial = {
+    kind: "message" as const,
+    by: opts.by,
+    ...(opts.idempotencyKey !== undefined
+      ? { idempotencyKey: opts.idempotencyKey }
+      : {}),
+    text: opts.text,
+    ...(opts.to !== undefined ? { to: opts.to } : {}),
+    ...(opts.origin !== undefined ? { origin: opts.origin } : {}),
+    ...(opts.meta !== undefined ? { meta: opts.meta } : {}),
+  };
+  const event = (await (opts.idempotencyKey !== undefined
+    ? appendEventWithGuard(opts.channel, msgPartial, ref.project)
+    : appendEventFast(opts.channel, msgPartial, ref.project))) as MessageChannelEvent;
 
   // Strict delivery modes: classify targets against the durable worker
   // registry and append `undeliverable` for failures. The message event
@@ -44,24 +44,23 @@ export async function sendMessage(
     const registry = reduceWorkerRegistry(events);
     const failures = classifyDelivery(registry, targets, mode);
     for (const failure of failures) {
-      await appendEvent(
-        opts.channel,
-        {
-          kind: "undeliverable",
-          by: opts.by,
-          ...(opts.idempotencyKey !== undefined
-            ? {
-                idempotencyKey: `${opts.idempotencyKey}:undeliverable:${failure.targetWorker}`,
-              }
-            : {}),
-          targetWorker: failure.targetWorker,
-          messageSeq: event.seq,
-          reason: failure.reason,
-          ...(opts.origin !== undefined ? { origin: opts.origin } : {}),
-          ...(opts.meta !== undefined ? { meta: opts.meta } : {}),
-        },
-        ref.project,
-      );
+      const undeliverablePartial = {
+        kind: "undeliverable" as const,
+        by: opts.by,
+        ...(opts.idempotencyKey !== undefined
+          ? {
+              idempotencyKey: `${opts.idempotencyKey}:undeliverable:${failure.targetWorker}`,
+            }
+          : {}),
+        targetWorker: failure.targetWorker,
+        messageSeq: event.seq,
+        reason: failure.reason,
+        ...(opts.origin !== undefined ? { origin: opts.origin } : {}),
+        ...(opts.meta !== undefined ? { meta: opts.meta } : {}),
+      };
+      await (opts.idempotencyKey !== undefined
+        ? appendEventWithGuard(opts.channel, undeliverablePartial, ref.project)
+        : appendEventFast(opts.channel, undeliverablePartial, ref.project));
     }
   }
 

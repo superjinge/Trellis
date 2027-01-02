@@ -523,3 +523,120 @@ describe("matchesInboxPolicy", () => {
     ).toBe(false);
   });
 });
+
+describe("reduceWorkerRegistry pendingMessageCount parity and scaling", () => {
+  function legacyPendingCounts(
+    events: ChannelEvent[],
+    workers: { workerId: string; inboxPolicy: "explicitOnly" | "broadcastAndExplicit"; terminal: boolean; consumedInputSeq: number }[],
+  ): Map<string, number> {
+    const out = new Map<string, number>();
+    for (const w of workers) {
+      if (w.terminal) {
+        out.set(w.workerId, 0);
+        continue;
+      }
+      let pending = 0;
+      for (const ev of events) {
+        if (ev.seq <= w.consumedInputSeq) continue;
+        if (matchesInboxPolicy(ev, w.workerId, w.inboxPolicy)) pending++;
+      }
+      out.set(w.workerId, pending);
+    }
+    return out;
+  }
+
+  it("matches legacy nested-loop oracle across duplicates, empty to, self-broadcasts, unsorted seq, and respawns", () => {
+    const events = [
+      { seq: 5, ts: "t5", kind: "message", by: "main", to: ["w1", "w1", "w2"] },
+      { seq: 2, ts: "t2", kind: "spawned", by: "main", as: "w1", inboxPolicy: "broadcastAndExplicit" },
+      { seq: 1, ts: "t1", kind: "message", by: "w1", text: "self-broadcast" },
+      { seq: 3, ts: "t3", kind: "message", by: "main", to: [], text: "empty-array-broadcast" },
+      { seq: 4, ts: "t4", kind: "message", by: "main", to: "", text: "empty-string-target" },
+      { seq: 6, ts: "t6", kind: "message", by: "main", to: [123 as unknown as string], text: "non-string" },
+      { seq: 7, ts: "t7", kind: "spawned", by: "main", as: "w2", inboxPolicy: "explicitOnly" },
+      { seq: 8, ts: "t8", kind: "message", by: "w2", to: ["w1", "w2", "w3", "w4", "w1", "w5"] },
+      { seq: 9, ts: "t9", kind: "turn_started", by: "w1", worker: "w1", inputSeq: 3 },
+      { seq: 10, ts: "t10", kind: "spawned", by: "main", as: "w3", inboxPolicy: "broadcastAndExplicit" },
+      { seq: 11, ts: "t11", kind: "message", by: "main", text: "late-broadcast" },
+      { seq: 12, ts: "t12", kind: "killed", by: "cli:kill", worker: "w3", reason: "explicit-kill" },
+      { seq: 13, ts: "t13", kind: "message", by: "main", to: "w3", text: "after-kill" },
+      { seq: 14, ts: "t14", kind: "message", by: "main", to: "w1", text: "new-w1" },
+      { seq: 15, ts: "t15", kind: "spawned", by: "main", as: "w4", inboxPolicy: "explicitOnly" },
+      { seq: 16, ts: "t16", kind: "spawned", by: "main", as: "w4", inboxPolicy: "explicitOnly" },
+    ] as ChannelEvent[];
+
+    const reg = reduceWorkerRegistry(events);
+    const oracle = legacyPendingCounts(events, [
+      { workerId: "w1", inboxPolicy: "broadcastAndExplicit", terminal: false, consumedInputSeq: 3 },
+      { workerId: "w2", inboxPolicy: "explicitOnly", terminal: false, consumedInputSeq: 0 },
+      { workerId: "w3", inboxPolicy: "broadcastAndExplicit", terminal: true, consumedInputSeq: 0 },
+      { workerId: "w4", inboxPolicy: "explicitOnly", terminal: false, consumedInputSeq: 15 },
+    ]);
+
+    for (const w of reg.workers) {
+      expect(w.pendingMessageCount).toBe(oracle.get(w.workerId));
+    }
+  });
+
+  it("handles 50k events across 32 workers with exact counts", () => {
+    const workers = 32;
+    const events: ChannelEvent[] = [];
+    for (let i = 0; i < workers; i++) {
+      events.push({
+        seq: events.length + 1,
+        ts: "2027-01-01T00:00:00.000Z",
+        kind: "spawned",
+        by: "main",
+        as: `w${i}`,
+        inboxPolicy: i % 2 === 0 ? "broadcastAndExplicit" : "explicitOnly",
+      } as ChannelEvent);
+    }
+    while (events.length < 50000) {
+      const seq = events.length + 1;
+      const mode = seq % 3;
+      if (mode === 0) {
+        events.push({
+          seq,
+          ts: "2027-01-01T00:00:01.000Z",
+          kind: "message",
+          by: seq % 6 === 0 ? `w${seq % workers}` : "main",
+          text: "bc",
+        } as ChannelEvent);
+      } else if (mode === 1) {
+        events.push({
+          seq,
+          ts: "2027-01-01T00:00:01.000Z",
+          kind: "message",
+          by: "main",
+          to: `w${seq % workers}`,
+          text: "dm",
+        } as ChannelEvent);
+      } else {
+        events.push({
+          seq,
+          ts: "2027-01-01T00:00:01.000Z",
+          kind: "message",
+          by: "main",
+          to: [`w${seq % workers}`, `w${(seq + 1) % workers}`],
+          text: "group",
+        } as ChannelEvent);
+      }
+    }
+
+    const reg = reduceWorkerRegistry(events);
+    expect(reg.workers).toHaveLength(workers);
+
+    const oracle = legacyPendingCounts(
+      events,
+      reg.workers.map((w) => ({
+        workerId: w.workerId,
+        inboxPolicy: w.inboxPolicy,
+        terminal: w.terminal,
+        consumedInputSeq: 0,
+      })),
+    );
+    for (const w of reg.workers) {
+      expect(w.pendingMessageCount).toBe(oracle.get(w.workerId));
+    }
+  });
+});

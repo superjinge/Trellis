@@ -1,5 +1,5 @@
 import type { ChannelEvent } from "./events.js";
-import { matchesInboxPolicy, DEFAULT_INBOX_POLICY } from "./inbox.js";
+import { DEFAULT_INBOX_POLICY } from "./inbox.js";
 import type { ChannelRef, InboxPolicy } from "./schema.js";
 
 /**
@@ -155,6 +155,96 @@ function isStaleTurnEvent(ev: ChannelEvent, w: WorkerAcc): boolean {
   );
 }
 
+function pushSeq(
+  map: Map<string, number[]>,
+  key: string,
+  seq: number,
+): void {
+  let list = map.get(key);
+  if (list === undefined) {
+    list = [seq];
+    map.set(key, list);
+  } else {
+    list.push(seq);
+  }
+}
+
+function recordMessageTarget(
+  ev: ChannelEvent,
+  broadcastSeqs: number[],
+  broadcastBySender: Map<string, number[]>,
+  explicitSeqsByTarget: Map<string, number[]>,
+): void {
+  const seq = ev.seq;
+  const sender = ev.by;
+  const to = ev.to;
+
+  if (to === undefined) {
+    broadcastSeqs.push(seq);
+    pushSeq(broadcastBySender, sender, seq);
+    return;
+  }
+  if (typeof to === "string") {
+    if (to !== sender) pushSeq(explicitSeqsByTarget, to, seq);
+    return;
+  }
+  if (Array.isArray(to)) {
+    if (to.length === 0) {
+      broadcastSeqs.push(seq);
+      pushSeq(broadcastBySender, sender, seq);
+      return;
+    }
+    if (to.length === 1) {
+      const t = to[0];
+      if (typeof t === "string" && t !== sender) {
+        pushSeq(explicitSeqsByTarget, t, seq);
+      }
+      return;
+    }
+    if (to.length <= 4) {
+      for (let i = 0; i < to.length; i++) {
+        const t = to[i];
+        if (typeof t !== "string" || t === sender) continue;
+        let dup = false;
+        for (let j = 0; j < i; j++) {
+          if (to[j] === t) {
+            dup = true;
+            break;
+          }
+        }
+        if (!dup) pushSeq(explicitSeqsByTarget, t, seq);
+      }
+      return;
+    }
+    const seen = new Set<string>();
+    for (const t of to) {
+      if (typeof t !== "string" || t === sender || seen.has(t)) continue;
+      seen.add(t);
+      pushSeq(explicitSeqsByTarget, t, seq);
+    }
+  }
+}
+
+function countGreater(
+  sortedSeqs: readonly number[] | undefined,
+  threshold: number,
+): number {
+  if (sortedSeqs === undefined || sortedSeqs.length === 0) return 0;
+  let lo = 0;
+  let hi = sortedSeqs.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (sortedSeqs[mid] <= threshold) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return sortedSeqs.length - lo;
+}
+
+const compareNumbers = (a: number, b: number): number => a - b;
+
 /**
  * Project durable channel events into the worker registry. Pure — only
  * the event log feeds the projection (no pid files, no inbox cursors).
@@ -164,8 +254,25 @@ export function reduceWorkerRegistry(
   channel?: ChannelRef,
 ): WorkerRegistry {
   const acc = new Map<string, WorkerAcc>();
+  const broadcastSeqs: number[] = [];
+  const broadcastBySender = new Map<string, number[]>();
+  const explicitSeqsByTarget = new Map<string, number[]>();
+  let prevMsgSeq = -Infinity;
+  let messagesSorted = true;
 
   for (const ev of events) {
+    if (ev.kind === "message") {
+      if (ev.seq < prevMsgSeq) messagesSorted = false;
+      prevMsgSeq = ev.seq;
+      recordMessageTarget(
+        ev,
+        broadcastSeqs,
+        broadcastBySender,
+        explicitSeqsByTarget,
+      );
+      continue;
+    }
+
     const ident = identifyWorker(ev);
     if (!ident) continue;
     const existedBefore = acc.has(ident.id);
@@ -303,16 +410,27 @@ export function reduceWorkerRegistry(
     }
   }
 
-  // Second pass: pending message count from durable events only.
+  // Compute pending message counts from indexed message seqs in O(W log M)
+  // rather than rescanning every event per worker.
+  if (!messagesSorted) {
+    broadcastSeqs.sort(compareNumbers);
+    for (const seqs of broadcastBySender.values()) seqs.sort(compareNumbers);
+    for (const seqs of explicitSeqsByTarget.values()) seqs.sort(compareNumbers);
+  }
+
   for (const w of acc.values()) {
     if (w.terminal) {
       w.pendingMessageCount = 0;
       continue;
     }
-    let pending = 0;
-    for (const ev of events) {
-      if (ev.seq <= w.consumedInputSeq) continue;
-      if (matchesInboxPolicy(ev, w.workerId, w.inboxPolicy)) pending++;
+    let pending = countGreater(
+      explicitSeqsByTarget.get(w.workerId),
+      w.consumedInputSeq,
+    );
+    if (w.inboxPolicy === "broadcastAndExplicit") {
+      pending +=
+        countGreater(broadcastSeqs, w.consumedInputSeq) -
+        countGreater(broadcastBySender.get(w.workerId), w.consumedInputSeq);
     }
     w.pendingMessageCount = pending;
   }
