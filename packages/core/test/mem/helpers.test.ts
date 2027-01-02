@@ -17,6 +17,7 @@ import { isBootstrapTurn, stripInjectionTags } from "../../src/mem/dialogue.js";
 import { inRange, inRangeOverlap, sameProject } from "../../src/mem/filter.js";
 import {
   fileMayContainAllTokens,
+  filesMayContainAllTokens,
   readJsonl,
   readJsonlFiltered,
   readJsonlTail,
@@ -914,5 +915,49 @@ describe("fileMayContainAllTokens", () => {
       ),
       { seed: FC_SEED, numRuns: 200 },
     );
+  });
+});
+
+// =============================================================================
+// filesMayContainAllTokens
+// =============================================================================
+
+describe("filesMayContainAllTokens", () => {
+  it("matches tokens split across files, skips missing files, and handles empty inputs", () => {
+    const missing = path.join(makeTempDir(), "missing.jsonl");
+    const f1 = writeTempFile("part1.jsonl", '{"msg":"Alpha only"}\n');
+    const f2 = writeTempFile("part2.jsonl", '{"msg":"BeTa only"}\n');
+
+    expect(filesMayContainAllTokens([], [])).toBe(true);
+    expect(filesMayContainAllTokens([], ["alpha"])).toBe(false);
+    expect(filesMayContainAllTokens([missing], ["alpha"])).toBe(false);
+    expect(filesMayContainAllTokens([missing, f1, f2], ["alpha", "beta"])).toBe(
+      true,
+    );
+    expect(
+      filesMayContainAllTokens([missing, f1, f2], ["alpha", "gamma"]),
+    ).toBe(false);
+  });
+
+  it("does not bleed carry bytes from one file into the next", () => {
+    const f1 = writeTempFile("bleed1.jsonl", '{"msg":"abc');
+    const f2 = writeTempFile("bleed2.jsonl", 'def"}\n');
+    expect(filesMayContainAllTokens([f1, f2], ["abcdef"])).toBe(false);
+  });
+
+  it("handles mixed-case 2-byte anchor pairs, single-char tokens, punctuation, and >4096-byte tokens", () => {
+    const mixed = writeTempFile(
+      "mixed-pairs.jsonl",
+      '{"msg":"TrElLiS tReLlIs Foo-Bar X"}\n',
+    );
+    expect(filesMayContainAllTokens([mixed], ["trellis"])).toBe(true);
+    expect(filesMayContainAllTokens([mixed], ["foo-bar"])).toBe(true);
+    expect(filesMayContainAllTokens([mixed], ["x"])).toBe(true);
+    expect(filesMayContainAllTokens([mixed], ["z"])).toBe(false);
+
+    const longTok = "q".repeat(5000);
+    const longFile = writeTempFile("long-tok.jsonl", `{"msg":"${longTok}"}\n`);
+    expect(filesMayContainAllTokens([longFile], [longTok])).toBe(true);
+    expect(filesMayContainAllTokens([longFile], [`${longTok}r`])).toBe(false);
   });
 });

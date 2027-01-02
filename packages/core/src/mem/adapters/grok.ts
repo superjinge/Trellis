@@ -35,7 +35,7 @@ import {
   isBootstrapTurn,
 } from "../dialogue.js";
 import { inRangeOverlap, sameProject } from "../filter.js";
-import { readJsonFile, readJsonl } from "../internal/jsonl.js";
+import { readJsonFile, readJsonlFiltered } from "../internal/jsonl.js";
 import { GROK_SESSIONS, grokCwdFromProjectDir } from "../internal/paths.js";
 import { parseTaskPyCommandsAll } from "../phase.js";
 import { searchInDialogue } from "../search.js";
@@ -180,11 +180,25 @@ function grokText(content: string | GrokContentBlock[] | undefined): {
   return { text: parts.join("\n\n"), rawLength };
 }
 
+const BACKSLASH_U = Buffer.from("\\u", "ascii");
+const USER_BYTES = Buffer.from('"user"', "ascii");
+const ASSISTANT_BYTES = Buffer.from('"assistant"', "ascii");
+
+function isMaybeGrokDialogueLine(lineBuf: Uint8Array): boolean {
+  const buf = Buffer.isBuffer(lineBuf)
+    ? lineBuf
+    : Buffer.from(lineBuf.buffer, lineBuf.byteOffset, lineBuf.byteLength);
+  if (buf.indexOf(BACKSLASH_U) !== -1) return true;
+  return (
+    buf.indexOf(USER_BYTES) !== -1 || buf.indexOf(ASSISTANT_BYTES) !== -1
+  );
+}
+
 export function grokExtractDialogue(
   s: MemSessionInfo,
   warnings?: MemWarning[],
 ): DialogueTurn[] {
-  return collectGrokTurnsAndEvents(s, warnings).turns;
+  return collectGrokTurnsAndEvents(s, warnings, false).turns;
 }
 
 export function grokSearch(s: MemSessionInfo, kw: string): SearchHit {
@@ -200,55 +214,62 @@ export function grokSearch(s: MemSessionInfo, kw: string): SearchHit {
 export function collectGrokTurnsAndEvents(
   s: MemSessionInfo,
   warnings?: MemWarning[],
+  includeEvents = true,
 ): { turns: DialogueTurn[]; events: TaskPyEvent[] } {
   const turns: DialogueTurn[] = [];
   const events: TaskPyEvent[] = [];
   let compactions = 0;
 
-  readJsonl<GrokEvent>(s.filePath, (obj) => {
-    if (obj.type === "user") {
-      const reason = obj.synthetic_reason;
-      if (reason === COMPACTION_META) {
-        compactions++;
-        const { text } = grokText(obj.content);
-        turns.push(
-          compactionBoundaryTurn(
-            "context compacted here; Grok starts this file from the compacted state, so earlier turns are not in it",
-            text,
-          ),
-        );
+  readJsonlFiltered<GrokEvent>(
+    s.filePath,
+    isMaybeGrokDialogueLine,
+    (obj) => {
+      if (obj.type === "user") {
+        const reason = obj.synthetic_reason;
+        if (reason === COMPACTION_META) {
+          compactions++;
+          const { text } = grokText(obj.content);
+          turns.push(
+            compactionBoundaryTurn(
+              "context compacted here; Grok starts this file from the compacted state, so earlier turns are not in it",
+              text,
+            ),
+          );
+          return;
+        }
+        // Every other `synthetic_reason` is an injected reminder or a background
+        // task notice, not something the user said.
+        if (reason !== undefined) return;
+        const { text, rawLength } = grokText(obj.content);
+        if (text && !isBootstrapTurn(text, rawLength))
+          turns.push({ role: "user", text });
         return;
       }
-      // Every other `synthetic_reason` is an injected reminder or a background
-      // task notice, not something the user said.
-      if (reason !== undefined) return;
-      const { text, rawLength } = grokText(obj.content);
-      if (text && !isBootstrapTurn(text, rawLength))
-        turns.push({ role: "user", text });
-      return;
-    }
 
-    if (obj.type !== "assistant") return;
+      if (obj.type !== "assistant") return;
 
-    for (const call of obj.tool_calls ?? []) {
-      if (call.name !== "run_terminal_command") continue;
-      const cmd = commandFromCodexArguments(call.arguments);
-      if (!cmd) continue;
-      for (const parsed of parseTaskPyCommandsAll(cmd)) {
-        events.push({
-          action: parsed.action,
-          timestamp: "",
-          turnIndex: turns.length,
-          ...(parsed.action === "create"
-            ? { slug: parsed.slug }
-            : { taskDir: parsed.taskDir }),
-        });
+      if (includeEvents) {
+        for (const call of obj.tool_calls ?? []) {
+          if (call.name !== "run_terminal_command") continue;
+          const cmd = commandFromCodexArguments(call.arguments);
+          if (!cmd) continue;
+          for (const parsed of parseTaskPyCommandsAll(cmd)) {
+            events.push({
+              action: parsed.action,
+              timestamp: "",
+              turnIndex: turns.length,
+              ...(parsed.action === "create"
+                ? { slug: parsed.slug }
+                : { taskDir: parsed.taskDir }),
+            });
+          }
+        }
       }
-    }
 
-    const { text } = grokText(obj.content);
-    if (text) turns.push({ role: "assistant", text });
-  });
+      const { text } = grokText(obj.content);
+      if (text) turns.push({ role: "assistant", text });
+    },
+  );
 
   if (compactions > 0 && warnings) {
     const archive = path.join(path.dirname(s.filePath), "compaction");

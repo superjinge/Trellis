@@ -18,7 +18,11 @@ import { fileURLToPath } from "node:url";
 
 import { isBootstrapTurn, stripInjectionTags } from "../dialogue.js";
 import { inRangeOverlap, sameProject } from "../filter.js";
-import { readJsonl, readJsonlTail } from "../internal/jsonl.js";
+import {
+  readJsonl,
+  readJsonlFiltered,
+  readJsonlTail,
+} from "../internal/jsonl.js";
 import { antigravityBrainRoots } from "../internal/paths.js";
 import {
   declaresColumn,
@@ -810,8 +814,91 @@ export function antigravityListSessions(
   return out;
 }
 
+const BACKSLASH_U = Buffer.from("\\u", "ascii");
+const USER_INPUT_BYTES = Buffer.from('"USER_INPUT"', "ascii");
+const PLANNER_RESPONSE_BYTES = Buffer.from('"PLANNER_RESPONSE"', "ascii");
+const CONTENT_KEY_BYTES = Buffer.from('"content"', "ascii");
+const TOOL_CALLS_BYTES = Buffer.from('"tool_calls"', "ascii");
+const TASK_PY_BYTES = Buffer.from("task.py", "ascii");
+const STEP_INDEX_PREFIX = Buffer.from('{"step_index":', "ascii");
+
+function isMaybeNeededFullTranscriptLine(
+  lineBuf: Uint8Array,
+  neededByStep: ReadonlySet<number>,
+): boolean {
+  const buf = Buffer.isBuffer(lineBuf)
+    ? lineBuf
+    : Buffer.from(lineBuf.buffer, lineBuf.byteOffset, lineBuf.byteLength);
+  if (buf.indexOf(BACKSLASH_U) !== -1) return true;
+  if (buf.length > STEP_INDEX_PREFIX.length + 1) {
+    let matchesPrefix = true;
+    for (let i = 0; i < STEP_INDEX_PREFIX.length; i++) {
+      if (buf[i] !== STEP_INDEX_PREFIX[i]) {
+        matchesPrefix = false;
+        break;
+      }
+    }
+    if (matchesPrefix) {
+      let val = 0;
+      let i = STEP_INDEX_PREFIX.length;
+      let hasDigit = false;
+      while (i < buf.length) {
+        const c = buf[i];
+        if (c >= 0x30 && c <= 0x39) {
+          val = val * 10 + (c - 0x30);
+          hasDigit = true;
+          i++;
+        } else {
+          break;
+        }
+      }
+      if (
+        hasDigit &&
+        Number.isSafeInteger(val) &&
+        i < buf.length &&
+        (buf[i] === 0x2c || buf[i] === 0x7d) &&
+        !neededByStep.has(val)
+      ) {
+        return false;
+      }
+    }
+  }
+  return (
+    buf.indexOf(CONTENT_KEY_BYTES) !== -1 &&
+    (buf.indexOf(USER_INPUT_BYTES) !== -1 ||
+      buf.indexOf(PLANNER_RESPONSE_BYTES) !== -1)
+  );
+}
+
+function isMaybeAntigravityLine(
+  lineBuf: Uint8Array,
+  includeEvents: boolean,
+): boolean {
+  const buf = Buffer.isBuffer(lineBuf)
+    ? lineBuf
+    : Buffer.from(lineBuf.buffer, lineBuf.byteOffset, lineBuf.byteLength);
+  if (buf.indexOf(BACKSLASH_U) !== -1) return true;
+  if (
+    includeEvents &&
+    buf.indexOf(TOOL_CALLS_BYTES) !== -1 &&
+    buf.indexOf(TASK_PY_BYTES) !== -1
+  ) {
+    return true;
+  }
+  return (
+    buf.indexOf(CONTENT_KEY_BYTES) !== -1 &&
+    (buf.indexOf(USER_INPUT_BYTES) !== -1 ||
+      buf.indexOf(PLANNER_RESPONSE_BYTES) !== -1)
+  );
+}
+
+const antigravityDialogueLinePredicate = (lineBuf: Uint8Array): boolean =>
+  isMaybeAntigravityLine(lineBuf, false);
+const antigravityEventsLinePredicate = (lineBuf: Uint8Array): boolean =>
+  isMaybeAntigravityLine(lineBuf, true);
+
 export function antigravityExtractDialogue(s: MemSessionInfo): DialogueTurn[] {
-  return buildAntigravityTurnsAndEvents(s).turns;
+  return buildAntigravityTurnsAndEvents(s, false).turns;
 }
 
 export function antigravitySearch(s: MemSessionInfo, kw: string): SearchHit {
@@ -821,7 +908,7 @@ export function antigravitySearch(s: MemSessionInfo, kw: string): SearchHit {
 export function collectAntigravityTurnsAndEvents(
   s: MemSessionInfo,
 ): AntigravityBuilt {
-  return buildAntigravityTurnsAndEvents(s);
+  return buildAntigravityTurnsAndEvents(s, true);
 }
 
 function collectTaskEvents(
@@ -889,7 +976,7 @@ function loadFullTranscriptContents(
   }
 
   let lineNo = 0;
-  readJsonl<AntigravityEntry>(fullPath, (entry) => {
+  const onFullEntry = (entry: AntigravityEntry): "stop" | undefined => {
     lineNo++;
     if (
       (entry.type !== "USER_INPUT" && entry.type !== "PLANNER_RESPONSE") ||
@@ -917,12 +1004,24 @@ function loadFullTranscriptContents(
     ) {
       return "stop";
     }
-  });
+  };
+  if (neededByLine.size > 0) {
+    readJsonl<AntigravityEntry>(fullPath, onFullEntry);
+  } else {
+    readJsonlFiltered<AntigravityEntry>(
+      fullPath,
+      (lineBuf) => isMaybeNeededFullTranscriptLine(lineBuf, neededByStep),
+      onFullEntry,
+    );
+  }
 
   return { byStep, byLine };
 }
 
-function buildAntigravityTurnsAndEvents(s: MemSessionInfo): AntigravityBuilt {
+function buildAntigravityTurnsAndEvents(
+  s: MemSessionInfo,
+  includeEvents: boolean,
+): AntigravityBuilt {
   const turns: DialogueTurn[] = [];
   const events: TaskPyEvent[] = [];
   const truncatedRefs: {
@@ -935,48 +1034,86 @@ function buildAntigravityTurnsAndEvents(s: MemSessionInfo): AntigravityBuilt {
   const neededByLine = new Set<number>();
 
   let lineNo = 0;
-  readJsonl<AntigravityEntry>(s.filePath, (entry) => {
-    lineNo++;
-    collectTaskEvents(entry, turns.length, events);
+  let needsExactLineNumbers = false;
+  const collectPass = (exactLineNumbers: boolean): void => {
+    turns.length = 0;
+    events.length = 0;
+    truncatedRefs.length = 0;
+    neededByStep.clear();
+    neededByLine.clear();
+    lineNo = 0;
 
-    const stepIndex =
-      typeof entry.step_index === "number" ? entry.step_index : undefined;
+    const onEntry = (entry: AntigravityEntry): "stop" | undefined => {
+      lineNo++;
+      if (includeEvents) {
+        collectTaskEvents(entry, turns.length, events);
+      }
 
-    if (entry.type === "USER_INPUT" && typeof entry.content === "string") {
-      const text = cleanUserContent(entry.content);
-      if (text && !isBootstrapTurn(text, entry.content.length)) {
-        const turnIdx = turns.length;
-        turns.push({ role: "user", text });
-        if (isContentTruncated(entry)) {
-          truncatedRefs.push({ turnIdx, role: "user", stepIndex, lineNo });
-          if (stepIndex !== undefined) neededByStep.add(stepIndex);
-          else neededByLine.add(lineNo);
+      const stepIndex =
+        typeof entry.step_index === "number" ? entry.step_index : undefined;
+
+      if (entry.type === "USER_INPUT" && typeof entry.content === "string") {
+        const text = cleanUserContent(entry.content);
+        if (text && !isBootstrapTurn(text, entry.content.length)) {
+          const turnIdx = turns.length;
+          turns.push({ role: "user", text });
+          if (isContentTruncated(entry)) {
+            if (stepIndex === undefined && !exactLineNumbers) {
+              needsExactLineNumbers = true;
+              return "stop";
+            }
+            truncatedRefs.push({ turnIdx, role: "user", stepIndex, lineNo });
+            if (stepIndex !== undefined) neededByStep.add(stepIndex);
+            else neededByLine.add(lineNo);
+          }
+        }
+        return;
+      }
+
+      if (
+        entry.type === "PLANNER_RESPONSE" &&
+        typeof entry.content === "string"
+      ) {
+        const text = cleanAssistantContent(entry.content);
+        if (text) {
+          const turnIdx = turns.length;
+          turns.push({ role: "assistant", text });
+          if (isContentTruncated(entry)) {
+            if (stepIndex === undefined && !exactLineNumbers) {
+              needsExactLineNumbers = true;
+              return "stop";
+            }
+            truncatedRefs.push({
+              turnIdx,
+              role: "assistant",
+              stepIndex,
+              lineNo,
+            });
+            if (stepIndex !== undefined) neededByStep.add(stepIndex);
+            else neededByLine.add(lineNo);
+          }
         }
       }
-      return;
-    }
+      return undefined;
+    };
 
-    if (
-      entry.type === "PLANNER_RESPONSE" &&
-      typeof entry.content === "string"
-    ) {
-      const text = cleanAssistantContent(entry.content);
-      if (text) {
-        const turnIdx = turns.length;
-        turns.push({ role: "assistant", text });
-        if (isContentTruncated(entry)) {
-          truncatedRefs.push({
-            turnIdx,
-            role: "assistant",
-            stepIndex,
-            lineNo,
-          });
-          if (stepIndex !== undefined) neededByStep.add(stepIndex);
-          else neededByLine.add(lineNo);
-        }
-      }
+    if (exactLineNumbers) {
+      readJsonl<AntigravityEntry>(s.filePath, onEntry);
+    } else {
+      readJsonlFiltered<AntigravityEntry>(
+        s.filePath,
+        includeEvents
+          ? antigravityEventsLinePredicate
+          : antigravityDialogueLinePredicate,
+        onEntry,
+      );
     }
-  });
+  };
+
+  collectPass(false);
+  if (needsExactLineNumbers) {
+    collectPass(true);
+  }
 
   if (truncatedRefs.length > 0) {
     const { byStep, byLine } = loadFullTranscriptContents(

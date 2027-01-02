@@ -6,7 +6,7 @@
 
 import * as path from "node:path";
 
-import { fileMayContainAllTokens } from "./internal/jsonl.js";
+import { filesMayContainAllTokens } from "./internal/jsonl.js";
 import {
   createPreparedStoreScope,
   type MemPreparedStoreScope,
@@ -179,53 +179,36 @@ function sessionMayContainAllTokens(
   tokens: readonly string[],
 ): boolean {
   if (!JSONL_PLATFORMS.has(s.platform)) return true;
-  if (fileMayContainAllTokens(s.filePath, tokens)) return true;
   if (s.platform === "antigravity") {
-    return fileMayContainAllTokens(
-      antigravityFullTranscriptPath(s.filePath),
+    return filesMayContainAllTokens(
+      [s.filePath, antigravityFullTranscriptPath(s.filePath)],
       tokens,
     );
   }
-  return false;
+  return filesMayContainAllTokens([s.filePath], tokens);
 }
 
 /**
  * Conservative token-union prefilter across `[parent, ...children]`.
  *
- * Returns `true` immediately when any member is SQLite-backed or contains all
- * tokens on its own; otherwise keeps only tokens not yet matched in any JSONL
- * file of the family so a query split across parent+child is never dropped.
+ * Returns `true` immediately when any member is SQLite-backed; otherwise
+ * passes all JSONL member paths (including Antigravity sibling
+ * `transcript_full.jsonl`) to `filesMayContainAllTokens` so each file is
+ * opened and scanned at most once.
  */
 function familyMayContainAllTokens(
   members: readonly MemSessionInfo[],
   tokens: readonly string[],
 ): boolean {
-  if (members.length === 1) {
-    const only = members[0];
-    return only ? sessionMayContainAllTokens(only, tokens) : false;
-  }
   const jsonlFiles: string[] = [];
   for (const m of members) {
     if (!JSONL_PLATFORMS.has(m.platform)) return true;
-    if (fileMayContainAllTokens(m.filePath, tokens)) return true;
     jsonlFiles.push(m.filePath);
     if (m.platform === "antigravity") {
-      const fullPath = antigravityFullTranscriptPath(m.filePath);
-      if (fileMayContainAllTokens(fullPath, tokens)) return true;
-      jsonlFiles.push(fullPath);
+      jsonlFiles.push(antigravityFullTranscriptPath(m.filePath));
     }
   }
-  if (tokens.length <= 1) return false;
-  let remaining: readonly string[] = tokens;
-  for (const file of jsonlFiles) {
-    const next: string[] = [];
-    for (const tok of remaining) {
-      if (!fileMayContainAllTokens(file, [tok])) next.push(tok);
-    }
-    if (next.length === 0) return true;
-    remaining = next;
-  }
-  return false;
+  return filesMayContainAllTokens(jsonlFiles, tokens);
 }
 
 function searchSessionWithChildren(

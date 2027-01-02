@@ -32,7 +32,7 @@ import {
   turnKey,
 } from "../dialogue.js";
 import { inRangeOverlap, sameProject } from "../filter.js";
-import { readJsonl, readJsonlFirst } from "../internal/jsonl.js";
+import { readJsonlFiltered, readJsonlFirst } from "../internal/jsonl.js";
 import { CODEX_SESSIONS, walkDir } from "../internal/paths.js";
 import { parseTaskPyCommandsAll } from "../phase.js";
 import { searchInDialogue } from "../search.js";
@@ -321,11 +321,88 @@ function pushWarningOnce(
   warnings.push({ code, message });
 }
 
+const BACKSLASH_U = Buffer.from("\\u", "ascii");
+const COMPACTED_BYTES = Buffer.from('"compacted"', "ascii");
+const MESSAGE_BYTES = Buffer.from('"message"', "ascii");
+const AGENT_MESSAGE_BYTES = Buffer.from('"agent_message"', "ascii");
+const FUNCTION_CALL_BYTES = Buffer.from('"function_call"', "ascii");
+const TASK_PY_BYTES = Buffer.from("task.py", "ascii");
+const CODEX_TS_PREFIX = Buffer.from('{"timestamp":"', "ascii");
+const CODEX_TYPE_SEP = Buffer.from('","type":"', "ascii");
+const CODEX_PAYLOAD_TYPE_SEP = Buffer.from(',"payload":{"type":"', "ascii");
+const CODEX_PROBE_BYTES = 140;
+
+function codexHeaderDecision(buf: Buffer): boolean | undefined {
+  const limit = Math.min(buf.length, CODEX_PROBE_BYTES);
+  if (limit < CODEX_TS_PREFIX.length + 2) return undefined;
+  for (let i = 0; i < CODEX_TS_PREFIX.length; i++) {
+    if (buf[i] !== CODEX_TS_PREFIX[i]) return undefined;
+  }
+  const tsEnd = buf.indexOf(0x22, CODEX_TS_PREFIX.length);
+  if (tsEnd === -1 || tsEnd + CODEX_TYPE_SEP.length >= limit) return undefined;
+  for (let i = 0; i < CODEX_TYPE_SEP.length; i++) {
+    if (buf[tsEnd + i] !== CODEX_TYPE_SEP[i]) return undefined;
+  }
+  const typeStart = tsEnd + CODEX_TYPE_SEP.length;
+  const typeEnd = buf.indexOf(0x22, typeStart);
+  if (typeEnd === -1 || typeEnd >= limit) return undefined;
+  const topType = buf.toString("ascii", typeStart, typeEnd);
+  if (topType === "compacted") return true;
+  if (topType === "turn_context" || topType === "session_meta") return false;
+
+  const afterType = typeEnd + 1;
+  if (afterType + CODEX_PAYLOAD_TYPE_SEP.length >= limit) return undefined;
+  for (let i = 0; i < CODEX_PAYLOAD_TYPE_SEP.length; i++) {
+    if (buf[afterType + i] !== CODEX_PAYLOAD_TYPE_SEP[i]) return undefined;
+  }
+  const ptStart = afterType + CODEX_PAYLOAD_TYPE_SEP.length;
+  const ptEnd = buf.indexOf(0x22, ptStart);
+  if (ptEnd === -1 || ptEnd >= limit) return undefined;
+  const payloadType = buf.toString("ascii", ptStart, ptEnd);
+  if (payloadType === "function_call_output" || payloadType === "reasoning") {
+    return false;
+  }
+  if (
+    topType === "event_msg" &&
+    payloadType !== "message" &&
+    payloadType !== "agent_message" &&
+    payloadType !== "function_call"
+  ) {
+    return false;
+  }
+  return undefined;
+}
+
+function isMaybeCodexLine(
+  lineBuf: Uint8Array,
+  includeEvents: boolean,
+): boolean {
+  const buf = Buffer.isBuffer(lineBuf)
+    ? lineBuf
+    : Buffer.from(lineBuf.buffer, lineBuf.byteOffset, lineBuf.byteLength);
+  if (buf.indexOf(BACKSLASH_U) !== -1) return true;
+  const headerVerdict = codexHeaderDecision(buf);
+  if (headerVerdict !== undefined) return headerVerdict;
+  return (
+    buf.indexOf(COMPACTED_BYTES) !== -1 ||
+    buf.indexOf(MESSAGE_BYTES) !== -1 ||
+    buf.indexOf(AGENT_MESSAGE_BYTES) !== -1 ||
+    (includeEvents &&
+      buf.indexOf(FUNCTION_CALL_BYTES) !== -1 &&
+      buf.indexOf(TASK_PY_BYTES) !== -1)
+  );
+}
+
+const codexDialogueLinePredicate = (lineBuf: Uint8Array): boolean =>
+  isMaybeCodexLine(lineBuf, false);
+const codexEventsLinePredicate = (lineBuf: Uint8Array): boolean =>
+  isMaybeCodexLine(lineBuf, true);
+
 export function codexExtractDialogue(
   s: MemSessionInfo,
   warnings?: MemWarning[],
 ): DialogueTurn[] {
-  return collectCodexTurnsAndEvents(s, warnings).turns;
+  return collectCodexTurnsAndEvents(s, warnings, false).turns;
 }
 
 export function codexSearch(s: MemSessionInfo, kw: string): SearchHit {
@@ -348,6 +425,7 @@ export function codexSearch(s: MemSessionInfo, kw: string): SearchHit {
 export function collectCodexTurnsAndEvents(
   s: MemSessionInfo,
   warnings?: MemWarning[],
+  includeEvents = true,
 ): {
   turns: DialogueTurn[];
   events: TaskPyEvent[];
@@ -356,72 +434,78 @@ export function collectCodexTurnsAndEvents(
   const events: TaskPyEvent[] = [];
   let encryptedInterAgent = 0;
 
-  readJsonl<CodexEvent>(s.filePath, (obj) => {
-    if (obj.type === "compacted") {
-      const rh = obj.payload?.replacement_history;
-      const recovered = Array.isArray(rh) ? pool.absorbRetainedHistory(rh) : [];
-      if (recovered.length > 0) {
-        for (const ev of events) ev.turnIndex += recovered.length;
-        if (!recovered.some((t) => t.role === "assistant")) {
-          pushWarningOnce(
-            warnings,
-            WARN_COMPACTION_LOSSY,
-            `session ${s.id}: recovered ${recovered.length} pre-compaction turn(s) from Codex's retained history, but it retains user messages only — assistant replies from before the boundary are not in this file.`,
-          );
+  readJsonlFiltered<CodexEvent>(
+    s.filePath,
+    includeEvents ? codexEventsLinePredicate : codexDialogueLinePredicate,
+    (obj) => {
+      if (obj.type === "compacted") {
+        const rh = obj.payload?.replacement_history;
+        const recovered = Array.isArray(rh)
+          ? pool.absorbRetainedHistory(rh)
+          : [];
+        if (recovered.length > 0) {
+          for (const ev of events) ev.turnIndex += recovered.length;
+          if (!recovered.some((t) => t.role === "assistant")) {
+            pushWarningOnce(
+              warnings,
+              WARN_COMPACTION_LOSSY,
+              `session ${s.id}: recovered ${recovered.length} pre-compaction turn(s) from Codex's retained history, but it retains user messages only — assistant replies from before the boundary are not in this file.`,
+            );
+          }
         }
-      }
-      pool.push(
-        compactionBoundaryTurn(
-          recovered.length > 0
-            ? `context compacted here; ${recovered.length} earlier turn(s) recovered from the platform's retained history`
-            : `context compacted here; the platform's retained history added nothing beyond the turns above`,
-        ),
-      );
-      return;
-    }
-
-    const p = obj.payload;
-    if (!p) return;
-
-    if (p.type === "agent_message" && obj.type === "response_item") {
-      const envelope = parseCodexAgentEnvelope(p.content);
-      if (!envelope) return;
-      if (!envelope.body) {
-        if (envelope.encrypted) encryptedInterAgent++;
+        pool.push(
+          compactionBoundaryTurn(
+            recovered.length > 0
+              ? `context compacted here; ${recovered.length} earlier turn(s) recovered from the platform's retained history`
+              : `context compacted here; the platform's retained history added nothing beyond the turns above`,
+          ),
+        );
         return;
       }
-      const cleaned = stripInjectionTags(envelope.body);
-      if (!cleaned) return;
-      pool.push({ role: agentEnvelopeRole(envelope.kind), text: cleaned });
-      return;
-    }
 
-    if (p.type === "function_call") {
-      const fnName = p.name;
-      if (fnName !== "exec_command" && fnName !== "shell") return;
-      const cmd = commandFromCodexArguments(p.arguments);
-      if (!cmd) return;
-      const parsedAll = parseTaskPyCommandsAll(cmd);
-      for (const parsed of parsedAll) {
-        const ev: TaskPyEvent = {
-          action: parsed.action,
-          timestamp: obj.timestamp ?? "",
-          turnIndex: pool.length,
-          ...(parsed.action === "create"
-            ? { slug: parsed.slug }
-            : { taskDir: parsed.taskDir }),
-        };
-        events.push(ev);
+      const p = obj.payload;
+      if (!p) return;
+
+      if (p.type === "agent_message" && obj.type === "response_item") {
+        const envelope = parseCodexAgentEnvelope(p.content);
+        if (!envelope) return;
+        if (!envelope.body) {
+          if (envelope.encrypted) encryptedInterAgent++;
+          return;
+        }
+        const cleaned = stripInjectionTags(envelope.body);
+        if (!cleaned) return;
+        pool.push({ role: agentEnvelopeRole(envelope.kind), text: cleaned });
+        return;
       }
-      return;
-    }
 
-    if (p.type !== "message") return;
-    const role = parseDialogueRole(p.role);
-    if (!role) return;
-    const turn = buildTurnFromMessage(role, p.content);
-    if (turn) pool.push(turn);
-  });
+      if (includeEvents && p.type === "function_call") {
+        const fnName = p.name;
+        if (fnName !== "exec_command" && fnName !== "shell") return;
+        const cmd = commandFromCodexArguments(p.arguments);
+        if (!cmd) return;
+        const parsedAll = parseTaskPyCommandsAll(cmd);
+        for (const parsed of parsedAll) {
+          const ev: TaskPyEvent = {
+            action: parsed.action,
+            timestamp: obj.timestamp ?? "",
+            turnIndex: pool.length,
+            ...(parsed.action === "create"
+              ? { slug: parsed.slug }
+              : { taskDir: parsed.taskDir }),
+          };
+          events.push(ev);
+        }
+        return;
+      }
+
+      if (p.type !== "message") return;
+      const role = parseDialogueRole(p.role);
+      if (!role) return;
+      const turn = buildTurnFromMessage(role, p.content);
+      if (turn) pool.push(turn);
+    },
+  );
 
   if (encryptedInterAgent > 0) {
     pushWarningOnce(
