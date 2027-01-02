@@ -429,6 +429,74 @@ const PARITY_MATRIX: ParityCase[] = [
     expectedWarningCodes: [],
     expectedCapabilities: DEFAULT_CAPS,
   },
+  {
+    name: "w02-missing-boundary-with-body-steps-inside-phase-index",
+    content: [
+      "---",
+      "subagents: false",
+      "---",
+      "## Phase Index",
+      "### Phase 1: Plan",
+      "- 1.0 Create",
+      "[workflow-state:no_task]",
+      "Ask consent.",
+      "[/workflow-state:no_task]",
+      "[workflow-state:task_error]",
+      "Repair task.json.",
+      "[/workflow-state:task_error]",
+      "[workflow-state:planning]",
+      "Write prd.md.",
+      "[/workflow-state:planning]",
+      "[workflow-state:in_progress]",
+      "Implement.",
+      "[/workflow-state:in_progress]",
+      "[trellis-continuation]",
+      "Resume.",
+      "[/trellis-continuation]",
+      "#### 1.0 Create",
+      "Run create.",
+      "#### 1.0 Create duplicate",
+      "Duplicate body.",
+    ].join("\n"),
+    expectedOk: false,
+    expectedErrorCodes: ["W02", "W05"],
+    expectedWarningCodes: [],
+    expectedCapabilities: {
+      require_context_manifests: true,
+      require_branch_on_archive: true,
+      subagents: false,
+    },
+  },
+  {
+    name: "fenced-markers-and-headings-ignored-in-single-pass",
+    content: buildStandardWorkflow({
+      step10Body: [
+        "Run task.py create.",
+        "```markdown",
+        "## Fake Heading",
+        "[workflow-state:fake]",
+        "[trellis-continuation]",
+        "#### 9.9 Fake Step",
+        "[Claude Code]",
+        "```",
+      ].join("\n"),
+    }),
+    installedPlatforms: ["claude", "cursor"],
+    expectedOk: true,
+    expectedErrorCodes: [],
+    expectedWarningCodes: [],
+    expectedCapabilities: DEFAULT_CAPS,
+  },
+  {
+    name: "w04-empty-first-block-plus-duplicate-continuation",
+    content: buildStandardWorkflow({ continuationBody: "   " }).concat(
+      "\n[trellis-continuation]\nSecond block.\n[/trellis-continuation]\n",
+    ),
+    expectedOk: false,
+    expectedErrorCodes: ["W04"],
+    expectedWarningCodes: [],
+    expectedCapabilities: DEFAULT_CAPS,
+  },
 ];
 
 function runPythonBatch(
@@ -484,7 +552,7 @@ print(json.dumps({"cases": out_cases, "platforms": out_platforms}))
 }
 
 describe("workflow validator cross-runtime contract parity (TS <-> Python)", () => {
-  it("matches 100% across the entire 22-case contract matrix and platform detection", () => {
+  it("matches 100% across the entire 25-case contract matrix and platform detection", () => {
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "trellis-parity-"));
     const platformDirs: Record<string, string> = {};
 

@@ -53,7 +53,7 @@ from .workflow_syntax import (
     WORKFLOW_ID_RE,
     FenceState,
     WorkflowCapabilities,
-    mask_html_comments,
+    _parse_bool_scalar,
     normalize_platform_name,
     parse_platform_marker,
     parse_workflow_capabilities,
@@ -223,15 +223,157 @@ def _strip_trailing_dividers(lines: list[str]) -> list[str]:
     return out
 
 
-def _step_has_platform_markers(step_lines: list[str]) -> bool:
-    """Return True iff ``step_lines`` contains a platform marker outside code fences."""
-    fence = FenceState()
-    for line in step_lines:
-        if update_fence_state(line, fence) or fence.in_fence:
+def _parse_capabilities_from_lines(fm_lines: list[str]) -> WorkflowCapabilities:
+    """Parse workflow capability flags from pre-split frontmatter lines."""
+    if not fm_lines:
+        return WorkflowCapabilities()
+
+    values: dict[str, bool] = {
+        "require_context_manifests": True,
+        "require_branch_on_archive": True,
+        "subagents": True,
+    }
+    for raw in fm_lines:
+        stripped = raw.strip()
+        if not stripped or stripped[0] == "#" or ":" not in stripped:
             continue
-        if parse_platform_marker(line) is not None:
-            return True
-    return False
+        key_part, val_part = stripped.split(":", 1)
+        key = key_part.strip()
+        if key not in values:
+            continue
+        parsed = _parse_bool_scalar(val_part)
+        if parsed is not None:
+            values[key] = parsed
+
+    return WorkflowCapabilities(
+        require_context_manifests=values["require_context_manifests"],
+        require_branch_on_archive=values["require_branch_on_archive"],
+        subagents=values["subagents"],
+    )
+
+
+def _strip_html_comments_line(
+    raw_line: str,
+    comment_fence: FenceState,
+    in_comment: bool,
+    is_raw_fence_cand: bool,
+) -> tuple[str, bool]:
+    """Mask HTML comments on one line outside code fences; return `(masked_line, in_comment)`."""
+    if not in_comment:
+        if is_raw_fence_cand and update_fence_state(raw_line, comment_fence):
+            return raw_line, False
+        if comment_fence.in_fence:
+            return raw_line, False
+        if "<!--" not in raw_line:
+            return raw_line, False
+
+    out_parts: list[str] = []
+    cursor = 0
+    line_len = len(raw_line)
+    while cursor < line_len:
+        if in_comment:
+            end_idx = raw_line.find("-->", cursor)
+            if end_idx == -1:
+                cursor = line_len
+            else:
+                in_comment = False
+                cursor = end_idx + 3
+        else:
+            start_idx = raw_line.find("<!--", cursor)
+            if start_idx == -1:
+                out_parts.append(raw_line[cursor:])
+                cursor = line_len
+            else:
+                out_parts.append(raw_line[cursor:start_idx])
+                in_comment = True
+                cursor = start_idx + 4
+    return "".join(out_parts), in_comment
+
+
+def _scan_body_steps_range(
+    lines: list[str],
+    start_idx: int,
+    line_no_fn: Any,
+    errors_out: list[dict[str, Any]],
+) -> dict[str, tuple[int, list[str], bool]]:
+    """Fallback body-step scanner used only when Phase Index lacks a closing `## ` heading."""
+    body_steps: dict[str, tuple[int, list[str], bool]] = {}
+    body_fence = FenceState()
+    active_step_id: str | None = None
+    active_step_line = 0
+    active_step_lines: list[str] = []
+    active_has_markers = False
+
+    def _finalize() -> None:
+        nonlocal active_step_id, active_step_line, active_step_lines, active_has_markers
+        if active_step_id is None:
+            return
+        trimmed = _strip_trailing_dividers(active_step_lines)
+        if not "\n".join(trimmed).strip():
+            errors_out.append(
+                _make_issue(
+                    "W05",
+                    "error",
+                    f"Step '#### {active_step_id}' has an empty body.",
+                    line=active_step_line,
+                )
+            )
+        body_steps[active_step_id] = (active_step_line, trimmed, active_has_markers)
+        active_step_id = None
+        active_step_line = 0
+        active_step_lines = []
+        active_has_markers = False
+
+    for idx in range(start_idx, len(lines)):
+        line = lines[idx]
+        is_fence_cand = line.lstrip()[:1] in ("`", "~")
+        if (is_fence_cand and update_fence_state(line, body_fence)) or body_fence.in_fence:
+            if active_step_id is not None:
+                active_step_lines.append(line)
+            continue
+        if line.startswith("## ") or line.startswith("### "):
+            _finalize()
+            continue
+        if line.startswith("#### "):
+            _finalize()
+            heading_m = _BODY_STEP_HEADING_RE.match(line)
+            if heading_m:
+                step_id = heading_m.group(1)
+                if step_id in body_steps:
+                    errors_out.append(
+                        _make_issue(
+                            "W05",
+                            "error",
+                            f"Duplicate step heading '#### {step_id}'.",
+                            line=line_no_fn(idx),
+                        )
+                    )
+                else:
+                    active_step_id = step_id
+                    active_step_line = line_no_fn(idx)
+                    active_step_lines = []
+                    active_has_markers = False
+            elif _BAD_STEP_HEADING_RE.match(line):
+                errors_out.append(
+                    _make_issue(
+                        "W05",
+                        "error",
+                        f"Invalid step heading '{line.strip()}'; expected '#### X.Y' or '#### X.Ya'.",
+                        line=line_no_fn(idx),
+                    )
+                )
+            continue
+        if active_step_id is not None:
+            active_step_lines.append(line)
+            if (
+                not active_has_markers
+                and line.startswith("[")
+                and parse_platform_marker(line) is not None
+            ):
+                active_has_markers = True
+
+    _finalize()
+    return body_steps
 
 
 def check_workflow_content(
@@ -245,8 +387,8 @@ def check_workflow_content(
     errors: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
 
-    capabilities = parse_workflow_capabilities(content)
-    _, stripped_body, line_offset = split_frontmatter(content)
+    fm_lines, stripped_body, line_offset = split_frontmatter(content)
+    capabilities = _parse_capabilities_from_lines(fm_lines)
     label = filename or f"{DIR_WORKFLOW}/workflow.md"
 
     def line_no(idx: int) -> int:
@@ -268,26 +410,392 @@ def check_workflow_content(
                     )
                 )
 
-    # Mask whole-line, inline, and multi-line HTML comments outside code fences.
-    lines = mask_html_comments(stripped_body.splitlines())
+    raw_lines = stripped_body.splitlines()
 
-    # ------------------------------------------------------------------
-    # W02: `## Phase Index` + subsequent `^## ` boundary heading
-    # ------------------------------------------------------------------
+    # Single-pass state across HTML comment masking + W02, W03, W04, W05, W06, W08.
+    comment_fence = FenceState()
+    in_comment = False
+
+    w02_fence = FenceState()
+    phase_index_state = 0  # 0=before, 1=inside Phase Index, 2=after closing `## `
     phase_index_start: int | None = None
     phase_index_end: int | None = None
-    fence = FenceState()
-    for idx, line in enumerate(lines):
-        if update_fence_state(line, fence) or fence.in_fence:
-            continue
-        stripped = line.strip()
-        if phase_index_start is None:
-            if stripped == _PHASE_INDEX_HEADING:
-                phase_index_start = idx
-        elif _H2_HEADING_RE.match(stripped):
-            phase_index_end = idx
-            break
 
+    state_fence = FenceState()
+    found_states: dict[str, tuple[str, int]] = {}
+    open_state: tuple[str, int] | None = None
+    state_buf: list[str] = []
+    w03_errors: list[dict[str, Any]] = []
+
+    cont_fence = FenceState()
+    cont_in_block = False
+    cont_blocks_count = 0
+    cont_has_content = False
+    cont_first_block_empty = False
+    cont_first_error: str | None = None
+
+    pi_fence = FenceState()
+    pi_in_state_block = False
+    pi_in_cont_block = False
+    pi_in_phase_subsection = False
+    declared_steps: dict[str, int] = {}
+    w05_pi_errors: list[dict[str, Any]] = []
+    saw_h4_in_phase_index = False
+
+    body_fence = FenceState()
+    body_steps: dict[str, tuple[int, list[str], bool]] = {}
+    active_step_id: str | None = None
+    active_step_line = 0
+    active_step_lines: list[str] = []
+    active_has_markers = False
+    w05_body_errors: list[dict[str, Any]] = []
+
+    w06_fence = FenceState()
+    open_marker: tuple[list[str], frozenset[str], int] | None = None
+    has_marker_balance_error = False
+    w06_errors: list[dict[str, Any]] = []
+
+    def _finalize_step() -> None:
+        nonlocal active_step_id, active_step_line, active_step_lines, active_has_markers
+        if active_step_id is None:
+            return
+        trimmed = _strip_trailing_dividers(active_step_lines)
+        if not "\n".join(trimmed).strip():
+            w05_body_errors.append(
+                _make_issue(
+                    "W05",
+                    "error",
+                    f"Step '#### {active_step_id}' has an empty body.",
+                    line=active_step_line,
+                )
+            )
+        body_steps[active_step_id] = (active_step_line, trimmed, active_has_markers)
+        active_step_id = None
+        active_step_line = 0
+        active_step_lines = []
+        active_has_markers = False
+
+    # Keep masked lines only if the broken-W02 fallback needs them.
+    masked_lines: list[str] | None = None
+    # Note: allocating masked_lines only if saw_h4_in_phase_index would miss earlier lines;
+    # store references cheaply (O(1) pointer list, no string copy for clean lines).
+    masked_lines_buf: list[str] = []
+
+    for idx, raw_line in enumerate(raw_lines):
+        raw_lstrip = raw_line.lstrip()
+        raw_first = raw_lstrip[:1]
+        is_raw_fence_cand = raw_first in ("`", "~")
+
+        if in_comment or "<!--" in raw_line or (is_raw_fence_cand or comment_fence.in_fence):
+            line, in_comment = _strip_html_comments_line(
+                raw_line, comment_fence, in_comment, is_raw_fence_cand
+            )
+        else:
+            line = raw_line
+        masked_lines_buf.append(line)
+
+        orig_line = idx + line_offset + 1
+        if line is raw_line:
+            lstrip_line = raw_lstrip
+            first_l = raw_first
+            is_fence_cand = is_raw_fence_cand
+        else:
+            lstrip_line = line.lstrip()
+            first_l = lstrip_line[:1]
+            is_fence_cand = first_l in ("`", "~")
+
+        has_bracket_lead = first_l == "["
+        has_state_kw = has_bracket_lead and ("workflow-state" in line)
+        has_cont_kw = has_bracket_lead and ("trellis-continuation" in line)
+        starts_bracket = line[:1] == "["
+        parsed_marker: tuple[bool, list[str]] | None = None
+        parsed_marker_ready = False
+
+        # --- W02: `## Phase Index` + subsequent `^## ` heading boundary ---
+        entered_phase_index_now = False
+        exited_phase_index_now = False
+        if phase_index_state < 2:
+            w02_toggled = is_fence_cand and update_fence_state(line, w02_fence)
+            if not w02_toggled and not w02_fence.in_fence:
+                if first_l == "#" and lstrip_line.startswith("##"):
+                    stripped = lstrip_line.rstrip()
+                    if phase_index_state == 0:
+                        if stripped == _PHASE_INDEX_HEADING:
+                            phase_index_start = idx
+                            phase_index_state = 1
+                            entered_phase_index_now = True
+                            if active_step_id is not None:
+                                saw_h4_in_phase_index = True
+                    elif _H2_HEADING_RE.match(stripped):
+                        phase_index_end = idx
+                        phase_index_state = 2
+                        exited_phase_index_now = True
+                        # Baseline starts body scan at `phase_index_end`; discard
+                        # any pre-Phase-Index steps gathered before the boundary.
+                        body_steps.clear()
+                        w05_body_errors.clear()
+                        active_step_id = None
+                        active_step_line = 0
+                        active_step_lines = []
+                        active_has_markers = False
+                        body_fence = FenceState()
+
+        # --- W03 & W08: `[workflow-state:<id>]` strict pairing ---
+        if open_state is not None or not (
+            (is_fence_cand and update_fence_state(line, state_fence))
+            or state_fence.in_fence
+        ):
+            if has_state_kw:
+                open_m = _STATE_OPEN_RE.match(line)
+                if open_m:
+                    status_id = open_m.group(1)
+                    if open_state is not None:
+                        w03_errors.append(
+                            _make_issue(
+                                "W03",
+                                "error",
+                                f"Nested [workflow-state:{status_id}] while [workflow-state:{open_state[0]}] "
+                                f"(line {open_state[1]}) is still open.",
+                                line=orig_line,
+                            )
+                        )
+                    else:
+                        open_state = (status_id, orig_line)
+                        state_buf = []
+                else:
+                    close_m = _STATE_CLOSE_RE.match(line)
+                    if close_m:
+                        close_id = close_m.group(1)
+                        if open_state is None:
+                            w03_errors.append(
+                                _make_issue(
+                                    "W03",
+                                    "error",
+                                    f"Unexpected closing [/workflow-state:{close_id}] without a matching opening tag.",
+                                    line=orig_line,
+                                )
+                            )
+                        elif open_state[0] != close_id:
+                            w03_errors.append(
+                                _make_issue(
+                                    "W03",
+                                    "error",
+                                    f"Mismatched closing tag [/workflow-state:{close_id}] for "
+                                    f"[workflow-state:{open_state[0]}] opened at line {open_state[1]}.",
+                                    line=orig_line,
+                                )
+                            )
+                            open_state = None
+                            state_buf = []
+                        else:
+                            body_text = "\n".join(state_buf).strip()
+                            if not body_text:
+                                w03_errors.append(
+                                    _make_issue(
+                                        "W03",
+                                        "error",
+                                        f"Empty [workflow-state:{close_id}] block.",
+                                        line=open_state[1],
+                                    )
+                                )
+                            else:
+                                found_states[close_id] = (body_text, open_state[1])
+                            open_state = None
+                            state_buf = []
+                    elif _STATE_MALFORMED_RE.match(line):
+                        w03_errors.append(
+                            _make_issue(
+                                "W03",
+                                "error",
+                                f"Malformed workflow-state marker '{line.strip()}' "
+                                "(STATUS must match [A-Za-z0-9_-]+).",
+                                line=orig_line,
+                            )
+                        )
+                    elif open_state is not None:
+                        state_buf.append(line)
+            elif open_state is not None:
+                state_buf.append(line)
+
+        # --- W04: `[trellis-continuation]` fail-closed contract ---
+        if cont_first_error is None:
+            if cont_in_block or not (
+                (is_fence_cand and update_fence_state(line, cont_fence))
+                or cont_fence.in_fence
+            ):
+                if has_cont_kw:
+                    if _CONT_OPEN_RE.match(line):
+                        if cont_in_block:
+                            cont_first_error = str(
+                                workflow_phase.ContinuationContractError(
+                                    label, "nested [trellis-continuation] block"
+                                )
+                            )
+                        else:
+                            cont_in_block = True
+                            cont_has_content = False
+                    elif _CONT_CLOSE_RE.match(line):
+                        if not cont_in_block:
+                            cont_first_error = str(
+                                workflow_phase.ContinuationContractError(
+                                    label, "unexpected closing [/trellis-continuation] tag"
+                                )
+                            )
+                        else:
+                            cont_in_block = False
+                            cont_blocks_count += 1
+                            if cont_blocks_count == 1:
+                                cont_first_block_empty = not cont_has_content
+                            cont_has_content = False
+                    elif _CONT_MALFORMED_RE.match(line):
+                        cont_first_error = str(
+                            workflow_phase.ContinuationContractError(
+                                label, "mismatched continuation marker"
+                            )
+                        )
+                    elif cont_in_block and not cont_has_content and lstrip_line:
+                        cont_has_content = True
+                elif cont_in_block and not cont_has_content and lstrip_line:
+                    cont_has_content = True
+
+        # --- W05a: Phase Index `### Phase` list steps ---
+        if phase_index_state == 1 and not entered_phase_index_now:
+            if line.startswith("#### "):
+                saw_h4_in_phase_index = True
+            pi_skip = False
+            if not pi_in_state_block and not pi_in_cont_block:
+                if (is_fence_cand and update_fence_state(line, pi_fence)) or pi_fence.in_fence:
+                    pi_skip = True
+            if not pi_skip:
+                if has_state_kw and _STATE_OPEN_RE.match(line):
+                    pi_in_state_block = True
+                elif has_state_kw and _STATE_CLOSE_RE.match(line):
+                    pi_in_state_block = False
+                elif not pi_in_state_block:
+                    if has_cont_kw and _CONT_OPEN_RE.match(line):
+                        pi_in_cont_block = True
+                    elif has_cont_kw and _CONT_CLOSE_RE.match(line):
+                        pi_in_cont_block = False
+                    elif not pi_in_cont_block:
+                        if first_l == "#":
+                            stripped = lstrip_line.rstrip()
+                            if _PHASE_SUBSECTION_RE.match(stripped):
+                                pi_in_phase_subsection = True
+                            elif stripped.startswith("### "):
+                                pi_in_phase_subsection = False
+                        elif pi_in_phase_subsection and first_l == "-":
+                            bad_bullet = _BAD_STEP_BULLET_RE.match(line)
+                            if bad_bullet:
+                                w05_pi_errors.append(
+                                    _make_issue(
+                                        "W05",
+                                        "error",
+                                        f"Invalid step id '{bad_bullet.group(1)}' in Phase Index; "
+                                        "expected numeric X.Y or single-letter suffix X.Ya.",
+                                        line=orig_line,
+                                    )
+                                )
+                            else:
+                                step_m = _INDEX_STEP_BULLET_RE.match(line)
+                                if step_m:
+                                    step_id = step_m.group(1)
+                                    if step_id not in declared_steps:
+                                        declared_steps[step_id] = orig_line
+
+        # --- W05b: Body `#### X.Y` step sections ---
+        if phase_index_state != 1 and not (exited_phase_index_now and not line.startswith("## ")):
+            if (is_fence_cand and update_fence_state(line, body_fence)) or body_fence.in_fence:
+                if active_step_id is not None:
+                    active_step_lines.append(line)
+            elif line.startswith("## ") or line.startswith("### "):
+                _finalize_step()
+            elif line.startswith("#### "):
+                _finalize_step()
+                heading_m = _BODY_STEP_HEADING_RE.match(line)
+                if heading_m:
+                    step_id = heading_m.group(1)
+                    if step_id in body_steps:
+                        w05_body_errors.append(
+                            _make_issue(
+                                "W05",
+                                "error",
+                                f"Duplicate step heading '#### {step_id}'.",
+                                line=orig_line,
+                            )
+                        )
+                    else:
+                        active_step_id = step_id
+                        active_step_line = orig_line
+                        active_step_lines = []
+                        active_has_markers = False
+                elif _BAD_STEP_HEADING_RE.match(line):
+                    w05_body_errors.append(
+                        _make_issue(
+                            "W05",
+                            "error",
+                            f"Invalid step heading '{line.strip()}'; expected '#### X.Y' or '#### X.Ya'.",
+                            line=orig_line,
+                        )
+                    )
+            elif active_step_id is not None:
+                active_step_lines.append(line)
+                if not active_has_markers and starts_bracket:
+                    if not parsed_marker_ready:
+                        parsed_marker = parse_platform_marker(line)
+                        parsed_marker_ready = True
+                    if parsed_marker is not None:
+                        active_has_markers = True
+
+        # --- W06: Platform marker balance ---
+        if not ((is_fence_cand and update_fence_state(line, w06_fence)) or w06_fence.in_fence):
+            if starts_bracket:
+                if not parsed_marker_ready:
+                    parsed_marker = parse_platform_marker(line)
+                    parsed_marker_ready = True
+                if parsed_marker is not None:
+                    is_closing, names = parsed_marker
+                    norm_names = _normalize_platform_set(names)
+                    if not is_closing:
+                        if open_marker is not None:
+                            w06_errors.append(
+                                _make_issue(
+                                    "W06",
+                                    "error",
+                                    f"Nested platform marker '[{', '.join(names)}]' while "
+                                    f"'[{', '.join(open_marker[0])}]' (line {open_marker[2]}) is still open.",
+                                    line=orig_line,
+                                )
+                            )
+                            has_marker_balance_error = True
+                        else:
+                            open_marker = (names, norm_names, orig_line)
+                    else:
+                        if open_marker is None:
+                            w06_errors.append(
+                                _make_issue(
+                                    "W06",
+                                    "error",
+                                    f"Unexpected closing platform marker '[/{', '.join(names)}]' with no matching opening tag.",
+                                    line=orig_line,
+                                )
+                            )
+                            has_marker_balance_error = True
+                        elif open_marker[1] != norm_names:
+                            w06_errors.append(
+                                _make_issue(
+                                    "W06",
+                                    "error",
+                                    f"Mismatched platform closing marker '[/{', '.join(names)}]' for "
+                                    f"'[{', '.join(open_marker[0])}]' opened at line {open_marker[2]}.",
+                                    line=orig_line,
+                                )
+                            )
+                            has_marker_balance_error = True
+                            open_marker = None
+                        else:
+                            open_marker = None
+
+    # Finalize W02
     if phase_index_start is None:
         errors.append(
             _make_issue(
@@ -306,95 +814,8 @@ def check_workflow_content(
             )
         )
 
-    # ------------------------------------------------------------------
-    # W03 & W08: `[workflow-state:<id>]` strict pairing, required set, budget
-    # ------------------------------------------------------------------
-    found_states: dict[str, tuple[str, int]] = {}
-    open_state: tuple[str, int] | None = None
-    state_buf: list[str] = []
-    state_fence = FenceState()
-
-    for idx, line in enumerate(lines):
-        orig_line = line_no(idx)
-        if open_state is None and (
-            update_fence_state(line, state_fence) or state_fence.in_fence
-        ):
-            continue
-
-        open_m = _STATE_OPEN_RE.match(line)
-        if open_m:
-            status_id = open_m.group(1)
-            if open_state is not None:
-                errors.append(
-                    _make_issue(
-                        "W03",
-                        "error",
-                        f"Nested [workflow-state:{status_id}] while [workflow-state:{open_state[0]}] "
-                        f"(line {open_state[1]}) is still open.",
-                        line=orig_line,
-                    )
-                )
-            else:
-                open_state = (status_id, orig_line)
-                state_buf = []
-            continue
-
-        close_m = _STATE_CLOSE_RE.match(line)
-        if close_m:
-            close_id = close_m.group(1)
-            if open_state is None:
-                errors.append(
-                    _make_issue(
-                        "W03",
-                        "error",
-                        f"Unexpected closing [/workflow-state:{close_id}] without a matching opening tag.",
-                        line=orig_line,
-                    )
-                )
-            elif open_state[0] != close_id:
-                errors.append(
-                    _make_issue(
-                        "W03",
-                        "error",
-                        f"Mismatched closing tag [/workflow-state:{close_id}] for "
-                        f"[workflow-state:{open_state[0]}] opened at line {open_state[1]}.",
-                        line=orig_line,
-                    )
-                )
-                open_state = None
-                state_buf = []
-            else:
-                body_text = "\n".join(state_buf).strip()
-                if not body_text:
-                    errors.append(
-                        _make_issue(
-                            "W03",
-                            "error",
-                            f"Empty [workflow-state:{close_id}] block.",
-                            line=open_state[1],
-                        )
-                    )
-                else:
-                    found_states[close_id] = (body_text, open_state[1])
-                open_state = None
-                state_buf = []
-            continue
-
-        if _STATE_MALFORMED_RE.match(line):
-            errors.append(
-                _make_issue(
-                    "W03",
-                    "error",
-                    f"Malformed workflow-state marker '{line.strip()}' "
-                    "(STATUS must match [A-Za-z0-9_-]+).",
-                    line=orig_line,
-                )
-            )
-            continue
-
-        if open_state is not None:
-            state_buf.append(line)
-
+    # Finalize W03 & W08
+    errors.extend(w03_errors)
     if open_state is not None:
         errors.append(
             _make_issue(
@@ -419,7 +840,6 @@ def check_workflow_content(
                 )
             )
 
-    # W08: Breadcrumb character budget
     for status_id, (body_text, start_line) in found_states.items():
         char_len = len(body_text)
         if char_len > STATE_ERROR_CHARS:
@@ -443,147 +863,45 @@ def check_workflow_content(
                 )
             )
 
-    # ------------------------------------------------------------------
-    # W04: `[trellis-continuation]` fail-closed contract
-    # ------------------------------------------------------------------
-    try:
-        workflow_phase.extract_continuation("\n".join(lines), workflow_label=label)
-    except workflow_phase.ContinuationContractError as exc:
-        errors.append(_make_issue("W04", "error", str(exc)))
-
-    # ------------------------------------------------------------------
-    # W05: Bidirectional step reachability (Phase Index `### Phase` <-> `#### X.Y`)
-    # ------------------------------------------------------------------
-    declared_steps: dict[str, int] = {}
-    if phase_index_start is not None:
-        scan_end = phase_index_end if phase_index_end is not None else len(lines)
-        pi_fence = FenceState()
-        in_state_block = False
-        in_cont_block = False
-        in_phase_subsection = False
-        for idx in range(phase_index_start + 1, scan_end):
-            line = lines[idx]
-            if not in_state_block and not in_cont_block:
-                if update_fence_state(line, pi_fence) or pi_fence.in_fence:
-                    continue
-            if _STATE_OPEN_RE.match(line):
-                in_state_block = True
-                continue
-            if _STATE_CLOSE_RE.match(line):
-                in_state_block = False
-                continue
-            if in_state_block:
-                continue
-            if _CONT_OPEN_RE.match(line):
-                in_cont_block = True
-                continue
-            if _CONT_CLOSE_RE.match(line):
-                in_cont_block = False
-                continue
-            if in_cont_block:
-                continue
-
-            stripped = line.strip()
-            if _PHASE_SUBSECTION_RE.match(stripped):
-                in_phase_subsection = True
-                continue
-            if stripped.startswith("### "):
-                in_phase_subsection = False
-                continue
-            if in_phase_subsection:
-                bad_bullet = _BAD_STEP_BULLET_RE.match(line)
-                if bad_bullet:
-                    errors.append(
-                        _make_issue(
-                            "W05",
-                            "error",
-                            f"Invalid step id '{bad_bullet.group(1)}' in Phase Index; "
-                            "expected numeric X.Y or single-letter suffix X.Ya.",
-                            line=line_no(idx),
-                        )
-                    )
-                    continue
-                step_m = _INDEX_STEP_BULLET_RE.match(line)
-                if step_m:
-                    step_id = step_m.group(1)
-                    if step_id not in declared_steps:
-                        declared_steps[step_id] = line_no(idx)
-
-    # Collect body `#### X.Y` step headings
-    body_steps: dict[str, tuple[int, list[str], bool]] = {}
-    body_scan_start = phase_index_end if phase_index_end is not None else 0
-    body_fence = FenceState()
-    active_step_id: str | None = None
-    active_step_line = 0
-    active_step_lines: list[str] = []
-
-    def _finalize_step() -> None:
-        nonlocal active_step_id, active_step_line, active_step_lines
-        if active_step_id is None:
-            return
-        trimmed = _strip_trailing_dividers(active_step_lines)
-        if not "\n".join(trimmed).strip():
-            errors.append(
-                _make_issue(
-                    "W05",
-                    "error",
-                    f"Step '#### {active_step_id}' has an empty body.",
-                    line=active_step_line,
+    # Finalize W04
+    if cont_first_error is None:
+        if cont_in_block:
+            cont_first_error = str(
+                workflow_phase.ContinuationContractError(
+                    label, "unclosed [trellis-continuation] block"
                 )
             )
-        body_steps[active_step_id] = (
-            active_step_line,
-            trimmed,
-            _step_has_platform_markers(trimmed),
-        )
-        active_step_id = None
-        active_step_line = 0
-        active_step_lines = []
-
-    for idx in range(body_scan_start, len(lines)):
-        line = lines[idx]
-        if update_fence_state(line, body_fence) or body_fence.in_fence:
-            if active_step_id is not None:
-                active_step_lines.append(line)
-            continue
-
-        if line.startswith("## ") or line.startswith("### "):
-            _finalize_step()
-            continue
-
-        if line.startswith("#### "):
-            _finalize_step()
-            heading_m = _BODY_STEP_HEADING_RE.match(line)
-            if heading_m:
-                step_id = heading_m.group(1)
-                if step_id in body_steps:
-                    errors.append(
-                        _make_issue(
-                            "W05",
-                            "error",
-                            f"Duplicate step heading '#### {step_id}'.",
-                            line=line_no(idx),
-                        )
-                    )
-                else:
-                    active_step_id = step_id
-                    active_step_line = line_no(idx)
-                    active_step_lines = []
-            elif _BAD_STEP_HEADING_RE.match(line):
-                errors.append(
-                    _make_issue(
-                        "W05",
-                        "error",
-                        f"Invalid step heading '{line.strip()}'; expected '#### X.Y' or '#### X.Ya'.",
-                        line=line_no(idx),
-                    )
+        elif cont_blocks_count == 0:
+            cont_first_error = str(
+                workflow_phase.ContinuationContractError(
+                    label, "missing [trellis-continuation] block"
                 )
-            continue
+            )
+        elif cont_blocks_count > 1:
+            cont_first_error = str(
+                workflow_phase.ContinuationContractError(
+                    label, "duplicate [trellis-continuation] blocks"
+                )
+            )
+        elif cont_first_block_empty:
+            cont_first_error = str(
+                workflow_phase.ContinuationContractError(
+                    label, "empty [trellis-continuation] block"
+                )
+            )
+    if cont_first_error is not None:
+        errors.append(_make_issue("W04", "error", cont_first_error))
 
-        if active_step_id is not None:
-            active_step_lines.append(line)
+    # Finalize W05
+    if phase_index_start is not None and phase_index_end is None and saw_h4_in_phase_index:
+        masked_lines = masked_lines_buf
+        w05_body_errors = []
+        body_steps = _scan_body_steps_range(masked_lines, 0, line_no, w05_body_errors)
+    else:
+        _finalize_step()
 
-    _finalize_step()
+    errors.extend(w05_pi_errors)
+    errors.extend(w05_body_errors)
 
     if not declared_steps and not body_steps:
         errors.append(
@@ -616,62 +934,8 @@ def check_workflow_content(
                     )
                 )
 
-    # ------------------------------------------------------------------
-    # W06: Platform marker balance + installed-platform matrix filtering
-    # ------------------------------------------------------------------
-    w06_fence = FenceState()
-    open_marker: tuple[list[str], frozenset[str], int] | None = None
-    has_marker_balance_error = False
-
-    for idx, line in enumerate(lines):
-        if update_fence_state(line, w06_fence) or w06_fence.in_fence:
-            continue
-        parsed = parse_platform_marker(line)
-        if parsed is None:
-            continue
-        is_closing, names = parsed
-        orig_line = line_no(idx)
-        norm_names = _normalize_platform_set(names)
-        if not is_closing:
-            if open_marker is not None:
-                errors.append(
-                    _make_issue(
-                        "W06",
-                        "error",
-                        f"Nested platform marker '[{', '.join(names)}]' while "
-                        f"'[{', '.join(open_marker[0])}]' (line {open_marker[2]}) is still open.",
-                        line=orig_line,
-                    )
-                )
-                has_marker_balance_error = True
-            else:
-                open_marker = (names, norm_names, orig_line)
-        else:
-            if open_marker is None:
-                errors.append(
-                    _make_issue(
-                        "W06",
-                        "error",
-                        f"Unexpected closing platform marker '[/{', '.join(names)}]' with no matching opening tag.",
-                        line=orig_line,
-                    )
-                )
-                has_marker_balance_error = True
-            elif open_marker[1] != norm_names:
-                errors.append(
-                    _make_issue(
-                        "W06",
-                        "error",
-                        f"Mismatched platform closing marker '[/{', '.join(names)}]' for "
-                        f"'[{', '.join(open_marker[0])}]' opened at line {open_marker[2]}.",
-                        line=orig_line,
-                    )
-                )
-                has_marker_balance_error = True
-                open_marker = None
-            else:
-                open_marker = None
-
+    # Finalize W06
+    errors.extend(w06_errors)
     if open_marker is not None:
         errors.append(
             _make_issue(
@@ -683,8 +947,6 @@ def check_workflow_content(
         )
         has_marker_balance_error = True
 
-    # Installed platform matrix check when subagents capability is enabled
-    # and no platform marker balance errors exist.
     if capabilities.subagents and not has_marker_balance_error:
         platforms_to_check = (
             list(installed_platforms)
@@ -692,7 +954,10 @@ def check_workflow_content(
             else (detect_installed_platforms(repo_root) if repo_root is not None else [])
         )
         if platforms_to_check:
-            config = read_trellis_config(repo_root) if repo_root is not None else {}
+            needs_config = repo_root is not None and any(
+                p.strip().lower() == "codex" for p in platforms_to_check
+            )
+            config = read_trellis_config(repo_root) if (needs_config and repo_root is not None) else {}
             for step_id, (body_line, step_lines, has_platform_block) in body_steps.items():
                 if not has_platform_block:
                     continue
