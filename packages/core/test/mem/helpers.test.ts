@@ -6,16 +6,100 @@
  * into `@mindfoldhq/trellis-core/mem`.
  */
 
-import { describe, it, expect } from "vitest";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+
+import fc from "fast-check";
+import { afterEach, describe, it, expect } from "vitest";
 
 import { isBootstrapTurn, stripInjectionTags } from "../../src/mem/dialogue.js";
 import { inRange, inRangeOverlap, sameProject } from "../../src/mem/filter.js";
+import {
+  fileMayContainAllTokens,
+  readJsonl,
+  readJsonlFiltered,
+  readJsonlTail,
+} from "../../src/mem/internal/jsonl.js";
 import {
   chunkAround,
   relevanceScore,
   searchInDialogue,
 } from "../../src/mem/search.js";
 import type { MemFilter } from "../../src/mem/types.js";
+
+const FC_SEED = Number(process.env.FC_SEED ?? 20261231);
+
+const LEGACY_INJECTION_TAGS: readonly string[] = [
+  "system-reminder",
+  "task-status",
+  "ready",
+  "current-state",
+  "workflow",
+  "workflow-state",
+  "guidelines",
+  "instructions",
+  "command-name",
+  "command-message",
+  "command-args",
+  "local-command-stdout",
+  "local-command-stderr",
+  "permissions instructions",
+  "collaboration_mode",
+  "environment_context",
+  "auto_compact_summary",
+  "user_instructions",
+];
+
+function legacyStripInjectionTags(text: string): string {
+  let out = text;
+  for (const tag of LEGACY_INJECTION_TAGS) {
+    const escaped = tag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    out = out.replace(
+      new RegExp(`<${escaped}[^>]*>[\\s\\S]*?</${escaped}>`, "gi"),
+      "",
+    );
+  }
+  out = out.replace(
+    /^# AGENTS\.md instructions for[\s\S]*?(?=\n\n[A-Z一-龥]|$)/m,
+    "",
+  );
+  return out.replace(/\n{3,}/g, "\n\n").trim();
+}
+
+const tempDirs: string[] = [];
+
+function makeTempDir(): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "trellis-mem-jsonl-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function writeTempFile(name: string, content: string | Buffer): string {
+  const filePath = path.join(makeTempDir(), name);
+  fs.writeFileSync(filePath, content);
+  return filePath;
+}
+
+function unicodeEscapeAllOrSome(input: string, mask: boolean[]): string {
+  let out = "";
+  for (let i = 0; i < input.length; i++) {
+    const code = input.charCodeAt(i);
+    if (mask[i % mask.length] && code < 0x80) {
+      out += `\\u${code.toString(16).padStart(4, "0")}`;
+    } else {
+      out += input[i];
+    }
+  }
+  return out;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 // =============================================================================
 // relevanceScore
@@ -352,5 +436,483 @@ describe("searchInDialogue", () => {
     }));
     const r = searchInDialogue(turns, "FOO", 3);
     expect(r.excerpts.length).toBeLessThanOrEqual(3);
+  });
+});
+
+// =============================================================================
+// stripInjectionTags differential parity (unit + fast-check)
+// =============================================================================
+
+describe("stripInjectionTags differential parity", () => {
+  it("matches legacy output byte-for-byte on adversarial nesting, overlap, stitching, and terminators", () => {
+    const cases = [
+      "",
+      "   \n\n\n  ",
+      "Use Array<string> and Map<number, boolean> in docs",
+      "<div>ordinary html</div>",
+      "<task-status><system-reminder>A</task-status>B</system-reminder>",
+      '<task-status x="<ready>">a</ready>b</task-status>',
+      "<task-status x='<ready>z</task-status>'>y</ready>",
+      "<workflow-state>hi</workflow-state>",
+      "<workflow-state>hi</workflow></workflow-state>",
+      "<system-reminder>a</sys<ready>x</ready>tem-reminder>",
+      "# AGENTS.<ready>x</ready>md instructions for /repo\nkeep line\n\nNext",
+      "# AGENTS.md instructions for /repo\r\nWindows line\r\n\r\nNext",
+      "# AGENTS.md instructions for /repo\u2028After sep\n\n中文段落",
+      "<permissions instructions>codex rule</permissions instructions>ok",
+      "<system-reminder>one<system-reminder>two</system-reminder>three",
+      "a < b <system-reminder>secret</system-reminder> c > d",
+      "<ready>unclosed",
+      "pre\n# AGENTS.md instructions for /a\nbody\n\n\n\n中文",
+      "<task-status>a<ready attr='</task-status>'>b</ready>c</task-status>",
+      "<task-status>a<ready attr='</task-status>'>b</ready>",
+    ];
+    for (const input of cases) {
+      expect(stripInjectionTags(input)).toBe(legacyStripInjectionTags(input));
+    }
+  });
+
+  it("matches legacy output across 500 fast-check adversarial tag strings", () => {
+    const atom = fc.oneof(
+      fc.constantFrom(
+        ...LEGACY_INJECTION_TAGS.flatMap((t) => [
+          `<${t}>`,
+          `<${t.toUpperCase()} attr="v">`,
+          `</${t}>`,
+          `</${t.toUpperCase()}>`,
+        ]),
+      ),
+      fc.constantFrom(
+        "<",
+        ">",
+        "</",
+        "<div>",
+        "</div>",
+        "# AGENTS.md instructions for /repo",
+        "# AGENTS.",
+        "md instructions for /r",
+        "\n",
+        "\n\n",
+        "\n\n\n",
+        "\r\n",
+        "\u2028",
+        "中文",
+        "plain ",
+        "x='",
+        "'",
+      ),
+      fc.string({ maxLength: 12 }),
+    );
+    fc.assert(
+      fc.property(fc.array(atom, { maxLength: 24 }), (parts) => {
+        const input = parts.join("");
+        expect(stripInjectionTags(input)).toBe(legacyStripInjectionTags(input));
+      }),
+      { seed: FC_SEED, numRuns: 500 },
+    );
+  });
+});
+
+// =============================================================================
+// readJsonlTail
+// =============================================================================
+
+describe("readJsonlTail", () => {
+  it("returns cleanly for missing, empty, or non-positive maxScanBytes files", () => {
+    const seen: unknown[] = [];
+    readJsonlTail(path.join(makeTempDir(), "missing.jsonl"), (o) => {
+      seen.push(o);
+    });
+    const empty = writeTempFile("empty.jsonl", "");
+    readJsonlTail(empty, (o) => {
+      seen.push(o);
+    });
+    const nonEmpty = writeTempFile("one.jsonl", '{"a":1}\n');
+    readJsonlTail(
+      nonEmpty,
+      (o) => {
+        seen.push(o);
+      },
+      0,
+    );
+    expect(seen).toEqual([]);
+  });
+
+  it("reads lines in reverse order, skips bad/non-object lines, handles missing trailing newline, and stops on 'stop'", () => {
+    const file = writeTempFile(
+      "tail.jsonl",
+      [
+        '{"i":0}',
+        "not json",
+        "[1,2,3]",
+        "",
+        '{"i":1}',
+        '{"i":2,"bad":',
+        '{"i":3}',
+      ].join("\n"),
+    );
+    const all: { i: number }[] = [];
+    readJsonlTail<{ i: number }>(file, (obj) => {
+      all.push(obj);
+    });
+    expect(all).toEqual([{ i: 3 }, { i: 1 }, { i: 0 }]);
+
+    const stopped: { i: number }[] = [];
+    readJsonlTail<{ i: number }>(file, (obj) => {
+      stopped.push(obj);
+      if (stopped.length === 2) return "stop";
+      return undefined;
+    });
+    expect(stopped).toEqual([{ i: 3 }, { i: 1 }]);
+  });
+
+  it("preserves UTF-8 multibyte lines crossing 64 KB window boundaries and drops partial lines at maxScanBytes floor", () => {
+    const bigHead = JSON.stringify({ id: "head", pad: "x".repeat(70_000) });
+    const crossLine = JSON.stringify({
+      id: "cross",
+      text: "你好世界🚀".repeat(500),
+      pad: "a".repeat(62_000),
+    });
+    const tailLine = JSON.stringify({ id: "tail", emoji: "🎯中文" });
+    const file = writeTempFile(
+      "multi-tail.jsonl",
+      `${bigHead}\n${crossLine}\n${tailLine}\n`,
+    );
+
+    const fullTail: { id: string; text?: string; emoji?: string }[] = [];
+    readJsonlTail<{ id: string; text?: string; emoji?: string }>(
+      file,
+      (obj) => {
+        fullTail.push(obj);
+      },
+      512 * 1024,
+    );
+    expect(fullTail.map((x) => x.id)).toEqual(["tail", "cross", "head"]);
+    expect(fullTail[0]?.emoji).toBe("🎯中文");
+    expect(fullTail[1]?.text).toBe("你好世界🚀".repeat(500));
+
+    // Scan only the tail 10 KB — `crossLine` is truncated mid-line and must be
+    // dropped even if the floor landed on an inner `{`.
+    const nested = `${JSON.stringify({ id: "outer", inner: { fake: 1 }, pad: "z".repeat(15_000) })}\n${tailLine}\n`;
+    const truncatedFile = writeTempFile("trunc-tail.jsonl", nested);
+    const truncSeen: { id?: string }[] = [];
+    readJsonlTail<{ id?: string }>(
+      truncatedFile,
+      (obj) => {
+        truncSeen.push(obj);
+      },
+      1024,
+    );
+    expect(truncSeen).toEqual([{ id: "tail", emoji: "🎯中文" }]);
+  });
+
+  it("handles a single line larger than 64 KB within maxScanBytes", () => {
+    const line = JSON.stringify({ id: "huge", data: "é🚀".repeat(25_000) });
+    const file = writeTempFile("huge-single.jsonl", `${line}\n`);
+    const seen: { id: string; data: string }[] = [];
+    readJsonlTail<{ id: string; data: string }>(
+      file,
+      (obj) => {
+        seen.push(obj);
+      },
+      256 * 1024,
+    );
+    expect(seen).toEqual([{ id: "huge", data: "é🚀".repeat(25_000) }]);
+  });
+
+  it("matches reversed readJsonl across fast-check Unicode JSONL arrays", () => {
+    fc.assert(
+      fc.property(
+        fc.array(
+          fc.record({
+            idx: fc.integer({ min: -1000, max: 1000 }),
+            text: fc.string({ maxLength: 80 }),
+          }),
+          { maxLength: 40 },
+        ),
+        fc.boolean(),
+        (items, trailingNewline) => {
+          const content =
+            items.map((x) => JSON.stringify(x)).join("\n") +
+            (trailingNewline && items.length > 0 ? "\n" : "");
+          const file = writeTempFile("pbt-tail.jsonl", content);
+          const forward: unknown[] = [];
+          readJsonl(file, (o) => {
+            forward.push(o);
+          });
+          const backward: unknown[] = [];
+          readJsonlTail(
+            file,
+            (o) => {
+              backward.push(o);
+            },
+            Math.max(1024, Buffer.byteLength(content, "utf8") + 1),
+          );
+          expect(backward).toEqual([...forward].reverse());
+        },
+      ),
+      { seed: FC_SEED, numRuns: 100 },
+    );
+  });
+});
+
+// =============================================================================
+// readJsonlFiltered
+// =============================================================================
+
+describe("readJsonlFiltered", () => {
+  it("returns cleanly on missing or empty files", () => {
+    const seen: unknown[] = [];
+    readJsonlFiltered(
+      path.join(makeTempDir(), "missing.jsonl"),
+      () => true,
+      (o) => {
+        seen.push(o);
+      },
+    );
+    const empty = writeTempFile("empty-filt.jsonl", "");
+    readJsonlFiltered(
+      empty,
+      () => true,
+      (o) => {
+        seen.push(o);
+      },
+    );
+    expect(seen).toEqual([]);
+  });
+
+  it("invokes predicate only on '{'-prefixed lines and skips JSON.parse when false", () => {
+    const file = writeTempFile(
+      "filtered.jsonl",
+      [
+        "",
+        "preamble",
+        "[1,2]",
+        '{"keep":false,"bad":}',
+        '{"keep":true,"v":1}',
+        '{"keep":false,"v":2}',
+        '{"keep":true,"v":3}',
+      ].join("\n"),
+    );
+    const keepNeedle = Buffer.from('"keep":true');
+    let predicateCalls = 0;
+    const seen: { v: number }[] = [];
+    readJsonlFiltered<{ v: number }>(
+      file,
+      (lineBuf) => {
+        predicateCalls++;
+        expect(lineBuf[0]).toBe(0x7b);
+        return Buffer.from(lineBuf).includes(keepNeedle);
+      },
+      (obj) => {
+        seen.push(obj);
+      },
+    );
+    expect(predicateCalls).toBe(4);
+    expect(seen).toEqual([{ keep: true, v: 1 }, { keep: true, v: 3 }]);
+
+    const stopped: { v: number }[] = [];
+    readJsonlFiltered<{ v: number }>(
+      file,
+      (lineBuf) => Buffer.from(lineBuf).includes(keepNeedle),
+      (obj) => {
+        stopped.push(obj);
+        return "stop";
+      },
+    );
+    expect(stopped).toEqual([{ keep: true, v: 1 }]);
+  });
+
+  it("reassembles multi-byte UTF-8 lines split across the 256 KB read boundary", () => {
+    const CHUNK = 256 * 1024;
+    const emoji = "🚀中文";
+    const prefix = '{"id":1,"pad":"';
+    const prefixBytes = Buffer.byteLength(prefix, "utf8");
+    // Align multi-byte UTF-8 right across byte 262144 (CHUNK).
+    const padLen = CHUNK - prefixBytes - 2;
+    const line1 = `${prefix}${"a".repeat(padLen)}${emoji}","hit":true}`;
+    const line2 = JSON.stringify({ id: 2, text: "x".repeat(300_000), hit: true });
+    const file = writeTempFile("split-utf8.jsonl", `${line1}\n${line2}`);
+
+    const hitNeedle = Buffer.from('"hit":true');
+    const seen: { id: number; pad?: string; text?: string }[] = [];
+    readJsonlFiltered<{ id: number; pad?: string; text?: string }>(
+      file,
+      (lineBuf) => Buffer.from(lineBuf).includes(hitNeedle),
+      (obj) => {
+        seen.push(obj);
+      },
+    );
+    expect(seen).toHaveLength(2);
+    expect(seen[0]?.pad?.endsWith(emoji)).toBe(true);
+    expect(seen[1]?.text?.length).toBe(300_000);
+  });
+
+  it("matches readJsonl + filter across fast-check Unicode JSONL payloads", () => {
+    fc.assert(
+      fc.property(
+        fc.array(
+          fc.record({
+            id: fc.integer({ min: 0, max: 100 }),
+            tag: fc.constantFrom("alpha", "beta", "中文", "emoji🎯"),
+            body: fc.string({ maxLength: 60 }),
+          }),
+          { maxLength: 30 },
+        ),
+        fc.constantFrom("alpha", "beta", "中文"),
+        (items, needle) => {
+          const file = writeTempFile(
+            "pbt-filtered.jsonl",
+            items.map((x) => JSON.stringify(x)).join("\n"),
+          );
+          const needleBuf = Buffer.from(needle, "utf8");
+          const expected: unknown[] = [];
+          readJsonl<{ id: number; tag: string; body: string }>(file, (obj) => {
+            if (Buffer.from(JSON.stringify(obj), "utf8").includes(needleBuf)) {
+              expected.push(obj);
+            }
+          });
+          const actual: unknown[] = [];
+          readJsonlFiltered<{ id: number; tag: string; body: string }>(
+            file,
+            (lineBuf) => Buffer.from(lineBuf).includes(needleBuf),
+            (obj) => {
+              actual.push(obj);
+            },
+          );
+          expect(actual).toEqual(expected);
+        },
+      ),
+      { seed: FC_SEED, numRuns: 100 },
+    );
+  });
+});
+
+// =============================================================================
+// fileMayContainAllTokens
+// =============================================================================
+
+describe("fileMayContainAllTokens", () => {
+  it("handles empty token lists, missing files, and empty files", () => {
+    const missing = path.join(makeTempDir(), "nope.jsonl");
+    expect(fileMayContainAllTokens(missing, [])).toBe(true);
+    expect(fileMayContainAllTokens(missing, ["trellis"])).toBe(false);
+    const empty = writeTempFile("empty-tok.jsonl", "");
+    expect(fileMayContainAllTokens(empty, ["trellis"])).toBe(false);
+  });
+
+  it("matches ASCII case-insensitively and rejects when any token is absent", () => {
+    const file = writeTempFile(
+      "case.jsonl",
+      '{"msg":"Discussing TrElLiS ChAnNeL design"}\n',
+    );
+    expect(fileMayContainAllTokens(file, ["trellis", "channel"])).toBe(true);
+    expect(fileMayContainAllTokens(file, ["trellis", "zebra"])).toBe(false);
+  });
+
+  it("guarantees zero false negatives on JSON escapes, non-ASCII, and Unicode case folding", () => {
+    const escapedFile = writeTempFile(
+      "escaped.jsonl",
+      '{"msg":"\\u0074rellis fo\\u004f \\"quoted\\" a\\\\b line1\\nline2"}\n',
+    );
+    expect(fileMayContainAllTokens(escapedFile, ["trellis"])).toBe(true);
+    expect(fileMayContainAllTokens(escapedFile, ["foo"])).toBe(true);
+    expect(fileMayContainAllTokens(escapedFile, ['"quoted"'])).toBe(true);
+    expect(fileMayContainAllTokens(escapedFile, ["a\\b"])).toBe(true);
+    expect(fileMayContainAllTokens(escapedFile, ["line1\nline2"])).toBe(true);
+    expect(fileMayContainAllTokens(escapedFile, ["a/b"])).toBe(true);
+    expect(fileMayContainAllTokens(escapedFile, ["中文"])).toBe(true);
+
+    // Unrelated \u001b control escape and literal \\u0074 still allow rejecting absent token.
+    const ansiFile = writeTempFile(
+      "ansi.jsonl",
+      '{"msg":"\\u001b[32mok\\\\u0074rellis"}\n',
+    );
+    expect(fileMayContainAllTokens(ansiFile, ["zebra"])).toBe(false);
+
+    // Odd backslash run (\\\u0074) IS an escape for 't'.
+    const oddBsFile = writeTempFile(
+      "odd-bs.jsonl",
+      '{"msg":"\\\\\\u0074rellis"}\n',
+    );
+    expect(fileMayContainAllTokens(oddBsFile, ["trellis"])).toBe(true);
+
+    // Unicode case folding: U+212A (Kelvin) -> 'k', U+0130 (İ) -> 'i\u0307'.
+    const kelvinFile = writeTempFile("kelvin.jsonl", '{"msg":"300\\u212a"}\n');
+    expect(fileMayContainAllTokens(kelvinFile, ["k"])).toBe(true);
+    const kelvinRaw = writeTempFile("kelvin-raw.jsonl", '{"msg":"300\u212a"}\n');
+    expect(fileMayContainAllTokens(kelvinRaw, ["k"])).toBe(true);
+    const dottedI = writeTempFile("dotted-i.jsonl", '{"msg":"ap\u0130"}\n');
+    expect(fileMayContainAllTokens(dottedI, ["api"])).toBe(true);
+  });
+
+  it("handles tokens, \\uXXXX escapes, and raw UTF-8 K split across 256 KB chunk boundaries", () => {
+    const CHUNK = 256 * 1024;
+    const tok = "needle";
+    const splitTokContent = `${"a".repeat(CHUNK - 3)}NeEdLe${"b".repeat(100)}`;
+    expect(
+      fileMayContainAllTokens(writeTempFile("split-tok.jsonl", splitTokContent), [tok]),
+    ).toBe(true);
+
+    // Split "\u0074" as "\u00" | "74" across CHUNK.
+    const splitEscContent = `${"a".repeat(CHUNK - 4)}\\u0074rellis${"b".repeat(100)}`;
+    expect(
+      fileMayContainAllTokens(writeTempFile("split-esc.jsonl", splitEscContent), [
+        "trellis",
+      ]),
+    ).toBe(true);
+
+    // Split raw UTF-8 bytes of U+212A (E2 84 AA) across CHUNK.
+    const buf = Buffer.concat([
+      Buffer.alloc(CHUNK - 1, 0x61),
+      Buffer.from([0xe2, 0x84, 0xaa]),
+      Buffer.alloc(100, 0x62),
+    ]);
+    expect(
+      fileMayContainAllTokens(writeTempFile("split-kelvin.jsonl", buf), ["k"]),
+    ).toBe(true);
+  });
+
+  it("never produces a false negative across 200 fast-check JSON-escaped payloads", () => {
+    fc.assert(
+      fc.property(
+        fc.string({ minLength: 1, maxLength: 16 }),
+        fc.string({ maxLength: 24 }),
+        fc.string({ maxLength: 24 }),
+        fc.array(fc.boolean(), { minLength: 1, maxLength: 8 }),
+        fc.boolean(),
+        (rawToken, before, after, escapeMask, upperCase) => {
+          const placed = upperCase ? rawToken.toUpperCase() : rawToken;
+          const decoded = `${before}${placed}${after}`;
+          const jsonText = JSON.stringify({ msg: decoded });
+          // Replace ASCII chars inside the JSON string value according to escapeMask.
+          const escapedJson = jsonText.replace(
+            /"msg":"(.*)"/,
+            (_m, inner: string) => {
+              let rewritten = "";
+              let i = 0;
+              while (i < inner.length) {
+                if (inner[i] === "\\" && i + 1 < inner.length) {
+                  rewritten += inner.slice(i, i + 2);
+                  i += 2;
+                  continue;
+                }
+                rewritten += unicodeEscapeAllOrSome(inner[i] ?? "", [
+                  escapeMask[i % escapeMask.length] ?? false,
+                ]);
+                i++;
+              }
+              return `"msg":"${rewritten}"`;
+            },
+          );
+          const file = writeTempFile("pbt-tok.jsonl", `${escapedJson}\n`);
+          const tokenLower = rawToken.toLowerCase();
+          if (decoded.toLowerCase().includes(tokenLower)) {
+            expect(fileMayContainAllTokens(file, [tokenLower])).toBe(true);
+          }
+        },
+      ),
+      { seed: FC_SEED, numRuns: 200 },
+    );
   });
 });
