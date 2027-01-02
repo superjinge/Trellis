@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -12,7 +13,9 @@ import {
   reduceChannelMetadata,
   sendMessage,
   setChannelTitle,
+  summarizeChannelHeadTail,
 } from "../../src/channel/index.js";
+import { eventsPath } from "../../src/channel/internal/store/paths.js";
 import { setupChannelTmp, type TmpEnv } from "./setup.js";
 
 describe("reduceChannelMetadata", () => {
@@ -190,5 +193,257 @@ describe("reduceChannelMetadata", () => {
         meta: "x" as unknown as Record<string, unknown>,
       }),
     ).rejects.toThrow(/meta must be a plain JSON object/);
+  });
+
+  describe("summarizeChannelHeadTail", () => {
+    it("returns null for missing or empty channel when projectKey is provided", async () => {
+      await expect(
+        summarizeChannelHeadTail({ channel: "does-not-exist", projectKey: "empty-proj" }),
+      ).resolves.toBeNull();
+
+      await createChannel({ channel: "empty-file", by: "main" });
+      fs.writeFileSync(eventsPath("empty-file"), "");
+      await expect(
+        summarizeChannelHeadTail({ channel: "empty-file" }),
+      ).resolves.toBeNull();
+    });
+
+    it("summarizes covered small channels matching reduceChannelMetadata", async () => {
+      await createChannel({
+        channel: "small-forum",
+        by: "main",
+        type: "forum",
+        task: "01-02-test",
+        description: "Desc",
+        ephemeral: true,
+      });
+      await setChannelTitle({
+        channel: "small-forum",
+        by: "main",
+        title: "Forum Title",
+      });
+      await sendMessage({ channel: "small-forum", by: "main", text: "hi" });
+
+      const summary = await summarizeChannelHeadTail({ channel: "small-forum" });
+      const md = await readChannelMetadata({ channel: "small-forum" });
+      expect(summary).toMatchObject({
+        name: "small-forum",
+        task: "01-02-test",
+        type: md.type,
+        title: md.title,
+        description: md.description,
+        lastEventKind: "message",
+        totalEvents: 3,
+        ephemeral: true,
+      });
+    });
+
+    it("detects mid-file title set and clear beyond head+tail window", async () => {
+      await createChannel({
+        channel: "mid-title",
+        by: "main",
+        type: "forum",
+        description: "Original desc",
+      });
+      await setChannelTitle({
+        channel: "mid-title",
+        by: "main",
+        title: "Mid Title",
+      });
+      const file = eventsPath("mid-title");
+      const filler: string[] = [];
+      for (let seq = 3; seq <= 40; seq++) {
+        filler.push(
+          JSON.stringify({
+            seq,
+            ts: "2027-01-01T00:00:01.000Z",
+            kind: "message",
+            by: "main",
+            text: `msg-${seq}`,
+          }),
+        );
+      }
+      fs.appendFileSync(file, filler.join("\n") + "\n");
+
+      const afterSet = await summarizeChannelHeadTail({ channel: "mid-title" });
+      expect(afterSet).toMatchObject({
+        type: "forum",
+        title: "Mid Title",
+        description: "Original desc",
+        totalEvents: 40,
+        lastEventKind: "message",
+      });
+
+      // Now clear title mid-file and append 30 more messages past tail window.
+      fs.appendFileSync(
+        file,
+        JSON.stringify({
+          seq: 41,
+          ts: "2027-01-01T00:00:02.000Z",
+          kind: "channel",
+          by: "main",
+          action: "title",
+          title: null,
+        }) + "\n",
+      );
+      const more: string[] = [];
+      for (let seq = 42; seq <= 70; seq++) {
+        more.push(
+          JSON.stringify({
+            seq,
+            ts: "2027-01-01T00:00:03.000Z",
+            kind: "message",
+            by: "main",
+            text: `msg-${seq}`,
+          }),
+        );
+      }
+      fs.appendFileSync(file, more.join("\n") + "\n");
+
+      const afterClear = await summarizeChannelHeadTail({ channel: "mid-title" });
+      expect(afterClear?.title).toBeUndefined();
+      expect(afterClear?.description).toBe("Original desc");
+      expect(afterClear?.totalEvents).toBe(70);
+    });
+
+    it("detects title override straddling 256KB chunk boundary and unicode escapes", async () => {
+      await createChannel({ channel: "straddle-title", by: "main", type: "chat" });
+      const file = eventsPath("straddle-title");
+      const chunkBoundary = 256 * 1024;
+      let seq = 2;
+      // Fill up to just below 256KB so we can place `"chan" | "nel"` across byte 262144.
+      while (fs.statSync(file).size < chunkBoundary - 300) {
+        fs.appendFileSync(
+          file,
+          JSON.stringify({
+            seq: seq++,
+            ts: "2027-01-01T00:00:01.000Z",
+            kind: "message",
+            by: "main",
+            text: "x".repeat(200),
+          }) + "\n",
+        );
+      }
+      const prefix = `{"seq":${seq + 1},"ts":"2027-01-01T00:00:02.000Z","kind":"chan`;
+      const basePadLine = JSON.stringify({
+        seq,
+        ts: "2027-01-01T00:00:01.000Z",
+        kind: "message",
+        by: "main",
+        text: "",
+      }) + "\n";
+      const curSize = fs.statSync(file).size;
+      const targetLineStart = chunkBoundary - Buffer.byteLength(prefix);
+      const padTextLen = targetLineStart - curSize - Buffer.byteLength(basePadLine);
+      expect(padTextLen).toBeGreaterThanOrEqual(0);
+      fs.appendFileSync(
+        file,
+        JSON.stringify({
+          seq: seq++,
+          ts: "2027-01-01T00:00:01.000Z",
+          kind: "message",
+          by: "main",
+          text: "p".repeat(padTextLen),
+        }) + "\n",
+      );
+      const titleLine = `{"seq":${seq++},"ts":"2027-01-01T00:00:02.000Z","kind":"channel","by":"main","action":"title","title":"Straddled Title"}\n`;
+      const titleStart = fs.statSync(file).size;
+      expect(titleStart + Buffer.byteLength(prefix)).toBe(chunkBoundary);
+      fs.appendFileSync(file, titleLine);
+
+      const tailPad: string[] = [];
+      for (let i = 0; i < 30; i++) {
+        tailPad.push(
+          JSON.stringify({
+            seq: seq++,
+            ts: "2027-01-01T00:00:04.000Z",
+            kind: "message",
+            by: "main",
+            text: `tail-${i}`,
+          }),
+        );
+      }
+      fs.appendFileSync(file, tailPad.join("\n") + "\n");
+
+      const straddled = await summarizeChannelHeadTail({ channel: "straddle-title" });
+      expect(straddled?.title).toBe("Straddled Title");
+      expect(straddled?.totalEvents).toBe(seq - 1);
+
+      // Now append a unicode-escaped title event and push it outside the tail window.
+      const escapedLine = `{"seq":${seq++},"ts":"2027-01-01T00:00:05.000Z","kind":"\\u0063hannel","by":"main","action":"\\u0074itle","title":"Escaped Title"}\n`;
+      const moreTail: string[] = [];
+      for (let i = 0; i < 30; i++) {
+        moreTail.push(
+          JSON.stringify({
+            seq: seq++,
+            ts: "2027-01-01T00:00:06.000Z",
+            kind: "message",
+            by: "main",
+            text: `tail2-${i}`,
+          }),
+        );
+      }
+      fs.appendFileSync(file, escapedLine + moreTail.join("\n") + "\n");
+
+      const expected = await readChannelMetadata({ channel: "straddle-title" });
+      const summary = await summarizeChannelHeadTail({ channel: "straddle-title" });
+      expect(summary?.title).toBe(expected.title);
+      expect(summary?.title).toBe("Escaped Title");
+      expect(summary?.totalEvents).toBe(seq - 1);
+    });
+
+    it("accurately counts non-contiguous events and summarizes 50k-event logs", async () => {
+      await createChannel({ channel: "gapped", by: "main" });
+      const gapFile = eventsPath("gapped");
+      const gapLines: string[] = [];
+      for (let i = 1; i <= 25; i++) {
+        gapLines.push(
+          JSON.stringify({
+            seq: i * 10,
+            ts: "2027-01-01T00:00:01.000Z",
+            kind: "message",
+            by: "main",
+            text: `g-${i}`,
+          }),
+        );
+      }
+      // Include a trailing line without newline to verify accurate counting.
+      fs.appendFileSync(gapFile, gapLines.join("\n"));
+      const gapSummary = await summarizeChannelHeadTail({ channel: "gapped" });
+      expect(gapSummary?.totalEvents).toBe(26);
+
+      await createChannel({ channel: "big-sum", by: "main", type: "forum" });
+      const bigFile = eventsPath("big-sum");
+      const bigLines: string[] = [];
+      for (let seq = 2; seq <= 50000; seq++) {
+        bigLines.push(
+          seq === 25000
+            ? JSON.stringify({
+                seq,
+                ts: "2027-01-01T00:00:01.000Z",
+                kind: "channel",
+                by: "main",
+                action: "title",
+                title: "Mid 50k Title",
+              })
+            : JSON.stringify({
+                seq,
+                ts: "2027-01-01T00:00:01.000Z",
+                kind: "message",
+                by: "main",
+                text: `payload-${seq}`,
+              }),
+        );
+      }
+      fs.appendFileSync(bigFile, bigLines.join("\n") + "\n");
+
+      const bigSummary = await summarizeChannelHeadTail({ channel: "big-sum" });
+      expect(bigSummary).toMatchObject({
+        type: "forum",
+        title: "Mid 50k Title",
+        totalEvents: 50000,
+        lastEventKind: "message",
+      });
+    });
   });
 });

@@ -70,9 +70,7 @@ export function reduceChannelMetadata(
     }
 
     if (isChannelMetadataEvent(ev) && ev.action === "title") {
-      const next = ev.title;
-      if (typeof next === "string" && next.length > 0) title = next;
-      else if (next === null || next === "") title = undefined;
+      title = applyChannelTitleEvent(title, ev);
       continue;
     }
   }
@@ -86,6 +84,22 @@ export function reduceChannelMetadata(
     ...(context !== undefined ? { context } : {}),
     ...(labels !== undefined ? { labels } : {}),
   };
+}
+
+/**
+ * Apply a single `kind:"channel", action:"title"` event to the current
+ * projected title. Shared between {@link reduceChannelMetadata} and the
+ * bounded head+tail summary scanner so set/clear semantics never drift.
+ */
+export function applyChannelTitleEvent(
+  current: string | undefined,
+  ev: ChannelEvent,
+): string | undefined {
+  if (!isChannelMetadataEvent(ev) || ev.action !== "title") return current;
+  const next = ev.title;
+  if (typeof next === "string" && next.length > 0) return next;
+  if (next === null || next === "") return undefined;
+  return current;
 }
 
 /**

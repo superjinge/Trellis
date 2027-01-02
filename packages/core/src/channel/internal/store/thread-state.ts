@@ -53,14 +53,32 @@ export function buildThreadAliasResolver(
   const aliasesByCurrent = new Map<string, Set<string>>();
 
   const currentFor = (key: string): string => {
-    let cur = aliasToCurrent.get(key) ?? key;
-    // Flatten any chain that may form if the same key was renamed more
-    // than once. We rebuild on each call so callers do not see stale
-    // pointers when this function is called mid-stream.
-    const seen = new Set<string>();
-    while (aliasToCurrent.has(cur) && !seen.has(cur)) {
-      seen.add(cur);
-      cur = aliasToCurrent.get(cur) as string;
+    let next = aliasToCurrent.get(key);
+    if (next === undefined) return key;
+    let cur = next;
+    next = aliasToCurrent.get(cur);
+    if (next === undefined) return cur;
+
+    // Slow path: follow multi-hop chains (guarding against hypothetical cycles)
+    // and path-compress visited nodes directly to the canonical key.
+    const visited: string[] = [key, cur];
+    let seen: Set<string> | null = null;
+    while (next !== undefined) {
+      if (seen === null && visited.length > 8) {
+        seen = new Set(visited);
+      }
+      if (seen !== null) {
+        if (seen.has(next)) break;
+        seen.add(next);
+      } else if (visited.includes(next)) {
+        break;
+      }
+      visited.push(next);
+      cur = next;
+      next = aliasToCurrent.get(cur);
+    }
+    for (const node of visited) {
+      if (node !== cur) aliasToCurrent.set(node, cur);
     }
     return cur;
   };
