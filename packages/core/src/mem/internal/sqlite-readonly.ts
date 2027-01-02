@@ -4,21 +4,22 @@
  * `@mindfoldhq/trellis-core` is intentionally free of runtime dependencies —
  * `better-sqlite3` was tried for the OpenCode adapter and reverted because its
  * native build chain broke `npm install` on Windows + restricted networks. This
- * parser is the minimum viable reader needed by the ZCode `mem` adapter: list
- * tables, full-scan one table, return rows as `{ [columnName]: value }`. It is
- * NOT a SQL engine: no WHERE pushdown, no index lookup, no writes.
+ * parser is the minimum viable reader needed by the SQLite `mem` adapters: list
+ * tables, scan tables with optional column projection / limit, seek rows by
+ * rowid via O(log N) B-tree binary search, and scan matching auxiliary index
+ * B-trees by key prefix. It is NOT a SQL engine: no arbitrary WHERE execution
+ * and no writes.
  *
  * Scope:
  *   - Database header (page size, db size, text encoding, WAL flag)
- *   - Table b-tree leaf (0x0d) + interior (0x05) traversal
- *   - Record decode for TEXT / INTEGER / NULL / float64 / BLOB(serial only)
- *   - Overflow page chains (long TEXT rows like ZCode `message.data`)
+ *   - Table b-tree leaf (0x0d) + interior (0x05) traversal and rowid seek
+ *   - Index b-tree leaf (0x0a) + interior (0x02) traversal (`WITHOUT ROWID` and
+ *     auxiliary non-partial BINARY-collated index prefix scans)
+ *   - Record decode for TEXT / INTEGER / NULL / float64 / BLOB with lazy
+ *     projected column decoding that skips unneeded overflow page chains
+ *   - Cached per-reader `sqlite_master` table + index catalog
  *   - WAL replay: stable main/WAL snapshot, WAL-index `mxFrame` end mark, and
  *     cumulative header/frame checksum verification.
- *
- * Out of scope:
- *   - Non-`WITHOUT ROWID` index b-trees (only `WITHOUT ROWID` table roots
- *     traverse `0x02`/`0x0a` index pages; auxiliary indexes are skipped).
  *
  * Format references:
  *   - https://www.sqlite.org/fileformat2.html
@@ -44,15 +45,43 @@ export interface SqliteTableInfo {
   sql: string;
 }
 
+export interface SqliteScanOptions {
+  /** Columns to decode and emit (case-insensitive match, canonical CREATE TABLE
+   * key casing). When omitted, all columns are decoded. Also restricts fields
+   * visible to `predicate` so unprojected overflow chains are never read. */
+  readonly columns?: readonly string[];
+  /** Optional filter evaluated per decoded row; returning false discards it. */
+  readonly predicate?: (row: SqliteRow) => boolean;
+  /** Stop traversal once this many matching rows have been collected. */
+  readonly limit?: number;
+}
+
 export interface SqliteReadOnly {
-  /** List user tables (type='table') from sqlite_master. */
+  /** List user tables (type='table') from cached sqlite_master metadata. */
   listTables(): SqliteTableInfo[];
-  /** Full-scan a table by name, yielding rows. Returns [] when the table is
-   * missing. Throws `SqliteParseError` on structural corruption. */
+  /** Scan a table by name, yielding rows. Returns [] when the table is missing.
+   * Accepts either a legacy predicate function or `SqliteScanOptions`.
+   * Throws `SqliteParseError` on structural corruption. */
   scanTable(
     tableName: string,
-    predicate?: (row: SqliteRow) => boolean,
+    predicateOrOptions?: ((row: SqliteRow) => boolean) | SqliteScanOptions,
   ): SqliteRow[];
+  /** O(log N) rowid B-tree seek for rowid tables. Returns `undefined` when the
+   * table is missing, `WITHOUT ROWID`, or does not contain `rowid`. */
+  seekRowid(
+    tableName: string,
+    rowid: number,
+    columns?: readonly string[],
+  ): SqliteRow | undefined;
+  /** Prefix scan over a matching non-partial, non-expression, BINARY-collated
+   * auxiliary index. Returns matching rows ordered by ascending rowid, or
+   * `null` when no eligible index exists (caller falls back to `scanTable`). */
+  scanIndexPrefix(
+    tableName: string,
+    indexedColumns: readonly string[],
+    keyPrefix: readonly (string | number | null)[],
+    columns?: readonly string[],
+  ): SqliteRow[] | null;
   /** The db file path this reader was opened against. */
   readonly dbPath: string;
   close(): void;
@@ -668,6 +697,158 @@ interface DecodedRecord {
   values: unknown[];
 }
 
+/** Decode a SQLite varint representing a signed 64-bit rowid key.
+ * Returns a plain `number` for 1-7 byte non-negative varints (strictly within
+ * JS safe integer range) and switches to signed 64-bit `BigInt` only for
+ * 8-9 byte varints (including negative rowids). */
+function readRowidKey(
+  buf: Uint8Array,
+  off: number,
+): { value: number | bigint; next: number } {
+  let num = 0;
+  for (let i = 0; i < 7; i++) {
+    const byte = byteAt(buf, off + i);
+    if (byte < 0x80) {
+      num = num * 128 + byte;
+      return { value: num, next: off + i + 1 };
+    }
+    num = num * 128 + (byte & 0x7f);
+  }
+  let big = BigInt(num);
+  const b7 = byteAt(buf, off + 7);
+  if (b7 < 0x80) {
+    big = (big << 7n) | BigInt(b7);
+    return { value: big, next: off + 8 };
+  }
+  big = (big << 7n) | BigInt(b7 & 0x7f);
+  const b8 = byteAt(buf, off + 8);
+  big = (big << 8n) | BigInt(b8);
+  if (big >= 1n << 63n) big -= 1n << 64n;
+  return { value: big, next: off + 9 };
+}
+
+function compareRowidKeys(a: number | bigint, b: number | bigint): number {
+  if (typeof a === "number" && typeof b === "number") {
+    return a < b ? -1 : a > b ? 1 : 0;
+  }
+  const ba = typeof a === "bigint" ? a : BigInt(a);
+  const bb = typeof b === "bigint" ? b : BigInt(b);
+  return ba < bb ? -1 : ba > bb ? 1 : 0;
+}
+
+function readSignedBE64(buf: Uint8Array, off: number, n: number): number | bigint {
+  if (n <= 6) return readSignedBE(buf, off, n);
+  let val = 0n;
+  for (let i = 0; i < n; i++) {
+    val = (val << 8n) | BigInt(byteAt(buf, off + i));
+  }
+  const bits = BigInt(n * 8);
+  if (val >= 1n << (bits - 1n)) val -= 1n << bits;
+  return val >= -9_007_199_254_740_991n && val <= 9_007_199_254_740_991n
+    ? Number(val)
+    : val;
+}
+
+function serialTypeByteLength(st: number): number {
+  if (st === 0 || st === 8 || st === 9 || st === 10 || st === 11) return 0;
+  if (st <= 4) return st;
+  if (st === 5) return 6;
+  if (st === 6 || st === 7) return 8;
+  if (st >= 12 && st % 2 === 0) return (st - 12) / 2;
+  if (st >= 13 && st % 2 === 1) return (st - 13) / 2;
+  return 0;
+}
+
+function decodeSerialValue(
+  buf: Uint8Array,
+  off: number,
+  st: number,
+  len: number,
+  td: InstanceType<typeof TextDecoder>,
+): unknown {
+  if (st === 0) return null;
+  if (st <= 4 || st === 5 || st === 6) return readSignedBE(buf, off, len);
+  if (st === 7) {
+    const view = new DataView(buf.buffer, buf.byteOffset + off, 8);
+    return view.getFloat64(0);
+  }
+  if (st === 8) return 0;
+  if (st === 9) return 1;
+  if (st >= 12 && st % 2 === 0) return buf.subarray(off, off + len);
+  if (st >= 13 && st % 2 === 1) return td.decode(buf.subarray(off, off + len));
+  return null;
+}
+
+function compareUnsignedBytes(a: Uint8Array, b: Uint8Array): number {
+  const limit = Math.min(a.length, b.length);
+  for (let i = 0; i < limit; i++) {
+    const av = a[i] ?? 0;
+    const bv = b[i] ?? 0;
+    if (av !== bv) return av < bv ? -1 : 1;
+  }
+  return a.length < b.length ? -1 : a.length > b.length ? 1 : 0;
+}
+
+type EncodedIndexKey =
+  | { readonly kind: "null" }
+  | { readonly kind: "num"; readonly value: number }
+  | { readonly kind: "text"; readonly bytes: Uint8Array };
+
+function encodeIndexPrefix(
+  keyPrefix: readonly (string | number | null)[],
+): EncodedIndexKey[] | null {
+  const te = new TextEncoder();
+  const out: EncodedIndexKey[] = [];
+  for (const val of keyPrefix) {
+    if (val === null) {
+      out.push({ kind: "null" });
+    } else if (typeof val === "number") {
+      if (Number.isNaN(val)) return null;
+      out.push({ kind: "num", value: val });
+    } else if (typeof val === "string") {
+      out.push({ kind: "text", bytes: te.encode(val) });
+    } else {
+      return null;
+    }
+  }
+  return out;
+}
+
+function serialTypeSortRank(st: number): number {
+  if (st === 0 || st === 10 || st === 11) return 0;
+  if (st <= 9) return 1;
+  if (st >= 13 && st % 2 === 1) return 2;
+  return 3;
+}
+
+function compareRawFieldToKey(
+  buf: Uint8Array,
+  off: number,
+  st: number,
+  len: number,
+  key: EncodedIndexKey,
+): number {
+  const fieldRank = serialTypeSortRank(st);
+  const keyRank = key.kind === "null" ? 0 : key.kind === "num" ? 1 : 2;
+  if (fieldRank !== keyRank) return fieldRank < keyRank ? -1 : 1;
+  if (key.kind === "null") return 0;
+  if (key.kind === "num") {
+    let fieldNum: number;
+    if (st === 7) {
+      const view = new DataView(buf.buffer, buf.byteOffset + off, 8);
+      fieldNum = view.getFloat64(0);
+    } else if (st === 8) {
+      fieldNum = 0;
+    } else if (st === 9) {
+      fieldNum = 1;
+    } else {
+      fieldNum = readSignedBE(buf, off, len);
+    }
+    return fieldNum < key.value ? -1 : fieldNum > key.value ? 1 : 0;
+  }
+  return compareUnsignedBytes(buf.subarray(off, off + len), key.bytes);
+}
+
 /** Decode a record body (the payload of a table-leaf cell) into an array of
  * JS values. Serial type reference: https://www.sqlite.org/fileformat2.html
  * section 2.1. Only TEXT / INTEGER / NULL / float / BLOB are handled. The
@@ -684,7 +865,6 @@ function decodeRecord(
     throw new SqliteParseError("record header length exceeds payload");
   }
 
-  // Collect serial types.
   const serialTypes: number[] = [];
   let p = headerEnd;
   while (p < headerLen) {
@@ -696,59 +876,15 @@ function decodeRecord(
     p = st.next;
   }
 
-  // Decode body values.
   const values: unknown[] = [];
   let bodyOff = headerLen;
-  const ensureBytes = (len: number): void => {
+  for (const st of serialTypes) {
+    const len = serialTypeByteLength(st);
     if (len < 0 || bodyOff + len > payload.length) {
       throw new SqliteParseError("record payload truncated");
     }
-  };
-  for (const st of serialTypes) {
-    if (st === 0) {
-      values.push(null);
-    } else if (st <= 4) {
-      ensureBytes(st);
-      values.push(readSignedBE(payload, bodyOff, st));
-      bodyOff += st;
-    } else if (st === 5) {
-      ensureBytes(6);
-      values.push(readSignedBE(payload, bodyOff, 6));
-      bodyOff += 6;
-    } else if (st === 6) {
-      ensureBytes(8);
-      values.push(readSignedBE(payload, bodyOff, 8));
-      bodyOff += 8;
-    } else if (st === 7) {
-      ensureBytes(8);
-      // float64 big-endian
-      const view = new DataView(
-        payload.buffer,
-        payload.byteOffset + bodyOff,
-        8,
-      );
-      values.push(view.getFloat64(0));
-      bodyOff += 8;
-    } else if (st === 8) {
-      values.push(0);
-    } else if (st === 9) {
-      values.push(1);
-    } else if (st >= 12 && st % 2 === 0) {
-      // BLOB
-      const len = (st - 12) / 2;
-      ensureBytes(len);
-      values.push(payload.subarray(bodyOff, bodyOff + len));
-      bodyOff += len;
-    } else if (st >= 13 && st % 2 === 1) {
-      // TEXT
-      const len = (st - 13) / 2;
-      ensureBytes(len);
-      values.push(td.decode(payload.subarray(bodyOff, bodyOff + len)));
-      bodyOff += len;
-    } else {
-      // st === 10 or 11 are reserved for internal use; skip defensively.
-      values.push(null);
-    }
+    values.push(decodeSerialValue(payload, bodyOff, st, len, td));
+    bodyOff += len;
   }
   return { values };
 }
@@ -778,109 +914,29 @@ interface DecodedRow {
   values: unknown[];
 }
 
-/**
- * Visit every row from the table b-tree rooted at `rootPgno`, in b-tree key
- * (rowid) order. The visitor form lets callers filter rows without retaining
- * a decoded copy of the entire table first.
- */
-function visitTableBtree(
-  src: PageSource,
-  rootPgno: number,
-  textEncoding: 1 | 2 | 3,
-  header: DbHeader,
-  visit: (row: DecodedRow) => void,
-  allowIndexBtree = false,
-): void {
-  // Hoist one decoder per scan instead of allocating one per cell.
-  const td = new TextDecoder(decodeTextDecoderEncoding(textEncoding));
-  // Visited-set guards against corrupted interior pages whose child pointer
-  // forms a cycle (ancestor → self), which would otherwise recurse until the
-  // JS stack overflows. Valid SQLite b-trees are acyclic, so this never trims
-  // real data.
-  const visited = new Set<number>();
-  walk(rootPgno);
-
-  function walk(pgno: number): void {
-    if (pgno <= 0 || visited.has(pgno)) return;
-    visited.add(pgno);
-    const page = src.getPage(pgno);
-    // Page 1 has a 100-byte db header before its b-tree header.
-    const hdrOff = pgno === 1 ? DB_HEADER_SIZE : 0;
-    const pageType = byteAt(page, hdrOff);
-    if (pageType === PAGE_INTERIOR_TABLE) {
-      walkInteriorTable(page, hdrOff);
-    } else if (pageType === PAGE_LEAF_TABLE) {
-      walkLeafTable(page, hdrOff);
-    } else if (allowIndexBtree && pageType === PAGE_INTERIOR_INDEX) {
-      walkInteriorIndex(page, hdrOff);
-    } else if (allowIndexBtree && pageType === PAGE_LEAF_INDEX) {
-      walkLeafIndex(page, hdrOff);
-    } else {
-      // Not a supported b-tree page. Silently skip — a corrupted root page
-      // yields no rows rather than crashing.
-    }
-  }
-
-  function walkInteriorTable(page: Uint8Array, hdrOff: number): void {
-    const ncells = readUint16BE(page, hdrOff + 3);
-    const cellPtrStart = hdrOff + 12; // interior header is 12 bytes
-    for (let i = 0; i < ncells; i++) {
-      const cellOff = readUint16BE(page, cellPtrStart + i * 2);
-      const childPgno = readUint32BE(page, cellOff);
-      walk(childPgno);
-    }
-    // Right-most pointer (header bytes 8-11).
-    const rightMost = readUint32BE(page, hdrOff + 8);
-    if (rightMost !== 0) walk(rightMost);
-  }
-
-  function walkLeafTable(page: Uint8Array, hdrOff: number): void {
-    const ncells = readUint16BE(page, hdrOff + 3);
-    const cellPtrStart = hdrOff + 8; // leaf header is 8 bytes
-    for (let i = 0; i < ncells; i++) {
-      const cellOff = readUint16BE(page, cellPtrStart + i * 2);
-      const { rowid, values } = decodeLeafCell(page, cellOff, src, header, td);
-      visit({ rowid, values });
-    }
-  }
-
-  function walkInteriorIndex(page: Uint8Array, hdrOff: number): void {
-    const ncells = readUint16BE(page, hdrOff + 3);
-    const cellPtrStart = hdrOff + 12;
-    let synthRowid = 0;
-    for (let i = 0; i < ncells; i++) {
-      const cellOff = readUint16BE(page, cellPtrStart + i * 2);
-      const childPgno = readUint32BE(page, cellOff);
-      walk(childPgno);
-      const values = decodeIndexCell(page, cellOff + 4, src, header, td);
-      visit({ rowid: synthRowid++, values });
-    }
-    const rightMost = readUint32BE(page, hdrOff + 8);
-    if (rightMost !== 0) walk(rightMost);
-  }
-
-  function walkLeafIndex(page: Uint8Array, hdrOff: number): void {
-    const ncells = readUint16BE(page, hdrOff + 3);
-    const cellPtrStart = hdrOff + 8;
-    for (let i = 0; i < ncells; i++) {
-      const cellOff = readUint16BE(page, cellPtrStart + i * 2);
-      const values = decodeIndexCell(page, cellOff, src, header, td);
-      visit({ rowid: i, values });
-    }
-  }
+interface ColumnProjection {
+  readonly maxColIdx: number;
+  readonly wantedSet: ReadonlySet<number>;
+  readonly sortedIndices: readonly number[];
+  readonly keyNames: readonly string[];
+  readonly aliasIdx: number;
+  readonly columns: readonly string[];
+  readonly defaultsByCol: ReadonlyMap<string, unknown>;
 }
 
-/** Reassemble a cell payload (table leaf or index cell), following overflow
- * page chains when the payload spills past the page. */
-function decodePayload(
+interface LazyPayloadReader {
+  readonly payloadLen: number;
+  ensureBytes(needed: number): Uint8Array;
+}
+
+function createLazyPayloadReader(
   page: Uint8Array,
   payloadStart: number,
   payloadLen: number,
   isIndexCell: boolean,
   src: PageSource,
   header: DbHeader,
-  td: InstanceType<typeof TextDecoder>,
-): unknown[] {
+): LazyPayloadReader {
   // Bound payload length against the declared DB size (or a generous floor when
   // dbSizePages is 0 in header-only synthetic DBs) so a corrupted varint cannot
   // trigger a multi-gigabyte Uint8Array OOM crash.
@@ -913,34 +969,459 @@ function decodePayload(
     throw new SqliteParseError("truncated cell local payload");
   }
 
-  let payload: Uint8Array;
-  if (overflowPgno === null) {
-    payload = page.subarray(payloadStart, payloadStart + localBytes);
-  } else {
-    const full = new Uint8Array(payloadLen);
-    full.set(page.subarray(payloadStart, payloadStart + localBytes), 0);
-    let written = localBytes;
-    let nextPgno = overflowPgno;
-    let guard = 0;
-    while (nextPgno !== 0 && written < payloadLen && guard < 100000) {
-      guard++;
-      const ovPage = src.getPage(nextPgno);
-      const nextPage = readUint32BE(ovPage, 0);
-      const chunkLen = Math.min(payloadLen - written, usableSize - 4);
-      if (4 + chunkLen > ovPage.length) {
-        throw new SqliteParseError("truncated overflow page payload");
+  let current = page.subarray(payloadStart, payloadStart + localBytes);
+  let full: Uint8Array | null = null;
+  let written = localBytes;
+  let nextPgno = overflowPgno;
+  let guard = 0;
+
+  return {
+    payloadLen,
+    ensureBytes(needed: number): Uint8Array {
+      const target = Math.min(needed, payloadLen);
+      if (target <= written) return current;
+      if (nextPgno === null || nextPgno === 0) {
+        throw new SqliteParseError("incomplete overflow page chain");
       }
-      full.set(ovPage.subarray(4, 4 + chunkLen), written);
-      written += chunkLen;
-      nextPgno = nextPage;
+      if (full === null) {
+        full = new Uint8Array(payloadLen);
+        full.set(current, 0);
+      }
+      while (nextPgno !== 0 && written < target && guard < 100000) {
+        guard++;
+        const ovPage = src.getPage(nextPgno);
+        const following = readUint32BE(ovPage, 0);
+        const chunkLen = Math.min(payloadLen - written, usableSize - 4);
+        if (4 + chunkLen > ovPage.length) {
+          throw new SqliteParseError("truncated overflow page payload");
+        }
+        full.set(ovPage.subarray(4, 4 + chunkLen), written);
+        written += chunkLen;
+        nextPgno = following;
+      }
+      if (written < target) {
+        throw new SqliteParseError("incomplete overflow page chain");
+      }
+      current = full.subarray(0, written);
+      return current;
+    },
+  };
+}
+
+/** Decode only projected columns from a cell payload, skipping trailing
+ * overflow page chains whenever requested columns end within already-loaded
+ * bytes. */
+function decodeProjectedRow(
+  reader: LazyPayloadReader,
+  rowid: number,
+  projection: ColumnProjection,
+  td: InstanceType<typeof TextDecoder>,
+): SqliteRow {
+  const row: SqliteRow = {};
+  if (projection.sortedIndices.length === 0) return row;
+
+  const probe = reader.ensureBytes(Math.min(9, reader.payloadLen));
+  const headerLenInfo = readVarint(probe, 0);
+  const headerLen = headerLenInfo.value;
+  const headerEnd = headerLenInfo.next;
+  if (headerLen < headerEnd || headerLen > reader.payloadLen) {
+    throw new SqliteParseError("record header length exceeds payload");
+  }
+  const headerBuf = reader.ensureBytes(headerLen);
+
+  const wantedEntries: {
+    colIdx: number;
+    st: number;
+    offset: number;
+    len: number;
+  }[] = [];
+  let p = headerEnd;
+  let colIdx = 0;
+  let bodyOff = headerLen;
+  let neededEndOffset = headerLen;
+  while (p < headerLen && colIdx <= projection.maxColIdx) {
+    const stInfo = readVarint(headerBuf, p);
+    if (stInfo.next > headerLen) {
+      throw new SqliteParseError("record serial type overflows header");
     }
-    if (written < payloadLen) {
-      throw new SqliteParseError("incomplete overflow page chain");
+    const st = stInfo.value;
+    const len = serialTypeByteLength(st);
+    if (projection.wantedSet.has(colIdx)) {
+      if (len > 0) {
+        const endOff = bodyOff + len;
+        if (endOff > reader.payloadLen) {
+          throw new SqliteParseError("record payload truncated");
+        }
+        neededEndOffset = Math.max(neededEndOffset, endOff);
+      }
+      wantedEntries.push({ colIdx, st, offset: bodyOff, len });
     }
-    payload = full;
+    bodyOff += len;
+    if (bodyOff > reader.payloadLen) {
+      throw new SqliteParseError("record payload truncated");
+    }
+    colIdx += 1;
+    p = stInfo.next;
   }
 
-  return decodeRecord(payload, td).values;
+  const buf =
+    neededEndOffset > headerLen
+      ? reader.ensureBytes(neededEndOffset)
+      : headerBuf;
+
+  let entryIdx = 0;
+  for (let i = 0; i < projection.sortedIndices.length; i++) {
+    const targetIdx = projection.sortedIndices[i];
+    const key = projection.keyNames[i];
+    if (targetIdx === undefined || key === undefined) continue;
+    const entry = wantedEntries[entryIdx];
+    if (entry?.colIdx === targetIdx) {
+      entryIdx += 1;
+      const val =
+        targetIdx === projection.aliasIdx && entry.st === 0
+          ? rowid
+          : decodeSerialValue(buf, entry.offset, entry.st, entry.len, td);
+      row[key] = val;
+    } else {
+      row[key] = projection.defaultsByCol.get(key) ?? null;
+    }
+  }
+  return row;
+}
+
+/**
+ * Visit every row from the table b-tree rooted at `rootPgno`, in b-tree key
+ * (rowid) order. Returning `false` from `visit` stops traversal early.
+ */
+function visitTableBtree(
+  src: PageSource,
+  rootPgno: number,
+  textEncoding: 1 | 2 | 3,
+  header: DbHeader,
+  visit: (row: DecodedRow) => boolean,
+  allowIndexBtree = false,
+): void {
+  const td = new TextDecoder(decodeTextDecoderEncoding(textEncoding));
+  const visited = new Set<number>();
+  let stopped = false;
+
+  walk(rootPgno);
+
+  function walk(pgno: number): void {
+    if (stopped || pgno <= 0 || visited.has(pgno)) return;
+    visited.add(pgno);
+    const page = src.getPage(pgno);
+    const hdrOff = pgno === 1 ? DB_HEADER_SIZE : 0;
+    const pageType = byteAt(page, hdrOff);
+    if (pageType === PAGE_INTERIOR_TABLE) {
+      walkInteriorTable(page, hdrOff);
+    } else if (pageType === PAGE_LEAF_TABLE) {
+      walkLeafTable(page, hdrOff);
+    } else if (allowIndexBtree && pageType === PAGE_INTERIOR_INDEX) {
+      walkInteriorIndex(page, hdrOff);
+    } else if (allowIndexBtree && pageType === PAGE_LEAF_INDEX) {
+      walkLeafIndex(page, hdrOff);
+    }
+  }
+
+  function walkInteriorTable(page: Uint8Array, hdrOff: number): void {
+    const ncells = readUint16BE(page, hdrOff + 3);
+    const cellPtrStart = hdrOff + 12;
+    for (let i = 0; i < ncells; i++) {
+      if (stopped) return;
+      const cellOff = readUint16BE(page, cellPtrStart + i * 2);
+      const childPgno = readUint32BE(page, cellOff);
+      walk(childPgno);
+    }
+    if (stopped) return;
+    const rightMost = readUint32BE(page, hdrOff + 8);
+    if (rightMost !== 0) walk(rightMost);
+  }
+
+  function walkLeafTable(page: Uint8Array, hdrOff: number): void {
+    const ncells = readUint16BE(page, hdrOff + 3);
+    const cellPtrStart = hdrOff + 8;
+    for (let i = 0; i < ncells; i++) {
+      const cellOff = readUint16BE(page, cellPtrStart + i * 2);
+      const { rowid, values } = decodeLeafCell(page, cellOff, src, header, td);
+      if (visit({ rowid, values }) === false) {
+        stopped = true;
+        return;
+      }
+    }
+  }
+
+  function walkInteriorIndex(page: Uint8Array, hdrOff: number): void {
+    const ncells = readUint16BE(page, hdrOff + 3);
+    const cellPtrStart = hdrOff + 12;
+    let synthRowid = 0;
+    for (let i = 0; i < ncells; i++) {
+      if (stopped) return;
+      const cellOff = readUint16BE(page, cellPtrStart + i * 2);
+      const childPgno = readUint32BE(page, cellOff);
+      walk(childPgno);
+      if (stopped) return;
+      const values = decodeIndexCell(page, cellOff + 4, src, header, td);
+      if (visit({ rowid: synthRowid++, values }) === false) {
+        stopped = true;
+        return;
+      }
+    }
+    if (stopped) return;
+    const rightMost = readUint32BE(page, hdrOff + 8);
+    if (rightMost !== 0) walk(rightMost);
+  }
+
+  function walkLeafIndex(page: Uint8Array, hdrOff: number): void {
+    const ncells = readUint16BE(page, hdrOff + 3);
+    const cellPtrStart = hdrOff + 8;
+    for (let i = 0; i < ncells; i++) {
+      const cellOff = readUint16BE(page, cellPtrStart + i * 2);
+      const values = decodeIndexCell(page, cellOff, src, header, td);
+      if (visit({ rowid: i, values }) === false) {
+        stopped = true;
+        return;
+      }
+    }
+  }
+}
+
+/** Visit rows from a table b-tree using a column projection so non-projected
+ * overflow page chains are never read. */
+function visitTableBtreeProjected(
+  src: PageSource,
+  rootPgno: number,
+  textEncoding: 1 | 2 | 3,
+  header: DbHeader,
+  projection: ColumnProjection,
+  visit: (row: SqliteRow) => boolean,
+  allowIndexBtree = false,
+): void {
+  const td = new TextDecoder(decodeTextDecoderEncoding(textEncoding));
+  const visited = new Set<number>();
+  let stopped = false;
+
+  walk(rootPgno);
+
+  function walk(pgno: number): void {
+    if (stopped || pgno <= 0 || visited.has(pgno)) return;
+    visited.add(pgno);
+    const page = src.getPage(pgno);
+    const hdrOff = pgno === 1 ? DB_HEADER_SIZE : 0;
+    const pageType = byteAt(page, hdrOff);
+    if (pageType === PAGE_INTERIOR_TABLE) {
+      const ncells = readUint16BE(page, hdrOff + 3);
+      const cellPtrStart = hdrOff + 12;
+      for (let i = 0; i < ncells; i++) {
+        if (stopped) return;
+        const cellOff = readUint16BE(page, cellPtrStart + i * 2);
+        walk(readUint32BE(page, cellOff));
+      }
+      if (!stopped) {
+        const rightMost = readUint32BE(page, hdrOff + 8);
+        if (rightMost !== 0) walk(rightMost);
+      }
+    } else if (pageType === PAGE_LEAF_TABLE) {
+      const ncells = readUint16BE(page, hdrOff + 3);
+      const cellPtrStart = hdrOff + 8;
+      for (let i = 0; i < ncells; i++) {
+        const cellOff = readUint16BE(page, cellPtrStart + i * 2);
+        const payloadLenInfo = readVarint(page, cellOff);
+        const rowidInfo = readRowidKey(page, payloadLenInfo.next);
+        const reader = createLazyPayloadReader(
+          page,
+          rowidInfo.next,
+          payloadLenInfo.value,
+          false,
+          src,
+          header,
+        );
+        const row = decodeProjectedRow(
+          reader,
+          typeof rowidInfo.value === "bigint"
+            ? Number(rowidInfo.value)
+            : rowidInfo.value,
+          projection,
+          td,
+        );
+        if (visit(row) === false) {
+          stopped = true;
+          return;
+        }
+      }
+    } else if (allowIndexBtree && pageType === PAGE_INTERIOR_INDEX) {
+      const ncells = readUint16BE(page, hdrOff + 3);
+      const cellPtrStart = hdrOff + 12;
+      for (let i = 0; i < ncells; i++) {
+        if (stopped) return;
+        const cellOff = readUint16BE(page, cellPtrStart + i * 2);
+        walk(readUint32BE(page, cellOff));
+        if (stopped) return;
+        const payloadLenInfo = readVarint(page, cellOff + 4);
+        const reader = createLazyPayloadReader(
+          page,
+          payloadLenInfo.next,
+          payloadLenInfo.value,
+          true,
+          src,
+          header,
+        );
+        const row = decodeProjectedRow(reader, 0, projection, td);
+        if (visit(row) === false) {
+          stopped = true;
+          return;
+        }
+      }
+      if (!stopped) {
+        const rightMost = readUint32BE(page, hdrOff + 8);
+        if (rightMost !== 0) walk(rightMost);
+      }
+    } else if (allowIndexBtree && pageType === PAGE_LEAF_INDEX) {
+      const ncells = readUint16BE(page, hdrOff + 3);
+      const cellPtrStart = hdrOff + 8;
+      for (let i = 0; i < ncells; i++) {
+        const cellOff = readUint16BE(page, cellPtrStart + i * 2);
+        const payloadLenInfo = readVarint(page, cellOff);
+        const reader = createLazyPayloadReader(
+          page,
+          payloadLenInfo.next,
+          payloadLenInfo.value,
+          true,
+          src,
+          header,
+        );
+        const row = decodeProjectedRow(reader, i, projection, td);
+        if (visit(row) === false) {
+          stopped = true;
+          return;
+        }
+      }
+    }
+  }
+}
+
+/** O(log N) binary search down a rowid table B-tree (`0x05` interior / `0x0d` leaf). */
+function seekTableBtreeRowid(
+  src: PageSource,
+  rootPgno: number,
+  targetRowid: number | bigint,
+  header: DbHeader,
+  td: InstanceType<typeof TextDecoder>,
+  projection?: ColumnProjection,
+): { rowid: number; values?: unknown[]; row?: SqliteRow } | undefined {
+  const visited = new Set<number>();
+  let pgno = rootPgno;
+
+  while (pgno > 0 && !visited.has(pgno)) {
+    visited.add(pgno);
+    const page = src.getPage(pgno);
+    const hdrOff = pgno === 1 ? DB_HEADER_SIZE : 0;
+    const pageType = byteAt(page, hdrOff);
+
+    if (pageType === PAGE_INTERIOR_TABLE) {
+      const ncells = readUint16BE(page, hdrOff + 3);
+      const cellPtrStart = hdrOff + 12;
+      if (cellPtrStart + ncells * 2 > page.length) {
+        throw new SqliteParseError("truncated table interior cell pointers");
+      }
+      let lo = 0;
+      let hi = ncells;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        const cellOff = readUint16BE(page, cellPtrStart + mid * 2);
+        if (cellOff + 4 >= page.length) {
+          throw new SqliteParseError("truncated table interior cell");
+        }
+        const keyInfo = readRowidKey(page, cellOff + 4);
+        if (compareRowidKeys(keyInfo.value, targetRowid) < 0) {
+          lo = mid + 1;
+        } else {
+          hi = mid;
+        }
+      }
+      if (lo < ncells) {
+        const cellOff = readUint16BE(page, cellPtrStart + lo * 2);
+        pgno = readUint32BE(page, cellOff);
+      } else {
+        pgno = readUint32BE(page, hdrOff + 8);
+      }
+      continue;
+    }
+
+    if (pageType === PAGE_LEAF_TABLE) {
+      const ncells = readUint16BE(page, hdrOff + 3);
+      const cellPtrStart = hdrOff + 8;
+      if (cellPtrStart + ncells * 2 > page.length) {
+        throw new SqliteParseError("truncated table leaf cell pointers");
+      }
+      let lo = 0;
+      let hi = ncells - 1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >>> 1;
+        const cellOff = readUint16BE(page, cellPtrStart + mid * 2);
+        if (cellOff >= page.length) {
+          throw new SqliteParseError("truncated table leaf cell");
+        }
+        const payloadLenInfo = readVarint(page, cellOff);
+        const rowidInfo = readRowidKey(page, payloadLenInfo.next);
+        const cmp = compareRowidKeys(rowidInfo.value, targetRowid);
+        if (cmp === 0) {
+          const jsRowid =
+            typeof rowidInfo.value === "bigint"
+              ? Number(rowidInfo.value)
+              : rowidInfo.value;
+          const reader = createLazyPayloadReader(
+            page,
+            rowidInfo.next,
+            payloadLenInfo.value,
+            false,
+            src,
+            header,
+          );
+          if (projection) {
+            return {
+              rowid: jsRowid,
+              row: decodeProjectedRow(reader, jsRowid, projection, td),
+            };
+          }
+          const payload = reader.ensureBytes(reader.payloadLen);
+          return {
+            rowid: jsRowid,
+            values: decodeRecord(payload, td).values,
+          };
+        }
+        if (cmp < 0) lo = mid + 1;
+        else hi = mid - 1;
+      }
+      return undefined;
+    }
+
+    return undefined;
+  }
+
+  return undefined;
+}
+
+/** Reassemble a cell payload (table leaf or index cell), following overflow
+ * page chains when the payload spills past the page. */
+function decodePayload(
+  page: Uint8Array,
+  payloadStart: number,
+  payloadLen: number,
+  isIndexCell: boolean,
+  src: PageSource,
+  header: DbHeader,
+  td: InstanceType<typeof TextDecoder>,
+): unknown[] {
+  const reader = createLazyPayloadReader(
+    page,
+    payloadStart,
+    payloadLen,
+    isIndexCell,
+    src,
+    header,
+  );
+  return decodeRecord(reader.ensureBytes(reader.payloadLen), td).values;
 }
 
 function decodeIndexCell(
@@ -970,21 +1451,217 @@ function decodeLeafCell(
   header: DbHeader,
   td: InstanceType<typeof TextDecoder>,
 ): DecodedRow {
-  let cur = cellOff;
-  const payloadLenInfo = readVarint(page, cur);
-  cur = payloadLenInfo.next;
-  const rowidInfo = readVarint(page, cur);
-  cur = rowidInfo.next;
+  const payloadLenInfo = readVarint(page, cellOff);
+  const rowidInfo = readRowidKey(page, payloadLenInfo.next);
   const values = decodePayload(
     page,
-    cur,
+    rowidInfo.next,
     payloadLenInfo.value,
     false,
     src,
     header,
     td,
   );
-  return { rowid: rowidInfo.value, values };
+  return {
+    rowid:
+      typeof rowidInfo.value === "bigint"
+        ? Number(rowidInfo.value)
+        : rowidInfo.value,
+    values,
+  };
+}
+
+/** Compare an index cell's leading columns against `encodedPrefix`.
+ * Only decodes the trailing rowid when the entire prefix matches. */
+function probeIndexCell(
+  page: Uint8Array,
+  payloadStartOffset: number,
+  src: PageSource,
+  header: DbHeader,
+  indexColumns: readonly ParsedIndexColumn[],
+  encodedPrefix: readonly EncodedIndexKey[],
+): { cmp: number; rowid?: number | bigint } {
+  if (payloadStartOffset >= page.length) {
+    throw new SqliteParseError("truncated index cell");
+  }
+  const payloadLenInfo = readVarint(page, payloadStartOffset);
+  const reader = createLazyPayloadReader(
+    page,
+    payloadLenInfo.next,
+    payloadLenInfo.value,
+    true,
+    src,
+    header,
+  );
+  const probe = reader.ensureBytes(Math.min(9, reader.payloadLen));
+  const headerLenInfo = readVarint(probe, 0);
+  const headerLen = headerLenInfo.value;
+  const headerEnd = headerLenInfo.next;
+  if (headerLen < headerEnd || headerLen > reader.payloadLen) {
+    throw new SqliteParseError("index record header length exceeds payload");
+  }
+  const headerBuf = reader.ensureBytes(headerLen);
+
+  const serialTypes: number[] = [];
+  const offsets: number[] = [];
+  const lengths: number[] = [];
+  let p = headerEnd;
+  let bodyOff = headerLen;
+  while (p < headerLen) {
+    const stInfo = readVarint(headerBuf, p);
+    if (stInfo.next > headerLen) {
+      throw new SqliteParseError("index record serial type overflows header");
+    }
+    const st = stInfo.value;
+    const len = serialTypeByteLength(st);
+    if (bodyOff + len > reader.payloadLen) {
+      throw new SqliteParseError("index record payload truncated");
+    }
+    serialTypes.push(st);
+    offsets.push(bodyOff);
+    lengths.push(len);
+    bodyOff += len;
+    p = stInfo.next;
+  }
+
+  if (serialTypes.length < encodedPrefix.length + 1) {
+    throw new SqliteParseError("index record shorter than prefix + rowid");
+  }
+
+  for (let i = 0; i < encodedPrefix.length; i++) {
+    const st = serialTypes[i];
+    const off = offsets[i];
+    const len = lengths[i];
+    const key = encodedPrefix[i];
+    const idxCol = indexColumns[i];
+    if (
+      st === undefined ||
+      off === undefined ||
+      len === undefined ||
+      !key ||
+      !idxCol
+    ) {
+      throw new SqliteParseError("corrupt index record prefix slot");
+    }
+    const colBuf =
+      len > 0 && off + len > headerLen
+        ? reader.ensureBytes(off + len)
+        : headerBuf;
+    const rawCmp = compareRawFieldToKey(colBuf, off, st, len, key);
+    if (rawCmp !== 0) {
+      return { cmp: idxCol.desc ? -rawCmp : rawCmp };
+    }
+  }
+
+  const lastIdx = serialTypes.length - 1;
+  const rowidSt = serialTypes[lastIdx];
+  const rowidOff = offsets[lastIdx];
+  const rowidLen = lengths[lastIdx];
+  if (rowidSt === undefined || rowidOff === undefined || rowidLen === undefined) {
+    throw new SqliteParseError("missing trailing rowid in index record");
+  }
+  const rowidBuf =
+    rowidLen > 0 && rowidOff + rowidLen > headerLen
+      ? reader.ensureBytes(rowidOff + rowidLen)
+      : headerBuf;
+  let rowid: number | bigint;
+  if (rowidSt === 8) {
+    rowid = 0;
+  } else if (rowidSt === 9) {
+    rowid = 1;
+  } else if (rowidSt >= 1 && rowidSt <= 6) {
+    rowid = readSignedBE64(rowidBuf, rowidOff, rowidLen);
+  } else {
+    throw new SqliteParseError("invalid trailing rowid serial type in index");
+  }
+  return { cmp: 0, rowid };
+}
+
+/** Range binary search over an auxiliary index B-tree (`0x02`/`0x0a`),
+ * collecting all trailing rowids whose leading columns match `encodedPrefix`. */
+function collectIndexPrefixRowids(
+  src: PageSource,
+  rootPgno: number,
+  header: DbHeader,
+  indexColumns: readonly ParsedIndexColumn[],
+  encodedPrefix: readonly EncodedIndexKey[],
+): (number | bigint)[] {
+  const visited = new Set<number>();
+  const rowids: (number | bigint)[] = [];
+
+  walkRange(rootPgno);
+  return rowids;
+
+  function walkRange(pgno: number): void {
+    if (pgno <= 0 || visited.has(pgno)) return;
+    visited.add(pgno);
+    const page = src.getPage(pgno);
+    const hdrOff = pgno === 1 ? DB_HEADER_SIZE : 0;
+    const pageType = byteAt(page, hdrOff);
+    if (pageType !== PAGE_INTERIOR_INDEX && pageType !== PAGE_LEAF_INDEX) {
+      return;
+    }
+    const isInterior = pageType === PAGE_INTERIOR_INDEX;
+    const ncells = readUint16BE(page, hdrOff + 3);
+    const cellPtrStart = hdrOff + (isInterior ? 12 : 8);
+    if (cellPtrStart + ncells * 2 > page.length) {
+      throw new SqliteParseError("truncated index cell pointers");
+    }
+
+    const probeAt = (idx: number): { cmp: number; rowid?: number | bigint } => {
+      const cellOff = readUint16BE(page, cellPtrStart + idx * 2);
+      return probeIndexCell(
+        page,
+        isInterior ? cellOff + 4 : cellOff,
+        src,
+        header,
+        indexColumns,
+        encodedPrefix,
+      );
+    };
+
+    // lowerBound: first cell with cmp >= 0
+    let lo = 0;
+    let hi = ncells;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (probeAt(mid).cmp < 0) lo = mid + 1;
+      else hi = mid;
+    }
+    const first = lo;
+
+    // upperBound: first cell with cmp > 0 (starting at `first`)
+    lo = first;
+    hi = ncells;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (probeAt(mid).cmp <= 0) lo = mid + 1;
+      else hi = mid;
+    }
+    const end = lo;
+
+    if (!isInterior) {
+      for (let i = first; i < end; i++) {
+        const res = probeAt(i);
+        if (res.rowid !== undefined) rowids.push(res.rowid);
+      }
+      return;
+    }
+
+    for (let i = first; i < end; i++) {
+      const cellOff = readUint16BE(page, cellPtrStart + i * 2);
+      walkRange(readUint32BE(page, cellOff));
+      const res = probeAt(i);
+      if (res.rowid !== undefined) rowids.push(res.rowid);
+    }
+    if (end < ncells) {
+      const cellOff = readUint16BE(page, cellPtrStart + end * 2);
+      walkRange(readUint32BE(page, cellOff));
+    } else {
+      const rightMost = readUint32BE(page, hdrOff + 8);
+      if (rightMost !== 0) walkRange(rightMost);
+    }
+  }
 }
 
 // ---------- column-name recovery from CREATE TABLE sql ----------
@@ -996,11 +1673,41 @@ interface ParsedColumnDef {
   isIntegerType: boolean;
   isInlinePrimaryKey: boolean;
   isInlinePrimaryKeyDesc: boolean;
+  hasNonBinaryCollation: boolean;
 }
 
 interface ParsedTableSchema {
   columns: ParsedColumnDef[];
   tablePrimaryKeyCols: string[];
+}
+
+interface ParsedIndexColumn {
+  name: string;
+  desc: boolean;
+}
+
+interface ParsedIndexMeta {
+  name: string;
+  tblName: string;
+  rootPgno: number;
+  columns: ParsedIndexColumn[];
+}
+
+interface MasterCatalog {
+  tables: SqliteTableInfo[];
+  tablesByName: Map<string, SqliteTableInfo>;
+  indexesByTableLower: Map<string, ParsedIndexMeta[]>;
+}
+
+interface ParsedTableMeta {
+  table: SqliteTableInfo;
+  schema: ParsedTableSchema | null;
+  columns: string[] | null;
+  isWithoutRowid: boolean;
+  aliasIdx: number;
+  defaultsByCol: Map<string, unknown>;
+  colIndexByNameLower: Map<string, number>;
+  colHasNonBinaryCollationLower: Set<string>;
 }
 
 /** Single-pass quote-aware SQL comment stripper replacing `-- ...` and
@@ -1322,6 +2029,9 @@ function parseTableSchema(sql: string): ParsedTableSchema | null {
     const isInlinePrimaryKey = /\bprimary\s+key\b/i.test(restNoLit);
     const isInlinePrimaryKeyDesc =
       isInlinePrimaryKey && /\bprimary\s+key\s+desc\b/i.test(restNoLit);
+    const hasNonBinaryCollation = /\bcollate\b(?!\s+binary\b)/i.test(
+      restNoLit,
+    );
 
     columns.push({
       name: ident,
@@ -1330,20 +2040,11 @@ function parseTableSchema(sql: string): ParsedTableSchema | null {
       isIntegerType: Boolean(isExactInteger),
       isInlinePrimaryKey,
       isInlinePrimaryKeyDesc,
+      hasNonBinaryCollation,
     });
   }
 
   return columns.length ? { columns, tablePrimaryKeyCols } : null;
-}
-
-/**
- * Best-effort column-name extractor for `CREATE TABLE name (col1 TYPE, col2, ...)`.
- * Returns the list of column names in order, or `null` when parsing fails (the
- * caller then falls back to `col0`, `col1`, ...).
- */
-function parseColumnNames(sql: string): string[] | null {
-  const schema = parseTableSchema(sql);
-  return schema ? schema.columns.map((c) => c.name) : null;
 }
 
 function isWithoutRowidTable(sql: string): boolean {
@@ -1390,6 +2091,76 @@ function withoutRowidRecordColumns(
     if (!used.has(col)) ordered.push(col);
   }
   return ordered;
+}
+
+function unquoteIdent(raw: string): string {
+  const tok = firstIdentifierToken(raw);
+  return tok ? tok.value : raw;
+}
+
+/** Parse a `CREATE [UNIQUE] INDEX` statement for plain, non-partial,
+ * BINARY-collated column indexes. Returns `null` for partial (`WHERE`),
+ * expression, or non-BINARY collated indexes so callers fall back safely. */
+function parseIndexDefinition(
+  name: string,
+  tblName: string,
+  rootPgno: number,
+  sql: string,
+): ParsedIndexMeta | null {
+  if (!sql || rootPgno <= 0) return null;
+  const cleaned = stripSqlComments(sql);
+  const range = findTableBodyRange(cleaned);
+  if (!range) return null;
+
+  const prefix = stripSqlLiterals(cleaned.slice(0, range.open));
+  if (
+    !/^\s*create\s+(?:unique\s+)?index\b/i.test(prefix) ||
+    !/\bon\b/i.test(prefix)
+  ) {
+    return null;
+  }
+
+  const tail = stripSqlLiterals(cleaned.slice(range.close + 1));
+  if (/\bwhere\b/i.test(tail)) return null;
+
+  const body = cleaned.slice(range.open + 1, range.close);
+  const rawParts = splitTopLevelCommas(body);
+  if (rawParts.length === 0) return null;
+
+  const columns: ParsedIndexColumn[] = [];
+  for (const rawPart of rawParts) {
+    const trimmed = rawPart.trim();
+    if (!trimmed) return null;
+    const identTok = firstIdentifierToken(trimmed);
+    if (!identTok) return null;
+    let rest = trimmed.slice(identTok.end).trim();
+
+    const collateMatch = rest.match(
+      /^collate\s+([A-Za-z_][A-Za-z0-9_$]*|"(?:""|[^"])*"|`(?:``|[^`])*`|\[[^\]]*\])\s*/i,
+    );
+    if (collateMatch?.[1]) {
+      if (unquoteIdent(collateMatch[1]).toLowerCase() !== "binary") {
+        return null;
+      }
+      rest = rest.slice(collateMatch[0].length);
+    }
+
+    let desc = false;
+    if (rest.length > 0) {
+      if (/^asc$/i.test(rest)) {
+        desc = false;
+      } else if (/^desc$/i.test(rest)) {
+        desc = true;
+      } else {
+        // Expression suffix (e.g. `col + 1`, `func(col)`, `col || 'x'`).
+        return null;
+      }
+    }
+
+    columns.push({ name: identTok.value, desc });
+  }
+
+  return columns.length > 0 ? { name, tblName, rootPgno, columns } : null;
 }
 
 /** Strip `-- line comments` so a comma on the previous line still reveals
@@ -1461,14 +2232,18 @@ export function openSqliteReadOnly(mainPath: string): SqliteReadOnly {
     }
   }
 
-  // Column-name cache: tableName → column list (or null).
-  const columnCache = new Map<string, string[] | null>();
+  // Per-reader snapshot-immutable caches for sqlite_master and parsed table schemas.
+  let catalogCache: MasterCatalog | null = null;
+  const tableMetaCache = new Map<string, ParsedTableMeta>();
 
-  function readSqliteMaster(): SqliteTableInfo[] {
+  function getCatalog(): MasterCatalog {
+    if (catalogCache !== null) return catalogCache;
     const tables: SqliteTableInfo[] = [];
+    const tablesByName = new Map<string, SqliteTableInfo>();
+    const indexesByTableLower = new Map<string, ParsedIndexMeta[]>();
     visitTableBtree(src, 1, header.textEncoding, header, ({ values }) => {
       // sqlite_master columns: type, name, tbl_name, rootpage, sql
-      const [type, name, _tbl, rootpage, sql] = values as [
+      const [type, name, tblName, rootpage, sql] = values as [
         string?,
         string?,
         string?,
@@ -1480,18 +2255,32 @@ export function openSqliteReadOnly(mainPath: string): SqliteReadOnly {
         typeof name === "string" &&
         typeof rootpage === "number"
       ) {
-        tables.push({ name, rootPgno: rootpage, sql: sql ?? "" });
+        const info: SqliteTableInfo = { name, rootPgno: rootpage, sql: sql ?? "" };
+        tables.push(info);
+        tablesByName.set(name, info);
+      } else if (
+        type === "index" &&
+        typeof name === "string" &&
+        typeof tblName === "string" &&
+        typeof rootpage === "number" &&
+        rootpage > 0 &&
+        typeof sql === "string"
+      ) {
+        const parsed = parseIndexDefinition(name, tblName, rootpage, sql);
+        if (parsed) {
+          const key = tblName.toLowerCase();
+          let list = indexesByTableLower.get(key);
+          if (!list) {
+            list = [];
+            indexesByTableLower.set(key, list);
+          }
+          list.push(parsed);
+        }
       }
+      return true;
     });
-    return tables;
-  }
-
-  function columnsFor(table: SqliteTableInfo): string[] | null {
-    const cached = columnCache.get(table.name);
-    if (cached !== undefined) return cached;
-    const parsed = table.sql ? parseColumnNames(table.sql) : null;
-    columnCache.set(table.name, parsed);
-    return parsed;
+    catalogCache = { tables, tablesByName, indexesByTableLower };
+    return catalogCache;
   }
 
   /** Find the column index that is `INTEGER PRIMARY KEY` (the rowid alias), or
@@ -1525,72 +2314,330 @@ export function openSqliteReadOnly(mainPath: string): SqliteReadOnly {
     return -1;
   }
 
+  function getTableMeta(table: SqliteTableInfo): ParsedTableMeta {
+    const cached = tableMetaCache.get(table.name);
+    if (cached) return cached;
+    const schema = table.sql ? parseTableSchema(table.sql) : null;
+    const declaredColumns = schema ? schema.columns.map((c) => c.name) : null;
+    const isWithoutRowid = isWithoutRowidTable(table.sql);
+    const columns = isWithoutRowid
+      ? withoutRowidRecordColumns(table.sql, declaredColumns)
+      : declaredColumns;
+    const aliasIdx = isWithoutRowid ? -1 : rowidAliasIndex(schema, columns);
+    const defaultsByCol = new Map<string, unknown>();
+    const colHasNonBinaryCollationLower = new Set<string>();
+    if (schema) {
+      for (const col of schema.columns) {
+        defaultsByCol.set(col.name, col.defaultValue);
+        if (col.hasNonBinaryCollation) {
+          colHasNonBinaryCollationLower.add(col.name.toLowerCase());
+        }
+      }
+    }
+    const colIndexByNameLower = new Map<string, number>();
+    if (columns) {
+      for (let i = 0; i < columns.length; i++) {
+        const name = columns[i];
+        if (name !== undefined) colIndexByNameLower.set(name.toLowerCase(), i);
+      }
+    }
+    const meta: ParsedTableMeta = {
+      table,
+      schema,
+      columns,
+      isWithoutRowid,
+      aliasIdx,
+      defaultsByCol,
+      colIndexByNameLower,
+      colHasNonBinaryCollationLower,
+    };
+    tableMetaCache.set(table.name, meta);
+    return meta;
+  }
+
+  function buildProjection(
+    meta: ParsedTableMeta,
+    requestedColumns: readonly string[] | undefined,
+  ): ColumnProjection | null {
+    if (!requestedColumns || !meta.columns) return null;
+    const wantedSet = new Set<number>();
+    const sortedIndices: number[] = [];
+    for (const rawName of requestedColumns) {
+      const idx = meta.colIndexByNameLower.get(rawName.toLowerCase());
+      if (idx !== undefined && !wantedSet.has(idx)) {
+        wantedSet.add(idx);
+        sortedIndices.push(idx);
+      }
+    }
+    sortedIndices.sort((a, b) => a - b);
+    const keyNames = sortedIndices.map(
+      (idx) => meta.columns?.[idx] ?? `col${idx}`,
+    );
+    const maxColIdx =
+      sortedIndices.length > 0
+        ? (sortedIndices[sortedIndices.length - 1] ?? -1)
+        : -1;
+    return {
+      maxColIdx,
+      wantedSet,
+      sortedIndices,
+      keyNames,
+      aliasIdx: meta.aliasIdx,
+      columns: meta.columns,
+      defaultsByCol: meta.defaultsByCol,
+    };
+  }
+
+  function materializeFullRow(
+    meta: ParsedTableMeta,
+    rowid: number,
+    values: unknown[],
+    requestedColumns?: readonly string[],
+  ): SqliteRow {
+    const row: SqliteRow = {};
+    const requestedSet =
+      requestedColumns && !meta.columns
+        ? new Set(requestedColumns.map((c) => c.toLowerCase()))
+        : null;
+    const totalCols = Math.max(values.length, meta.columns?.length ?? 0);
+    for (let i = 0; i < totalCols; i++) {
+      const key = meta.columns?.[i] ?? `col${i}`;
+      if (requestedSet && !requestedSet.has(key.toLowerCase())) continue;
+      if (i >= values.length) {
+        row[key] = meta.defaultsByCol.get(key) ?? null;
+      } else if (i === meta.aliasIdx && values[i] === null) {
+        row[key] = rowid;
+      } else {
+        row[key] = values[i];
+      }
+    }
+    return row;
+  }
+
+  function wrapTableError(tableName: string, error: unknown): never {
+    // Wrap any non-SqliteParseError (e.g. RangeError from a truncated
+    // float64, TypeError from a bad cell pointer) so the adapter's single
+    // catch on SqliteParseError degrades cleanly instead of crashing CLI.
+    throw error instanceof SqliteParseError
+      ? error
+      : new SqliteParseError(`failed reading table "${tableName}"`, error);
+  }
+
+  function findMatchingIndex(
+    meta: ParsedTableMeta,
+    indexedColumns: readonly string[],
+    keyPrefixLen: number,
+  ): ParsedIndexMeta | null {
+    const candidates = getCatalog().indexesByTableLower.get(
+      meta.table.name.toLowerCase(),
+    );
+    if (!candidates || candidates.length === 0) return null;
+    const wantedLower = indexedColumns.map((c) => c.toLowerCase());
+    let best: ParsedIndexMeta | null = null;
+    for (const idx of candidates) {
+      if (idx.columns.length < wantedLower.length) continue;
+      if (idx.columns.length < keyPrefixLen) continue;
+      let matches = true;
+      for (let i = 0; i < wantedLower.length; i++) {
+        const col = idx.columns[i];
+        if (col?.name.toLowerCase() !== wantedLower[i]) {
+          matches = false;
+          break;
+        }
+      }
+      if (!matches) continue;
+      if (
+        idx.columns.some((col) =>
+          meta.colHasNonBinaryCollationLower.has(col.name.toLowerCase()),
+        )
+      ) {
+        continue;
+      }
+      if (!best || idx.columns.length < best.columns.length) {
+        best = idx;
+      }
+    }
+    return best;
+  }
+
   return {
     dbPath: mainPath,
     listTables(): SqliteTableInfo[] {
-      return readStable(readSqliteMaster);
+      return readStable(() => getCatalog().tables.slice());
     },
     scanTable(
       tableName: string,
-      predicate?: (row: SqliteRow) => boolean,
+      predicateOrOptions?: ((row: SqliteRow) => boolean) | SqliteScanOptions,
     ): SqliteRow[] {
+      const options: SqliteScanOptions | undefined =
+        typeof predicateOrOptions === "function"
+          ? { predicate: predicateOrOptions }
+          : predicateOrOptions;
+      const predicate = options?.predicate;
+      const limit = options?.limit;
+      const requestedColumns = options?.columns;
+
       return readStable(() => {
-        let table: SqliteTableInfo | undefined;
+        if (limit !== undefined && (limit <= 0 || Number.isNaN(limit))) {
+          return [];
+        }
         try {
-          table = readSqliteMaster().find((t) => t.name === tableName);
+          const table = getCatalog().tablesByName.get(tableName);
           if (!table || table.rootPgno <= 0) return [];
-          const schema = table.sql ? parseTableSchema(table.sql) : null;
-          const declaredColumns = columnsFor(table);
-          const isWithoutRowid = isWithoutRowidTable(table.sql);
-          const columns = isWithoutRowid
-            ? withoutRowidRecordColumns(table.sql, declaredColumns)
-            : declaredColumns;
-          const aliasIdx = isWithoutRowid
-            ? -1
-            : rowidAliasIndex(schema, columns);
-          const defaultsByCol = new Map<string, unknown>();
-          if (schema) {
-            for (const col of schema.columns) {
-              defaultsByCol.set(col.name, col.defaultValue);
-            }
-          }
+          const meta = getTableMeta(table);
+          const projection = buildProjection(meta, requestedColumns);
           const rows: SqliteRow[] = [];
-          visitTableBtree(
-            src,
-            table.rootPgno,
-            header.textEncoding,
-            header,
-            ({ rowid, values }) => {
-              const row: SqliteRow = {};
-              const totalCols = Math.max(values.length, columns?.length ?? 0);
-              for (let i = 0; i < totalCols; i++) {
-                const key = columns?.[i] ?? `col${i}`;
-                if (i >= values.length) {
-                  // ALTER TABLE ADD COLUMN omits trailing columns on older rows.
-                  row[key] = defaultsByCol.get(key) ?? null;
-                } else if (i === aliasIdx && values[i] === null) {
-                  // INTEGER PRIMARY KEY columns store NULL in the record; the real
-                  // value is the cell rowid. Splice it in so callers see the integer.
-                  row[key] = rowid;
-                } else {
-                  row[key] = values[i];
-                }
+
+          const acceptRow = (row: SqliteRow): boolean => {
+            if (!predicate || predicate(row)) {
+              rows.push(row);
+              if (limit !== undefined && rows.length >= limit) {
+                return false;
               }
-              if (!predicate || predicate(row)) rows.push(row);
-            },
-            isWithoutRowid,
-          );
+            }
+            return true;
+          };
+
+          if (projection) {
+            visitTableBtreeProjected(
+              src,
+              table.rootPgno,
+              header.textEncoding,
+              header,
+              projection,
+              acceptRow,
+              meta.isWithoutRowid,
+            );
+          } else {
+            visitTableBtree(
+              src,
+              table.rootPgno,
+              header.textEncoding,
+              header,
+              ({ rowid, values }) =>
+                acceptRow(
+                  materializeFullRow(meta, rowid, values, requestedColumns),
+                ),
+              meta.isWithoutRowid,
+            );
+          }
           return rows;
         } catch (error) {
-          // Wrap any non-SqliteParseError (e.g. RangeError from a truncated
-          // float64, TypeError from a bad cell pointer) so the adapter's single
-          // catch on SqliteParseError degrades cleanly instead of crashing CLI.
-          throw error instanceof SqliteParseError
-            ? error
-            : new SqliteParseError(
-                `failed reading table "${tableName}"`,
-                error,
-              );
+          wrapTableError(tableName, error);
+        }
+      });
+    },
+    seekRowid(
+      tableName: string,
+      rowid: number,
+      columns?: readonly string[],
+    ): SqliteRow | undefined {
+      return readStable(() => {
+        if (!Number.isSafeInteger(rowid)) return undefined;
+        try {
+          const table = getCatalog().tablesByName.get(tableName);
+          if (!table || table.rootPgno <= 0) return undefined;
+          const meta = getTableMeta(table);
+          if (meta.isWithoutRowid) return undefined;
+          const projection = buildProjection(meta, columns);
+          const td = new TextDecoder(
+            decodeTextDecoderEncoding(header.textEncoding),
+          );
+          const found = seekTableBtreeRowid(
+            src,
+            table.rootPgno,
+            rowid,
+            header,
+            td,
+            projection ?? undefined,
+          );
+          if (!found) return undefined;
+          if (found.row) return found.row;
+          return materializeFullRow(
+            meta,
+            found.rowid,
+            found.values ?? [],
+            columns,
+          );
+        } catch (error) {
+          wrapTableError(tableName, error);
+        }
+      });
+    },
+    scanIndexPrefix(
+      tableName: string,
+      indexedColumns: readonly string[],
+      keyPrefix: readonly (string | number | null)[],
+      columns?: readonly string[],
+    ): SqliteRow[] | null {
+      return readStable(() => {
+        if (header.textEncoding !== 1) return null;
+        if (
+          indexedColumns.length === 0 ||
+          keyPrefix.length === 0 ||
+          keyPrefix.length > indexedColumns.length
+        ) {
+          return null;
+        }
+        const encodedPrefix = encodeIndexPrefix(keyPrefix);
+        if (!encodedPrefix) return null;
+
+        try {
+          const table = getCatalog().tablesByName.get(tableName);
+          if (!table || table.rootPgno <= 0) return null;
+          const meta = getTableMeta(table);
+          if (meta.isWithoutRowid) return null;
+
+          const indexMeta = findMatchingIndex(
+            meta,
+            indexedColumns,
+            encodedPrefix.length,
+          );
+          if (!indexMeta) return null;
+
+          const rawRowids = collectIndexPrefixRowids(
+            src,
+            indexMeta.rootPgno,
+            header,
+            indexMeta.columns,
+            encodedPrefix,
+          );
+          if (rawRowids.length === 0) return [];
+
+          rawRowids.sort(compareRowidKeys);
+          const projection = buildProjection(meta, columns);
+          const td = new TextDecoder(
+            decodeTextDecoderEncoding(header.textEncoding),
+          );
+          const rows: SqliteRow[] = [];
+          let prevRowid: number | bigint | undefined;
+          for (const rid of rawRowids) {
+            if (prevRowid !== undefined && compareRowidKeys(rid, prevRowid) === 0) {
+              continue;
+            }
+            prevRowid = rid;
+            const found = seekTableBtreeRowid(
+              src,
+              table.rootPgno,
+              rid,
+              header,
+              td,
+              projection ?? undefined,
+            );
+            if (!found) continue;
+            rows.push(
+              found.row ??
+                materializeFullRow(
+                  meta,
+                  found.rowid,
+                  found.values ?? [],
+                  columns,
+                ),
+            );
+          }
+          return rows;
+        } catch (error) {
+          wrapTableError(tableName, error);
         }
       });
     },

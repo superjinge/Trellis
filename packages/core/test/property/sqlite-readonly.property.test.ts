@@ -504,6 +504,160 @@ describe.skipIf(SKIP)("property: sqlite-readonly differential vs sqlite3", () =>
         expect(sortRows(actual), `table ${sample.table.name} (${sample.table.kind})`).toEqual(
           sortRows(expected),
         );
+
+        // Projected scanTable and limit must match unprojected scanTable identically.
+        const fullRows = db.scanTable(sample.table.name);
+        const colNames = sample.table.columns.map((c) => c.name);
+        const subset = colNames.filter((_, colIdx) => (i + colIdx) % 2 === 0);
+        const projected = db
+          .scanTable(sample.table.name, { columns: subset })
+          .map(normalizeRowForCompare);
+        const expectedProjected = fullRows.map((row) => {
+          const picked: SqliteRow = {};
+          for (const col of subset) {
+            if (col in row) picked[col] = row[col];
+          }
+          return normalizeRowForCompare(picked);
+        });
+        expect(
+          sortRows(projected),
+          `projected ${sample.table.name}`,
+        ).toEqual(sortRows(expectedProjected));
+
+        const limit = Math.max(0, fullRows.length - 1);
+        expect(
+          db
+            .scanTable(sample.table.name, { limit })
+            .map(normalizeRowForCompare),
+        ).toEqual(fullRows.slice(0, limit).map(normalizeRowForCompare));
+
+        // seekRowid must agree with full scanTable on IPK tables and return undefined on WITHOUT ROWID.
+        const isWithoutRowid =
+          sample.table.kind === "without_rowid_single" ||
+          sample.table.kind === "without_rowid_composite";
+        const isIpkAlias =
+          sample.table.kind === "inline_ipk" ||
+          sample.table.kind === "table_ipk" ||
+          sample.table.kind === "comments_and_quotes" ||
+          sample.table.kind === "alter_add_col";
+        if (isWithoutRowid) {
+          expect(db.seekRowid(sample.table.name, 1)).toBeUndefined();
+        } else if (isIpkAlias && fullRows.length > 0) {
+          const pkCol = colNames[0];
+          for (const row of fullRows) {
+            const pkVal = pkCol ? row[pkCol] : undefined;
+            if (typeof pkVal !== "number" || !Number.isSafeInteger(pkVal)) {
+              continue;
+            }
+            const sought = db.seekRowid(sample.table.name, pkVal);
+            expect(
+              sought ? normalizeRowForCompare(sought) : undefined,
+              `seekRowid ${sample.table.name}:${pkVal}`,
+            ).toEqual(normalizeRowForCompare(row));
+            const soughtProj = db.seekRowid(sample.table.name, pkVal, subset);
+            const expectedRowProj: SqliteRow = {};
+            for (const col of subset) {
+              if (col in row) expectedRowProj[col] = row[col];
+            }
+            expect(
+              soughtProj ? normalizeRowForCompare(soughtProj) : undefined,
+            ).toEqual(normalizeRowForCompare(expectedRowProj));
+          }
+          expect(db.seekRowid(sample.table.name, 999_999_999)).toBeUndefined();
+        }
+      } finally {
+        db.close();
+      }
+    });
+  });
+
+  it("matches full scanTable identically for scanIndexPrefix across random ASC/DESC, NULL, UTF-8, numeric, and overflow rows", { timeout: 30_000 }, () => {
+    const rowArb = fc.record({
+      kText: fc.oneof(
+        fc.constant(null),
+        fc.constantFrom("a", "b", "alpha", "beta", "héllo", "🎉", "\ufffd", ""),
+      ),
+      kInt: fc.oneof(fc.constant(null), fc.integer({ min: -5, max: 5 })),
+      big: fc.oneof(fc.constant("short"), fc.constant("z".repeat(2500))),
+    });
+    const samples = fc.sample(
+      fc.record({
+        descSecond: fc.boolean(),
+        rows: fc.array(rowArb, { minLength: 5, maxLength: 60 }),
+      }),
+      { seed: SEED + 3, numRuns: 10 },
+    );
+
+    const scriptLines: string[] = [];
+    const dbPaths: string[] = [];
+    samples.forEach((s, idx) => {
+      const target = path.join(tmpDir, `idx_pbt_${idx}.db`);
+      dbPaths.push(target);
+      const order = s.descSecond ? "DESC" : "ASC";
+      scriptLines.push(`
+db = sqlite3.connect(${JSON.stringify(target)})
+db.execute("PRAGMA page_size = 1024")
+db.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, k_text TEXT, k_int INTEGER, payload TEXT)")
+db.execute("CREATE INDEX idx_k ON items (k_text ASC, k_int ${order})")
+db.executemany("INSERT INTO items (id, k_text, k_int, payload) VALUES (?, ?, ?, ?)", json.loads(${JSON.stringify(
+        JSON.stringify(
+          s.rows.map((r, rIdx) => [rIdx + 1, r.kText, r.kInt, r.big]),
+        ),
+      )}))
+db.commit()
+db.close()
+`);
+    });
+    const pyScript = `import json, sqlite3\n${scriptLines.join("\n")}`;
+    const pyFile = path.join(tmpDir, "idx_pbt.py");
+    fs.writeFileSync(pyFile, pyScript, "utf8");
+    if (!PYTHON) throw new Error("python unavailable");
+    execFileSync(PYTHON, [pyFile], { stdio: "pipe" });
+
+    samples.forEach((s, idx) => {
+      const target = dbPaths[idx];
+      if (!target) throw new Error("missing db path");
+      const db = openSqliteReadOnly(target);
+      try {
+        const all = db.scanTable("items");
+        const kTextQueries: (string | null)[] = [
+          null,
+          "a",
+          "alpha",
+          "héllo",
+          "🎉",
+          "\ufffd",
+          "missing",
+        ];
+        for (const qt of kTextQueries) {
+          const viaIdx = db.scanIndexPrefix("items", ["k_text"], [qt]);
+          expect(viaIdx).not.toBeNull();
+          const expected = all.filter((r) => r.k_text === qt);
+          expect(viaIdx, `idx_pbt_${idx} k_text=${String(qt)}`).toEqual(
+            expected,
+          );
+
+          const viaIdxProj = db.scanIndexPrefix(
+            "items",
+            ["k_text", "k_int"],
+            [qt],
+            ["id", "k_text"],
+          );
+          expect(viaIdxProj).toEqual(
+            expected.map((r) => ({ id: r.id, k_text: r.k_text })),
+          );
+
+          for (const qi of [null, -5, 0, 3]) {
+            const viaBoth = db.scanIndexPrefix(
+              "items",
+              ["k_text", "k_int"],
+              [qt, qi],
+            );
+            expect(viaBoth).toEqual(
+              all.filter((r) => r.k_text === qt && r.k_int === qi),
+            );
+          }
+        }
       } finally {
         db.close();
       }
@@ -605,6 +759,15 @@ describe.skipIf(SKIP)("property: sqlite-readonly differential vs sqlite3", () =>
           normalizeRowForCompare,
         );
         expect(sortRows(actual), `wal_${i}`).toEqual(sortRows(expected));
+        for (const row of expected) {
+          const id = row.id;
+          if (typeof id === "number" && Number.isSafeInteger(id)) {
+            const sought = db.seekRowid("events", id);
+            expect(sought ? normalizeRowForCompare(sought) : undefined).toEqual(
+              row,
+            );
+          }
+        }
       } finally {
         db.close();
       }
@@ -668,6 +831,9 @@ describe.skipIf(SKIP)("property: sqlite-readonly differential vs sqlite3", () =>
             try {
               db.listTables();
               db.scanTable("t");
+              db.scanTable("t", { columns: ["id", "v"], limit: 1 });
+              db.seekRowid("t", 1, ["id"]);
+              db.scanIndexPrefix("t", ["id"], [1], ["id"]);
             } finally {
               db.close();
             }
