@@ -362,4 +362,29 @@ describe("appendEvent + .seq sidecar", () => {
     expect(ht.tail.map((e) => e.seq)).toEqual([397, 398, 399, 400, 401]);
     expect(ht.lastSeq).toBe(401);
   });
+
+  it("preserves events straddling tailStart in beforeSeq and afterSeq pagination", async () => {
+    const proj = projectKey(env.projectDir);
+    await createChannel({ channel: "straddle-tail", by: "main" });
+    await appendEventFast("straddle-tail", { kind: "message", by: "main", text: "a".repeat(10_000) }, proj);
+    await appendEventFast("straddle-tail", { kind: "message", by: "main", text: "b".repeat(65_500) }, proj);
+
+    const before3 = await readChannelEventsInternal("straddle-tail", proj, { beforeSeq: 3, limit: 10 });
+    expect(before3.map((e) => e.seq)).toEqual([1, 2]);
+    const after1 = await readChannelEventsInternal("straddle-tail", proj, { afterSeq: 1, limit: 10 });
+    expect(after1.map((e) => e.seq)).toEqual([2, 3]);
+  });
+
+  it("recovers lastSeq when the trailing valid JSON line lacks a finite numeric seq", async () => {
+    const proj = projectKey(env.projectDir);
+    await createChannel({ channel: "bad-tail-seq", by: "main" });
+    await appendEventFast("bad-tail-seq", { kind: "message", by: "main", text: "ok" }, proj);
+    fs.appendFileSync(eventsPath("bad-tail-seq", proj), '{"kind":"message","by":"main","text":"no-seq"}\n', "utf-8");
+
+    const ht0 = await readChannelHeadAndTailEvents("bad-tail-seq", proj, { tailLimit: 0 });
+    expect(ht0.tail).toEqual([]);
+    expect(ht0.lastSeq).toBe(2);
+    const ht1 = await readChannelHeadAndTailEvents("bad-tail-seq", proj, { tailLimit: 1 });
+    expect(ht1.lastSeq).toBe(2);
+  });
 });

@@ -1078,7 +1078,8 @@ export async function readChannelHeadAndTailEvents(
       const collected: ChannelEvent[] = [];
       collectEventsBackwardFromBuffer(buf, collected, Math.max(tailLimit, 1));
       collected.reverse();
-      const lastSeq = lastFiniteSeq(collected);
+      const lastSeq =
+        lastFiniteSeq(collected) || readLastJsonlSeqFd(fd, fileBytes, file);
       return {
         first,
         tail: tailLimit === 0 ? [] : collected,
@@ -1093,7 +1094,8 @@ export async function readChannelHeadAndTailEvents(
       fileBytes,
       Math.max(tailLimit, 1),
     );
-    const lastSeq = lastFiniteSeq(collected);
+    const lastSeq =
+      lastFiniteSeq(collected) || readLastJsonlSeqFd(fd, fileBytes, file);
     return {
       first,
       tail: tailLimit === 0 ? [] : collected,
@@ -1191,7 +1193,10 @@ export async function readChannelEvents(
         }
         return events;
       }
-      const searchEnd = bounds.firstSeq === null ? fileSize : tailStart;
+      const searchEnd =
+        bounds.firstSeq === null
+          ? fileSize
+          : tailStart + bounds.firstCompleteOffset;
       const startOffset = findLowerOffsetForAfterSeq(fd, searchEnd, afterSeq);
       return readEventsForwardFromOffsetFd(fd, fileSize, startOffset, afterSeq, cap);
     }
@@ -1212,7 +1217,10 @@ export async function readChannelEvents(
       return readLastEventsBackwardFd(fd, fileSize, cap, target);
     }
 
-    const searchEnd = bounds.firstSeq === null ? fileSize : tailStart;
+    const searchEnd =
+      bounds.firstSeq === null
+        ? fileSize
+        : tailStart + bounds.firstCompleteOffset;
     const endOffset = findUpperOffsetForBeforeSeq(fd, searchEnd, target);
     return readLastEventsBackwardFd(fd, endOffset, cap, target);
   } finally {

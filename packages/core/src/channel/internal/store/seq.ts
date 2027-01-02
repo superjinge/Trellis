@@ -374,16 +374,25 @@ export function writeSidecarSync(sidecarPath: string, seq: number): void {
     if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
     const tmp = `${sidecarPath}.tmp.${process.pid}.${++sidecarTmpCounter}`;
     try {
-      fs.writeFileSync(tmp, buf);
-    } catch (writeErr) {
-      if ((writeErr as NodeJS.ErrnoException).code === "ENOENT") {
-        fs.mkdirSync(path.dirname(sidecarPath), { recursive: true });
+      try {
         fs.writeFileSync(tmp, buf);
-      } else {
-        throw writeErr;
+      } catch (writeErr) {
+        if ((writeErr as NodeJS.ErrnoException).code === "ENOENT") {
+          fs.mkdirSync(path.dirname(sidecarPath), { recursive: true });
+          fs.writeFileSync(tmp, buf);
+        } else {
+          throw writeErr;
+        }
       }
+      fs.renameSync(tmp, sidecarPath);
+    } catch (err) {
+      try {
+        fs.unlinkSync(tmp);
+      } catch {
+        // best-effort temp cleanup
+      }
+      throw err;
     }
-    fs.renameSync(tmp, sidecarPath);
     return;
   }
 
